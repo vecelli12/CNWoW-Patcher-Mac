@@ -302,6 +302,6 @@ int main(int argc, char **argv) {
     printf("  %s status                    检查 SIP、战网与本地游戏二进制信息\n", argv[0]);
     printf("  sudo %s calibrate            附加运行中 WoW，验证闸门 1 并定位 overrideArchive 偏移\n", argv[0]);
     printf("  sudo %s dump <rva:len> ...   读取运行中 WoW 指定 RVA 内存 (十六进制)\n", argv[0]);
-    printf("  sudo %s pin <rva_hex> [ms]   监视新启动的 WoW 并执行反和谐盲写测试\n", argv[0]);
+    printf("  sudo %s pin <rva_hex> [cvar_ptr_rva_hex] [ms] 监视新启动的 WoW 并执行反和谐盲写测试\n", argv[0]);
     return 1;
 }

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <mach/mach.h>
 
@@ -24,6 +25,7 @@ typedef enum {
 
 typedef struct {
     pid_t pid;
+    uint64_t start_time_us;     /* process start timestamp (us since epoch) for PID-reuse & age checks */
     cnwow_flavor_t flavor;
     char path[4096];
 } cnwow_proc_t;
@@ -69,7 +71,11 @@ bool cnwow_is_bnet_running(void);
 cnwow_flavor_t cnwow_flavor_from_path(const char *path);
 const char *cnwow_flavor_name(cnwow_flavor_t flavor);
 
+/* Read a "SET <key> \"<val>\"" entry from <flavor_dir>/WTF/Config.wtf (last occurrence wins). */
+bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap);
+
 /* Static Mach-O arm64 slice inspection (read-only, works before SIP change) */
+bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_binary_info_t *out, char *errbuf, size_t errcap);
 bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap);
 
 /* Mach task attachment & ASLR __TEXT base address resolution */
@@ -139,12 +145,28 @@ typedef struct {
     uint8_t first_seen_val;
     uint8_t last_seen_val;
     int32_t cvar_val_after;     /* [cvar_ptr + 0x14] after pin window, or -1 if unknown */
-    uint64_t saw_nonzero_cnt;   /* how many times WoW flipped default byte to non-zero and we immediately zeroed it */
+    uint64_t saw_nonzero_cnt;   /* how many times WoW flipped default byte to non-zero during startup */
+    uint64_t late_intercepts;   /* how many times WoW flipped default byte to non-zero during 2-min login guard */
     uint64_t cvar_init_ms;      /* ms when CVar* became non-NULL */
     uint64_t elapsed_ms;
     kern_return_t last_kr;
     char error[256];
 } cnwow_pin_report_t;
+
+typedef void (*cnwow_pin_phase1_cb_t)(const cnwow_pin_report_t *report, void *ctx);
+
+bool cnwow_pin_uncensor_ex(
+    pid_t pid,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,      /* optional (0 to skip post-pin CVar* verification) */
+    uint32_t duration_ms,
+    uint32_t guard_total_ms,    /* 0 = exit after startup; e.g. 120000 = 2-min low-power login guard */
+    const volatile sig_atomic_t *running_flag,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *report
+);
 
 bool cnwow_pin_uncensor(
     pid_t pid,
@@ -155,8 +177,16 @@ bool cnwow_pin_uncensor(
     cnwow_pin_report_t *report
 );
 
-/* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11) */
-int cnwow_patch_retail_locale(pid_t pid, int target_expansion);
+/* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11).
+ * raw_matched counts raw common_data copies; parsed_matched counts runtime parsed map entries
+ * (or legacy <=12.1.5 5-byte records) that are directly read by the UI. */
+typedef struct {
+    int patched;
+    int raw_matched;
+    int parsed_matched;
+} cnwow_retail_scan_t;
+
+int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats);
 
 #ifdef __cplusplus
 }

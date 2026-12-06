@@ -18,14 +18,16 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion           = "v1.12.0"
-private let kExpectedHelperVer    = "1.12.0"
+private let kAppVersion           = "v1.12.1"
+private let kExpectedHelperVer    = "1.12.1"
 private let kSockPath             = "/tmp/cnwow-patcher.sock"
 private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
 private let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
 private let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"
 private let kHideDockKey          = "CNWoWHideDockIcon"
+private let kChaosOnKey           = "CNWoWChaosOn"
+private let kChaosFixedKey        = "CNWoWChaosFixed"
 
 // MARK: - Custom Views
 final class StatusDotView: NSView {
@@ -123,6 +125,7 @@ struct HelperState {
     var chaosFixed = 0
     var enabled = true
     var fastGear = false
+    var retailPatchState = 0   // 0 = scanning, 1 = patched/verified, 2 = gave up, 3 = non-zhCN skipped
 }
 
 final class HelperClient {
@@ -133,7 +136,7 @@ final class HelperClient {
     private var state = HelperState()
 
     var onState: ((HelperState) -> Void)?
-    var onLog: ((String) -> Void)?
+    var onLog: ((String, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
     var isConnected: Bool {
@@ -174,6 +177,8 @@ final class HelperClient {
 
         var nosig: Int32 = 1
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        var rcvbuf: Int32 = 65536
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(s, F_SETFL, O_NONBLOCK)
         fd = s
         buffer.removeAll(keepingCapacity: true)
@@ -276,7 +281,10 @@ final class HelperClient {
             DispatchQueue.main.async { [weak self] in self?.onState?(st) }
         } else if tag == "LOG" {
             let msg = parts.dropFirst().joined(separator: "\t")
-            DispatchQueue.main.async { [weak self] in self?.onLog?(msg) }
+            DispatchQueue.main.async { [weak self] in self?.onLog?(msg, false) }
+        } else if tag == "HIST" {
+            let msg = parts.dropFirst().joined(separator: "\t")
+            DispatchQueue.main.async { [weak self] in self?.onLog?(msg, true) }
         } else if tag == "STATE" {
             for kv in parts.dropFirst() {
                 let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
@@ -294,6 +302,7 @@ final class HelperClient {
                 case "fixed":    state.chaosFixed = Int(pair[1]) ?? 0
                 case "enabled":  state.enabled = (pair[1] == "1")
                 case "gear":     state.fastGear = (pair[1] == "fast")
+                case "rpatch":   state.retailPatchState = Int(pair[1]) ?? 0
                 default: break
                 }
             }
@@ -351,6 +360,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var logLines: [String] = []
     private var chaosOn = false
     private var chaosFixed = 0
+    private var chaosSyncTarget: (on: Bool, fixed: Int)? = nil
+    private var cachedLocalSIP: Bool? = nil
+    private var probingLocalSIP = false
     private var uncensorEnabled = true
     private var launchingHelper = false
     private var pollTimer: Timer?
@@ -382,6 +394,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        chaosOn = UserDefaults.standard.bool(forKey: kChaosOnKey)
+        let savedFixed = UserDefaults.standard.integer(forKey: kChaosFixedKey)
+        chaosFixed = (savedFixed >= 0 && savedFixed <= 12) ? savedFixed : 0
         applyDockPolicy()
         detectInstalledClients()
         buildMainWindow()
@@ -389,14 +404,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupKeyEasterEgg()
 
         client.onState = { [weak self] st in self?.applyState(st) }
-        client.onLog = { [weak self] line in self?.appendLog(line) }
+        client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
             self?.latestState.connected = false
             self?.latestState.readyReceived = false
+            self?.chaosSyncTarget = nil
             self?.appendLog("[系统] 与核心服务断开连接")
             self?.refreshLocalIndicators()
         }
 
+        probeLocalSIPOnce()
         refreshLocalIndicators()
         connectOrStartHelper(interactive: true)
 
@@ -405,8 +422,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.client.isConnected {
                 self.client.sendCommand("PING")
             } else {
-                _ = self.client.connect()
-                self.refreshLocalIndicators()
+                if self.client.connect() {
+                    self.appendLog("[系统] 已重新连接到核心服务")
+                    self.sendModeToHelper()
+                } else {
+                    self.refreshLocalIndicators()
+                }
             }
         }
     }
@@ -565,11 +586,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Bottom controls
         chkChaos.font = NSFont.systemFont(ofSize: 13)
         chkChaos.contentTintColor = .textLight
+        chkChaos.state = chaosOn ? .on : .off
         chkChaos.target = self
         chkChaos.action = #selector(onChaosToggled)
         chkChaos.toolTip = "仅正式服 (_retail_) 生效：右键可固定 1.0~12.0 载入界面"
         chkChaos.frame = NSRect(x: 24, y: 20, width: 130, height: 22)
         chkChaos.onRightClick = { [weak self] ev in self?.showChaosMenu(event: ev) }
+        updateChaosLabel()
         root.addSubview(chkChaos)
 
         btnDaemon.bezelStyle = .rounded
@@ -819,21 +842,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func checkSIPLocally() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/csrutil")
-        p.arguments = ["status"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        do {
-            try p.run()
-            p.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return text.contains("Debugging Restrictions: disabled") || text.contains("status: disabled")
-        } catch {
-            return false
+    private func probeLocalSIPOnce() {
+        guard cachedLocalSIP == nil, !probingLocalSIP else { return }
+        probingLocalSIP = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/csrutil")
+            p.arguments = ["status"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            var ok = false
+            do {
+                try p.run()
+                p.waitUntilExit()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let text = String(data: data, encoding: .utf8) ?? ""
+                ok = text.contains("Debugging Restrictions: disabled") || text.contains("status: disabled")
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.probingLocalSIP = false
+                self.cachedLocalSIP = ok
+                if !self.client.isConnected {
+                    self.refreshLocalIndicators()
+                }
+            }
         }
     }
 
@@ -845,9 +881,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func refreshLocalIndicators() {
         if client.isConnected { return }
-        let sipOK = checkSIPLocally()
-        dotSIP.color = sipOK ? .dotGreen : .dotRed
-        lblSIP.stringValue = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
+        if let sipOK = cachedLocalSIP {
+            dotSIP.color = sipOK ? .dotGreen : .dotRed
+            lblSIP.stringValue = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
+            lblStatus.stringValue = sipOK ? "请点击右上角「授权启动」激活反和谐引擎" : "请先在恢复模式执行 csrutil enable --without debug"
+        } else {
+            dotSIP.color = .dotGray
+            lblSIP.stringValue = "SIP：检测中…"
+            lblStatus.stringValue = "正在检测系统环境…"
+            probeLocalSIPOnce()
+        }
 
         dotHelper.color = .dotOrange
         lblHelper.stringValue = "核心服务：未授权"
@@ -858,20 +901,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblBnet.stringValue = bnet ? "战网：运行中" : "战网：未运行"
 
         dotStatus.color = .dotOrange
-        lblStatus.stringValue = sipOK ? "请点击右上角「授权启动」激活反和谐引擎" : "请先在恢复模式执行 csrutil enable --without debug"
         lblHint.stringValue = bnet ? "多开/重开自动独立处理" : "⚠ 战网未运行，仅可查看登录界面"
         lblHint.textColor = bnet ? .hintGold : .dotOrange
         statusItem.button?.image = makeTrayImage(mode: .ready)
         statusMenuInfoItem.title = "CN-WoW Patcher · 未授权"
     }
 
+    private func saveChaosPrefs() {
+        UserDefaults.standard.set(chaosOn, forKey: kChaosOnKey)
+        UserDefaults.standard.set(chaosFixed, forKey: kChaosFixedKey)
+    }
+
+    private func sendModeToHelper() {
+        saveChaosPrefs()
+        chaosSyncTarget = (chaosOn, chaosFixed)
+        client.sendCommand("MODE\t\(chaosOn ? 1 : 0)\t\(chaosFixed)")
+    }
+
     private func applyState(_ st: HelperState) {
         latestState = st
+        cachedLocalSIP = st.sipOK
         uncensorEnabled = st.enabled
         swEnable.state = st.enabled ? .on : .off
         statusMenuEnableItem?.state = st.enabled ? .on : .off
         lblSwitch.stringValue = st.enabled ? "反和谐" : "已暂停"
         lblSwitch.textColor = st.enabled ? .dotGreen : .dotOrange
+
+        // Sync Chaos Mode UI cleanly without flickering on stale in-flight STATE packets
+        if let target = chaosSyncTarget {
+            if st.chaosOn == target.on && st.chaosFixed == target.fixed {
+                chaosSyncTarget = nil
+            }
+        } else if st.readyReceived {
+            if chaosOn != st.chaosOn || chaosFixed != st.chaosFixed {
+                chaosOn = st.chaosOn
+                chaosFixed = st.chaosFixed
+                chkChaos.state = chaosOn ? .on : .off
+                updateChaosLabel()
+                saveChaosPrefs()
+            }
+        }
 
         dotSIP.color = st.sipOK ? .dotGreen : .dotRed
         lblSIP.stringValue = st.sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
@@ -926,15 +995,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "failed":
                 statusText = "反和谐未命中，请重启游戏重试（查看日志）"
                 color = .dotRed
+            case "non_cn":
+                if st.hasRetail && st.retailPatchState == 1 {
+                    trayMode = .active
+                    color = .dotGreen
+                    statusText = st.chaosOn
+                        ? "非国服简体 · 混乱模式已生效 → \(st.expValue + 1).0"
+                        : "非国服简体 · 载入界面已生效 → \(st.expValue + 1).0"
+                } else if st.hasRetail && st.retailPatchState == 0 {
+                    color = .dotOrange
+                    statusText = "非国服简体 · 载入界面扫描中…"
+                } else {
+                    trayMode = .active
+                    color = .dotGreen
+                    statusText = "非国服客户端（无需反和谐，已自动跳过）"
+                }
             case "active":
                 trayMode = .active
                 color = .dotGreen
+                let retailSuffix: String
+                switch st.retailPatchState {
+                case 1:
+                    retailSuffix = st.chaosOn
+                        ? "混乱模式 → \(st.expValue + 1).0"
+                        : "载入界面 → \(st.expValue + 1).0"
+                case 2:
+                    retailSuffix = "载入界面未匹配"
+                case 3:
+                    retailSuffix = "非 zhCN 已跳过载入界面"
+                default:
+                    retailSuffix = "载入界面扫描中…"
+                }
                 if st.hasRetail && st.hasForever {
-                    statusText = "已生效 · 魔兽 Forever + 正式服 (\(st.expValue + 1).0)"
+                    statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
                 } else if st.hasRetail {
-                    statusText = st.chaosOn
-                        ? "已生效 · 正式服反和谐 + 混乱模式 → \(st.expValue + 1).0"
-                        : "已生效 · 正式服反和谐 + 载入界面 → \(st.expValue + 1).0"
+                    statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
                 } else {
                     statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
                 }
@@ -960,7 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func connectOrStartHelper(interactive: Bool) {
         if client.connect() {
             appendLog("[系统] 已连接到核心服务")
-            client.sendCommand("MODE\t\(chaosOn ? 1 : 0)\t\(chaosFixed)")
+            sendModeToHelper()
             return
         }
         guard interactive, !launchingHelper else { return }
@@ -1018,7 +1113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.launchingHelper = false
                 if connected {
                     self?.appendLog("[系统] 核心服务已启动并连接成功")
-                    self?.client.sendCommand("MODE\t\(self?.chaosOn == true ? 1 : 0)\t\(self?.chaosFixed ?? 0)")
+                    self?.sendModeToHelper()
                 } else {
                     self?.appendLog("[错误] 核心服务启动超时，请检查日志")
                     self?.refreshLocalIndicators()
@@ -1074,8 +1169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             </dict>
             </plist>
             """
-            let tmp = "/tmp/cnwow-daemon.plist"
-            try? plist.write(toFile: tmp, atomically: true, encoding: .utf8)
+            let tmp = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("cnwow-daemon-\(UUID().uuidString).plist")
+            do {
+                try plist.write(toFile: tmp, atomically: true, encoding: .utf8)
+            } catch {
+                appendLog("[错误] 无法写入临时配置文件: \(error.localizedDescription)")
+                return
+            }
             let qSrcBin = shellSingleQuote(srcBin)
             let qDstDir = shellSingleQuote(kPrivilegedHelperDir)
             let qDstBin = shellSingleQuote(kPrivilegedHelperPath)
@@ -1083,8 +1184,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let qPlist  = shellSingleQuote(kLaunchDaemonPlist)
             let cmd = """
             launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
-            pkill -f cnwow-helper 2>/dev/null || true; \
-            pkill -f com.cnwow.patcher.helper 2>/dev/null || true; \
+            pkill -x cnwow-helper 2>/dev/null || true; \
+            pkill -x com.cnwow.patcher.helper 2>/dev/null || true; \
             sleep 0.2; \
             mkdir -p \(qDstDir); \
             cp \(qSrcBin) \(qDstBin); \
@@ -1102,7 +1203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self?.appendLog("[系统] 免密后台服务已安装至 \(kPrivilegedHelperPath)，移动 App 位置不影响运行")
                     self?.updateDaemonButtonTitle()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        _ = self?.client.connect()
+                        if self?.client.connect() == true {
+                            self?.sendModeToHelper()
+                        }
                     }
                 } else {
                     try? FileManager.default.removeItem(atPath: tmp)
@@ -1217,7 +1320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func onChaosToggled() {
         chaosOn = (chkChaos.state == .on)
         updateChaosLabel()
-        client.sendCommand("MODE\t\(chaosOn ? 1 : 0)\t\(chaosFixed)")
+        sendModeToHelper()
     }
 
     private func updateChaosLabel() {
@@ -1251,7 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         chaosOn = true
         chkChaos.state = .on
         updateChaosLabel()
-        client.sendCommand("MODE\t1\t\(chaosFixed)")
+        sendModeToHelper()
     }
 
     @objc private func showMainWindow() {
@@ -1300,7 +1403,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func appendLog(_ line: String) {
+    private func appendLog(_ line: String, isHistory: Bool = false) {
+        if isHistory && logLines.contains(line) { return }
         logLines.append(line)
         if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
         refreshLogTextView()

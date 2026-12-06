@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -11,6 +13,7 @@
 #include <pthread/qos.h>
 #include <stdatomic.h>
 #include <sys/sysctl.h>
+#include <sys/mman.h>
 #include <libproc.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_vm.h>
@@ -18,6 +21,9 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <mach-o/dyld_images.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* Private libSystem symbol for checking SIP CSR flags (read-only query) */
 extern int csr_check(uint32_t mask);
@@ -68,6 +74,72 @@ const char *cnwow_flavor_name(cnwow_flavor_t flavor) {
     }
 }
 
+bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap) {
+    if (!exec_path || !key || !key[0] || !out || cap == 0) return false;
+    out[0] = '\0';
+
+    const char *app_marker = strstr(exec_path, "/World of Warcraft.app/");
+    if (!app_marker || app_marker == exec_path) return false;
+
+    size_t dir_len = (size_t)(app_marker - exec_path);
+    char wtf_path[4096];
+    if (dir_len + 16 >= sizeof(wtf_path)) return false;
+    memcpy(wtf_path, exec_path, dir_len);
+    snprintf(wtf_path + dir_len, sizeof(wtf_path) - dir_len, "/WTF/Config.wtf");
+
+    FILE *fp = fopen(wtf_path, "r");
+    if (!fp) return false;
+
+    size_t key_len = strlen(key);
+    char line[512];
+    bool found = false;
+    bool first_line = true;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *p = line;
+        if (first_line) {
+            first_line = false;
+            if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+                p += 3;
+            }
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "SET", 3) != 0) continue;
+        p += 3;
+        if (*p != ' ' && *p != '\t') continue;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, key, key_len) != 0) continue;
+        p += key_len;
+        if (*p != ' ' && *p != '\t') continue;
+        while (*p == ' ' || *p == '\t') p++;
+
+        char val[128];
+        size_t vlen = 0;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && *p != '\r' && *p != '\n' && vlen + 1 < sizeof(val)) {
+                val[vlen++] = *p++;
+            }
+        } else {
+            while (*p && !isspace((unsigned char)*p) && vlen + 1 < sizeof(val)) {
+                val[vlen++] = *p++;
+            }
+        }
+        val[vlen] = '\0';
+        if (vlen > 0) {
+            snprintf(out, cap, "%s", val);
+            found = true;
+        }
+    }
+
+    fclose(fp);
+    return found;
+}
+
+static pthread_mutex_t g_kproc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kinfo_proc *g_kproc_buf = NULL;
+static size_t g_kproc_cap = 0;
+
 int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
     if (out_bnet_running) *out_bnet_running = false;
     const char *wow_suffix  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
@@ -75,32 +147,54 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t buf_sz = 0;
-    struct kinfo_proc *procs = NULL;
     bool sysctl_ok = false;
 
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (sysctl(mib, 4, NULL, &buf_sz, NULL, 0) != 0 || buf_sz == 0) {
-            free(procs);
+    pthread_mutex_lock(&g_kproc_lock);
+
+    if (!g_kproc_buf || g_kproc_cap == 0) {
+        size_t need = 0;
+        if (sysctl(mib, 4, NULL, &need, NULL, 0) != 0 || need == 0) {
+            pthread_mutex_unlock(&g_kproc_lock);
             return 0;
         }
-        buf_sz += sizeof(struct kinfo_proc) * 32;
-        struct kinfo_proc *nbuf = (struct kinfo_proc *)realloc(procs, buf_sz);
+        need += sizeof(struct kinfo_proc) * 64;
+        struct kinfo_proc *nbuf = (struct kinfo_proc *)malloc(need);
         if (!nbuf) {
-            free(procs);
+            pthread_mutex_unlock(&g_kproc_lock);
             return 0;
         }
-        procs = nbuf;
-        if (sysctl(mib, 4, procs, &buf_sz, NULL, 0) == 0) {
+        g_kproc_buf = nbuf;
+        g_kproc_cap = need;
+    }
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        buf_sz = g_kproc_cap;
+        if (sysctl(mib, 4, g_kproc_buf, &buf_sz, NULL, 0) == 0) {
             sysctl_ok = true;
             break;
         }
         if (errno != ENOMEM) {
-            free(procs);
+            pthread_mutex_unlock(&g_kproc_lock);
             return 0;
         }
+        size_t need = 0;
+        if (sysctl(mib, 4, NULL, &need, NULL, 0) != 0 || need == 0) {
+            need = g_kproc_cap * 2;
+        } else {
+            need += sizeof(struct kinfo_proc) * 64;
+        }
+        if (need <= g_kproc_cap) need = g_kproc_cap + sizeof(struct kinfo_proc) * 64;
+        struct kinfo_proc *nbuf = (struct kinfo_proc *)realloc(g_kproc_buf, need);
+        if (!nbuf) {
+            pthread_mutex_unlock(&g_kproc_lock);
+            return 0;
+        }
+        g_kproc_buf = nbuf;
+        g_kproc_cap = need;
     }
+
     if (!sysctl_ok) {
-        free(procs);
+        pthread_mutex_unlock(&g_kproc_lock);
         return 0;
     }
 
@@ -108,9 +202,9 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
     int found = 0;
 
     for (int i = 0; i < count; i++) {
-        pid_t pid = procs[i].kp_proc.p_pid;
+        pid_t pid = g_kproc_buf[i].kp_proc.p_pid;
         if (pid <= 0) continue;
-        const char *comm = procs[i].kp_proc.p_comm;
+        const char *comm = g_kproc_buf[i].kp_proc.p_comm;
 
         bool maybe_wow  = (strncmp(comm, "World of War", 12) == 0 || strcmp(comm, "Wow") == 0);
         bool maybe_bnet = (out_bnet_running && !(*out_bnet_running) && strcmp(comm, "Battle.net") == 0);
@@ -122,6 +216,8 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
 
         if (maybe_wow && out && found < max_count && ends_with(pathbuf, wow_suffix)) {
             out[found].pid = pid;
+            out[found].start_time_us = (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_sec * 1000000ULL +
+                                       (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_usec;
             out[found].flavor = cnwow_flavor_from_path(pathbuf);
             snprintf(out[found].path, sizeof(out[found].path), "%s", pathbuf);
             found++;
@@ -130,7 +226,7 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
         }
     }
 
-    free(procs);
+    pthread_mutex_unlock(&g_kproc_lock);
     return found;
 }
 
@@ -155,7 +251,7 @@ static bool find_bytes(const uint8_t *hay, size_t hay_len, const uint8_t *needle
     return false;
 }
 
-bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap) {
+bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_binary_info_t *out, char *errbuf, size_t errcap) {
     memset(out, 0, sizeof(*out));
     if (errbuf && errcap > 0) errbuf[0] = '\0';
 
@@ -333,8 +429,8 @@ bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, cha
         out->data_const_end   = out->data_const_start + dconst_vmsize;
     }
 
-    /* Search __TEXT,__cstring for overrideArchive */
-    if (cstring_size > 0 && cstring_fileoff + cstring_size <= slice_size) {
+    /* Search __TEXT,__cstring for overrideArchive only when requested (skipped on cached launches) */
+    if (scan_strings && cstring_size > 0 && cstring_fileoff + cstring_size <= slice_size) {
         uint8_t *cbuf = (uint8_t *)malloc((size_t)cstring_size);
         if (cbuf) {
             if (fseeko(fp, (off_t)(slice_off + cstring_fileoff), SEEK_SET) == 0 &&
@@ -356,6 +452,10 @@ bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, cha
     snprintf(out->binary_path, sizeof(out->binary_path), "%s", binary_path);
     out->valid = true;
     return true;
+}
+
+bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap) {
+    return cnwow_inspect_binary_ex(binary_path, true, out, errbuf, errcap);
 }
 
 kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task) {
@@ -770,12 +870,16 @@ bool cnwow_auto_calibrate(
     return false;
 }
 
-bool cnwow_pin_uncensor(
+bool cnwow_pin_uncensor_ex(
     pid_t pid,
     const cnwow_binary_info_t *bin,
     uint64_t rva,
     uint64_t cvar_ptr_rva,
     uint32_t duration_ms,
+    uint32_t guard_total_ms,
+    const volatile sig_atomic_t *running_flag,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
     cnwow_pin_report_t *report
 ) {
     memset(report, 0, sizeof(*report));
@@ -787,6 +891,7 @@ bool cnwow_pin_uncensor(
     /* Hard safety guardrail: NEVER write outside __DATA */
     if (!bin || !bin->valid) {
         snprintf(report->error, sizeof(report->error), "无效的二进制段信息，拒绝写入");
+        if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
     if (rva < bin->data_rva_start || rva >= bin->data_rva_end) {
@@ -795,6 +900,7 @@ bool cnwow_pin_uncensor(
                  (unsigned long long)rva,
                  (unsigned long long)bin->data_rva_start,
                  (unsigned long long)bin->data_rva_end);
+        if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
 
@@ -804,13 +910,14 @@ bool cnwow_pin_uncensor(
         report->last_kr = kr;
         snprintf(report->error, sizeof(report->error),
                  "task_for_pid(%d) 失败: %s (kr=%d)", pid, mach_error_string(kr), kr);
+        if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
 
     uint64_t base = 0;
     char method[64] = {0};
     uint64_t wait_end = monotonic_ms() + 5000ULL;
-    while (!base && monotonic_ms() < wait_end) {
+    while (!base && monotonic_ms() < wait_end && (!running_flag || *running_flag)) {
         if (cnwow_get_main_base(task, &base, method, sizeof(method))) break;
         usleep(1000);
     }
@@ -818,6 +925,7 @@ bool cnwow_pin_uncensor(
     if (!base) {
         mach_port_deallocate(mach_task_self(), task);
         snprintf(report->error, sizeof(report->error), "等待 5 秒仍未获取到进程 %d 的 __TEXT 基址", pid);
+        if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
 
@@ -888,16 +996,20 @@ bool cnwow_pin_uncensor(
     uint64_t max_wait_ms = (duration_ms < 8000u) ? 8000ULL : (uint64_t)duration_ms;
     uint64_t hard_end_ms = start_ms + max_wait_ms;
 
+    _Atomic uint8_t *default_ptr = NULL;
+    _Atomic uint64_t *cvar_slot_ptr = NULL;
+    uint32_t zero32 = 0;
+
     if (remapped) {
         /*
-         * Layer 1 + Layer 2 shared-RAM nanosecond pin:
-         * - Polls WoW's physical __DATA page directly (~2 ns/iter, ~40 ns cross-core latency vs ~3000 ns syscall!)
+         * Phase 1 — Startup Nanosecond Pin (Layer 1 + Layer 2):
+         * - Polls WoW's physical __DATA page directly (~2 ns/iter)
          * - Immediately zeroes default_ptr whenever WoW flips it to 1
-         * - Immediately detects when CVar* (cvar_slot_ptr) becomes non-NULL and also pins [CVar* + 0x14] = 0
-         *   for 350ms post-init to guarantee StartupService reads 0 even under extreme CPU contention.
+         * - Detects when CVar* (cvar_slot_ptr) becomes non-NULL and also pins [CVar* + 0x14] = 0
+         *   for 350ms post-init to guarantee StartupService reads 0.
          */
-        _Atomic uint8_t *default_ptr = (_Atomic uint8_t *)(uintptr_t)(local_addr + (target_addr - map_start));
-        _Atomic uint64_t *cvar_slot_ptr = cvar_slot_addr
+        default_ptr = (_Atomic uint8_t *)(uintptr_t)(local_addr + (target_addr - map_start));
+        cvar_slot_ptr = cvar_slot_addr
             ? (_Atomic uint64_t *)(uintptr_t)(local_addr + (cvar_slot_addr - map_start))
             : NULL;
 
@@ -906,10 +1018,9 @@ bool cnwow_pin_uncensor(
         bool saw_cvar = false;
         uint64_t post_cvar_end_ms = hard_end_ms;
         uint64_t iters = 0;
-        uint32_t zero32 = 0;
         uint64_t last_cvar_write_iter = 0;
 
-        while (true) {
+        while (!running_flag || *running_flag) {
             uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
             if (v != 0) {
                 atomic_store_explicit(default_ptr, 0, memory_order_release);
@@ -928,7 +1039,6 @@ bool cnwow_pin_uncensor(
                         post_cvar_end_ms = now + 350ULL;
                         if (post_cvar_end_ms > hard_end_ms) post_cvar_end_ms = hard_end_ms;
                     }
-                    /* Layer 2: ensure [CVar* + 0x14] == 0 before StartupService reads it at 0x2CB9D04 */
                     if ((iters - last_cvar_write_iter) >= 64ULL || last_cvar_write_iter == 0) {
                         last_cvar_write_iter = iters;
                         if (mach_vm_write(task, (mach_vm_address_t)(cptr + 0x14ULL),
@@ -941,12 +1051,10 @@ bool cnwow_pin_uncensor(
 
             iters++;
             if ((iters & 4095ULL) == 0) {
-                /* Periodic unconditional store + time check */
                 atomic_store_explicit(default_ptr, 0, memory_order_release);
                 report->writes_ok++;
                 uint64_t now = monotonic_ms();
                 if (now >= post_cvar_end_ms || now >= hard_end_ms) break;
-                /* Check if target process died */
                 if ((iters & 65535ULL) == 0) {
                     if (kill(pid, 0) != 0 && errno == ESRCH) {
                         break;
@@ -954,13 +1062,11 @@ bool cnwow_pin_uncensor(
                 }
             }
         }
-
-        mach_vm_deallocate(mach_task_self(), local_addr, (mach_vm_size_t)map_size);
     } else {
         /* Fallback: zero-sleep tight mach_vm_write loop */
         uint64_t end_ms = start_ms + (uint64_t)duration_ms;
         uint64_t iters = 0;
-        while (true) {
+        while (!running_flag || *running_flag) {
             if ((iters & 63ULL) == 0 && monotonic_ms() >= end_ms) break;
             iters++;
 
@@ -985,18 +1091,77 @@ bool cnwow_pin_uncensor(
         report->last_seen_val = after_val;
     }
     report->cvar_val_after = read_cvar_int_value(task, base, cvar_ptr_rva);
-
-    mach_port_deallocate(mach_task_self(), task);
     report->ok = (report->writes_ok > 0);
     if (!report->ok) {
         snprintf(report->error, sizeof(report->error),
                  "mach_vm_write 全部失败 (last kr=%d: %s)", report->last_kr, mach_error_string(report->last_kr));
     }
+
+    /* Immediately report Phase 1 completion so UI turns green in <1s */
+    if (on_phase1) on_phase1(report, cb_ctx);
+
+    /*
+     * Phase 2 — Low-Power Login Re-Registration Guard (up to guard_total_ms, e.g. 120s):
+     * Drops to E-core UTILITY QoS and checks shared physical RAM once every 50ms (~0.00% CPU,
+     * zero syscalls unless WoW re-registers overrideArchive=1 during login). Releases task port
+     * and mapping immediately on window end or target exit.
+     */
+    if (report->ok && guard_total_ms > 0 && (!running_flag || *running_flag)) {
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        uint64_t guard_end_ms = start_ms + (uint64_t)guard_total_ms;
+        uint32_t ticks = 0;
+        while (monotonic_ms() < guard_end_ms && (!running_flag || *running_flag)) {
+            usleep(50000); /* 50ms */
+            ticks++;
+            if ((ticks % 20u) == 0) {
+                if (kill(pid, 0) != 0 && errno == ESRCH) break;
+            }
+            if (remapped && default_ptr) {
+                uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
+                if (v != 0) {
+                    atomic_store_explicit(default_ptr, 0, memory_order_release);
+                    report->late_intercepts++;
+                    report->writes_ok++;
+                    if (cvar_slot_ptr) {
+                        uint64_t cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
+                        if (cptr >= 0x10000ULL && (cptr & 0x7ULL) == 0) {
+                            mach_vm_write(task, (mach_vm_address_t)(cptr + 0x14ULL),
+                                          (vm_offset_t)(uintptr_t)&zero32, sizeof(zero32));
+                        }
+                    }
+                }
+            } else {
+                uint8_t v = 0;
+                if (!cnwow_vm_read(task, target_addr, &v, 1)) break;
+                if (v != 0) {
+                    if (mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1) == KERN_SUCCESS) {
+                        report->late_intercepts++;
+                        report->writes_ok++;
+                    }
+                }
+            }
+        }
+    }
+
+    if (remapped && local_addr != 0) {
+        mach_vm_deallocate(mach_task_self(), local_addr, (mach_vm_size_t)map_size);
+    }
+    mach_port_deallocate(mach_task_self(), task);
     return report->ok;
 }
 
+bool cnwow_pin_uncensor(
+    pid_t pid,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    uint32_t duration_ms,
+    cnwow_pin_report_t *report
+) {
+    return cnwow_pin_uncensor_ex(pid, bin, rva, cvar_ptr_rva, duration_ms, 0, NULL, NULL, NULL, report);
+}
+
 /* ---- Retail (_retail_) Loading Screen Fix: ClientDisplayExpansion (6 -> target) ---- */
-static const uint8_t LOCALE_PREFIX[3] = { 0x64, 0x62, 0x96 };
 static const uint8_t RAW_CDE[24] = {
     0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
     0x10,0,0,0, 0x01,0,0,0
@@ -1013,86 +1178,177 @@ static bool contains_bytes(const uint8_t *hay, size_t haylen, const uint8_t *nee
     return false;
 }
 
-static int scan_retail_chunk(mach_port_t task, const uint8_t *buf, size_t size, uint64_t base_addr, int target, size_t limit) {
-    int patched = 0;
-    for (size_t i = 0; i + 24 <= size; i++) {
-        if (i >= limit) break;
-        /* <= 12.1.5: 5-byte Locale record */
-        if (buf[i] == LOCALE_PREFIX[0] && buf[i+1] == LOCALE_PREFIX[1] &&
-            buf[i+2] == LOCALE_PREFIX[2] && buf[i+4] == 0x01) {
+static inline void check_retail_at(
+    mach_port_t task,
+    const uint8_t *buf,
+    size_t size,
+    uint64_t base_addr,
+    int target,
+    size_t i,
+    int *patched,
+    int *raw_matched,
+    int *parsed_matched
+) {
+    uint8_t b0 = buf[i];
+    if (b0 == 0x64) {
+        /* <= 12.1.5: 5-byte Locale record (direct UI read -> counts as parsed_matched) */
+        if (i + 5 <= size && buf[i+1] == 0x62 && buf[i+2] == 0x96 && buf[i+4] == 0x01) {
+            (*parsed_matched)++;
             uint8_t want = (uint8_t)(0x40 + target * 2);
             if (buf[i+3] != want) {
                 if (mach_vm_write(task, base_addr + i + 3, (vm_offset_t)(uintptr_t)&want, 1) == KERN_SUCCESS)
-                    patched++;
+                    (*patched)++;
             }
         }
+        return;
+    }
+    if (b0 == 0x06 && i + 12 <= size && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0) {
         /* 12.1.7+: raw common_data copy */
-        if (buf[i] == 0x06 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
-            memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
+        if (i + 24 <= size && memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
+            (*raw_matched)++;
             uint32_t want = (uint32_t)target;
             uint32_t cur = 0;
             memcpy(&cur, buf + i + 4, 4);
             if (cur != want) {
                 if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS)
-                    patched++;
+                    (*patched)++;
             }
         }
-        /* 12.1.7+: parsed runtime map entry for record 6 */
-        if (i + 12 <= size &&
-            buf[i] == 0x06 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0 &&
-            memcmp(buf + i + 8, SENTINEL, 4) == 0) {
+        /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI) */
+        if (memcmp(buf + i + 8, SENTINEL, 4) == 0) {
             size_t lo = i > 0x100 ? i - 0x100 : 0;
             size_t hi = i + 0x100;
             if (hi > size) hi = size;
             if (contains_bytes(buf + lo, hi - lo, PAIR_65, 8) &&
                 contains_bytes(buf + lo, hi - lo, PAIR_84, 8)) {
+                (*parsed_matched)++;
                 uint32_t want = (uint32_t)target;
                 uint32_t cur = 0;
                 memcpy(&cur, buf + i + 4, 4);
                 if (cur != want) {
                     if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS)
-                        patched++;
+                        (*patched)++;
                 }
             }
         }
     }
+}
+
+static int scan_retail_chunk(
+    mach_port_t task,
+    const uint8_t *buf,
+    size_t size,
+    uint64_t base_addr,
+    int target,
+    size_t scan_start,
+    size_t scan_end,
+    int *out_raw_matched,
+    int *out_parsed_matched
+) {
+    int patched = 0;
+    int raw_matched = 0;
+    int parsed_matched = 0;
+    if (scan_end > size) scan_end = size;
+    size_t i = scan_start;
+
+#if defined(__aarch64__)
+    /* ARM64 NEON 16-byte SIMD fast filter: skips 99.95% of heap in 4 instructions per 16 bytes.
+     * Every valid signature starts with either (0x06, 0x00) or (0x64, 0x62). */
+    const uint8x16_t v06 = vdupq_n_u8(0x06);
+    const uint8x16_t v00 = vdupq_n_u8(0x00);
+    const uint8x16_t v64 = vdupq_n_u8(0x64);
+    const uint8x16_t v62 = vdupq_n_u8(0x62);
+    while (i + 16 <= scan_end && i + 17 <= size) {
+        uint8x16_t a = vld1q_u8(buf + i);
+        uint8x16_t b = vld1q_u8(buf + i + 1);
+        uint8x16_t m1 = vandq_u8(vceqq_u8(a, v06), vceqq_u8(b, v00));
+        uint8x16_t m2 = vandq_u8(vceqq_u8(a, v64), vceqq_u8(b, v62));
+        if (vmaxvq_u8(vorrq_u8(m1, m2)) != 0) {
+            for (size_t k = i; k < i + 16; k++) {
+                check_retail_at(task, buf, size, base_addr, target, k, &patched, &raw_matched, &parsed_matched);
+            }
+        }
+        i += 16;
+    }
+#endif
+
+    for (; i < scan_end && i + 5 <= size; i++) {
+        check_retail_at(task, buf, size, base_addr, target, i, &patched, &raw_matched, &parsed_matched);
+    }
+    if (out_raw_matched) *out_raw_matched += raw_matched;
+    if (out_parsed_matched) *out_parsed_matched += parsed_matched;
     return patched;
 }
 
+#define RETAIL_CHUNK_BYTES (4u * 1024u * 1024u)
+#define RETAIL_BACK_OVL    0x100u
+#define RETAIL_FWD_OVL     0x220u
+
+typedef struct {
+    uint64_t read_addr;
+    size_t want;
+    size_t scan_start;
+    size_t scan_end;
+} retail_slice_t;
+
 typedef struct {
     mach_port_t task;
-    uint64_t base;
-    uint64_t size;
+    const retail_slice_t *slices;
+    int nslices;
     int target;
-    int result;
-} retail_scan_job_t;
+    _Atomic int next_idx;
+} retail_pool_t;
 
-static void *retail_scan_worker(void *arg) {
-    retail_scan_job_t *job = (retail_scan_job_t *)arg;
-    job->result = 0;
-    const size_t CHUNK = 4 * 1024 * 1024;
-    size_t buf_cap = (job->size < CHUNK + 0x220) ? (size_t)job->size : (CHUNK + 0x220);
-    uint8_t *buf = (uint8_t *)malloc(buf_cap);
-    if (!buf) return NULL;
-    for (uint64_t off = 0; off < job->size; off += CHUNK) {
-        size_t chunk = (job->size - off < CHUNK) ? (size_t)(job->size - off) : CHUNK;
-        size_t want  = (job->size - off < CHUNK + 0x220) ? (size_t)(job->size - off) : (CHUNK + 0x220);
+typedef struct {
+    retail_pool_t *pool;
+    int patched;
+    int raw_matched;
+    int parsed_matched;
+} retail_worker_ctx_t;
+
+static void *retail_pool_worker(void *arg) {
+    retail_worker_ctx_t *ctx = (retail_worker_ctx_t *)arg;
+    retail_pool_t *pool = ctx->pool;
+    ctx->patched = 0;
+    ctx->raw_matched = 0;
+    ctx->parsed_matched = 0;
+
+    /* One mmap buffer per worker thread (4 total per scan, instead of hundreds),
+     * returned immediately to macOS via munmap when scan finishes. */
+    size_t buf_cap = RETAIL_BACK_OVL + RETAIL_CHUNK_BYTES + RETAIL_FWD_OVL;
+    void *raw = mmap(NULL, buf_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (raw == MAP_FAILED) return NULL;
+    uint8_t *buf = (uint8_t *)raw;
+
+    while (true) {
+        int idx = atomic_fetch_add_explicit(&pool->next_idx, 1, memory_order_relaxed);
+        if (idx >= pool->nslices) break;
+        const retail_slice_t *sl = &pool->slices[idx];
         mach_vm_size_t got = 0;
-        if (mach_vm_read_overwrite(job->task, job->base + off, want, (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS && got > 0) {
-            job->result += scan_retail_chunk(job->task, buf, (size_t)got, job->base + off, job->target, chunk);
+        if (mach_vm_read_overwrite(pool->task, (mach_vm_address_t)sl->read_addr,
+                                   (mach_vm_size_t)sl->want,
+                                   (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS &&
+            got > sl->scan_start) {
+            ctx->patched += scan_retail_chunk(
+                pool->task, buf, (size_t)got, sl->read_addr,
+                pool->target, sl->scan_start, sl->scan_end,
+                &ctx->raw_matched, &ctx->parsed_matched
+            );
         }
     }
-    free(buf);
+
+    munmap(raw, buf_cap);
     return NULL;
 }
 
-int cnwow_patch_retail_locale(pid_t pid, int target_expansion) {
+int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
 
-    int cap = 256, nj = 0;
-    retail_scan_job_t *jobs = (retail_scan_job_t *)malloc(sizeof(retail_scan_job_t) * (size_t)cap);
-    if (!jobs) {
+    int cap = 512, ns = 0;
+    retail_slice_t *slices = (retail_slice_t *)malloc(sizeof(retail_slice_t) * (size_t)cap);
+    if (!slices) {
         mach_port_deallocate(mach_task_self(), task);
         return 0;
     }
@@ -1111,38 +1367,74 @@ int cnwow_patch_retail_locale(pid_t pid, int target_expansion) {
         bool rw = ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
         bool exec = ((info.protection & VM_PROT_EXECUTE) != 0);
         if (rw && !exec && !info.shared && size > 0 && size <= 0x80000000ULL) {
-            if (nj == cap) {
-                cap *= 2;
-                retail_scan_job_t *njobs = (retail_scan_job_t *)realloc(jobs, sizeof(retail_scan_job_t) * (size_t)cap);
-                if (!njobs) break;
-                jobs = njobs;
+            /* Slice each region into 4MB work-stealing chunks so all 4 cores balance even huge heaps */
+            for (uint64_t off = 0; off < (uint64_t)size; off += RETAIL_CHUNK_BYTES) {
+                if (ns == cap) {
+                    cap *= 2;
+                    retail_slice_t *nsl = (retail_slice_t *)realloc(slices, sizeof(retail_slice_t) * (size_t)cap);
+                    if (!nsl) goto done_enum;
+                    slices = nsl;
+                }
+                size_t chunk_len = ((uint64_t)size - off < RETAIL_CHUNK_BYTES)
+                                       ? (size_t)((uint64_t)size - off)
+                                       : RETAIL_CHUNK_BYTES;
+                size_t back = (off >= RETAIL_BACK_OVL) ? RETAIL_BACK_OVL : (size_t)off;
+                uint64_t rem_after = (uint64_t)size - (off + chunk_len);
+                size_t fwd = (rem_after >= RETAIL_FWD_OVL) ? RETAIL_FWD_OVL : (size_t)rem_after;
+                slices[ns].read_addr  = (uint64_t)addr + (off - back);
+                slices[ns].want       = back + chunk_len + fwd;
+                slices[ns].scan_start = back;
+                slices[ns].scan_end   = back + chunk_len;
+                ns++;
             }
-            jobs[nj].task = task;
-            jobs[nj].base = (uint64_t)addr;
-            jobs[nj].size = (uint64_t)size;
-            jobs[nj].target = target_expansion;
-            jobs[nj].result = 0;
-            nj++;
         }
         if (addr + size <= addr) break;
         addr += size;
     }
 
-    int total = 0;
+done_enum:
+    if (ns == 0) {
+        free(slices);
+        mach_port_deallocate(mach_task_self(), task);
+        return 0;
+    }
+
+    retail_pool_t pool;
+    pool.task = task;
+    pool.slices = slices;
+    pool.nslices = ns;
+    pool.target = target_expansion;
+    atomic_init(&pool.next_idx, 0);
+
     enum { NT = 4 };
-    for (int i = 0; i < nj; i += NT) {
-        pthread_t th[NT];
-        int nt = 0;
-        for (int t = 0; t < NT && i + t < nj; t++) {
-            if (pthread_create(&th[nt], NULL, retail_scan_worker, &jobs[i + t]) == 0) nt++;
-        }
-        for (int t = 0; t < nt; t++) {
-            pthread_join(th[t], NULL);
-            total += jobs[i + t].result;
+    int nworkers = (ns < NT) ? ns : NT;
+    pthread_t th[NT];
+    retail_worker_ctx_t wctx[NT];
+    bool spawned[NT] = {0};
+
+    for (int t = 0; t < nworkers; t++) {
+        wctx[t].pool = &pool;
+        if (pthread_create(&th[t], NULL, retail_pool_worker, &wctx[t]) == 0) {
+            spawned[t] = true;
+        } else {
+            retail_pool_worker(&wctx[t]);
         }
     }
 
-    free(jobs);
+    int total = 0, total_raw = 0, total_parsed = 0;
+    for (int t = 0; t < nworkers; t++) {
+        if (spawned[t]) pthread_join(th[t], NULL);
+        total += wctx[t].patched;
+        total_raw += wctx[t].raw_matched;
+        total_parsed += wctx[t].parsed_matched;
+    }
+
+    free(slices);
     mach_port_deallocate(mach_task_self(), task);
+    if (out_stats) {
+        out_stats->patched = total;
+        out_stats->raw_matched = total_raw;
+        out_stats->parsed_matched = total_parsed;
+    }
     return total;
 }
