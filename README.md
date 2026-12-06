@@ -1,83 +1,102 @@
 # CN-WoW Patcher for macOS
 
-《魔兽世界》国服客户端 **macOS (Apple Silicon `arm64`)** 原生反和谐与载入界面修复工具，灵感与功能完全对齐 Windows 原版 [adavak/CNWoW_Patcher v1.11.0](https://github.com/adavak/CNWoW_Patcher/tree/v1.11.0)。
+《魔兽世界》国服 **macOS（Apple Silicon `arm64`）** 原生反和谐与正式服载入界面修复工具，灵感与核心机制参考 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)，并结合 macOS 特性进行了原生重写与深度优化。
 
 采用 **Swift / AppKit 原生界面 + 纯 C Mach VM 核心引擎**双层分离架构，零第三方依赖，**绝不修改或重签名暴雪官方客户端文件**。
 
----
-
-## 核心功能
-
-* **反和谐（魔兽 Forever `_forever_` & 正式服 `_retail_`）**
-  * 新版国服客户端启动约 759ms 时会把 `overrideArchive` 默认值字节强制写为 `1`（导致传统改 `Config.wtf` / `/console` 失效）。
-  * 本工具在游戏进程启动瞬间（自适应 500ms 省电 / 15ms 高速轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续压测 100% 命中，单次锁定仅耗时 ~0.6～0.8 秒，冷启动最长支持 8 秒动态等待）。
-* **更新日志**
-  * **v1.12.2（服务器区域门控精简）**：
-    * **统一按登录服务器判定，不再区分客户端语言**：移除了冗余的 `textLocale` 语言判断与外服简体分支——只要登录国服（`SET portal "CN"`），无论简中、繁中还是英文客户端均完整执行反和谐与正式服 12.0 载入界面修复；登录外服（美/欧/台服等，无论什么语言）全部跳过，彻底不附加也不扫描外服进程。
-  * **v1.12.1（对齐原版 v1.17 核心策略 + 正式服深度优化与稳定性修复）**：
-    * **2 分钟极低功耗登录续护**：反和谐在启动 0.8s 内完成共享内存直写锁定并立刻报绿生效后，继续以 `QOS_CLASS_UTILITY` 零系统调用方式每 50ms 轻守护至进程启动满 2 分钟，防止部分账号在登录阶段重新注册 `overrideArchive`；满 2 分钟或游戏退出即刻释放句柄与内存映射。
-    * **区域门控**：自动读取客户端 `WTF/Config.wtf`，按 `SET portal "CN"` 识别国服客户端，避免误介入非国服进程。
-    * **正式服载入界面扫描重构（ARM64 NEON 加速 + 抢跑登录首屏）**：扫描引擎升级为 ARM64 NEON 16 字节 SIMD 向量过滤 + 4 核任务窃取分片池，扫堆速度提升一个数量级，启动前 10 秒以 150ms 节奏抢在登录首屏选图前完成修正；区分「原始副本」与「运行时解析表」，就绪后复核一次即彻底停手（同时支持最长 2 分钟冷启动窗口）；修复混乱模式 `7.0` 无限扫堆、`7.0` 彩蛋与跨块边界问题；扫堆缓冲改用 `mmap`/`munmap` 扫完即归还系统内存（常驻内存从 ~16.5 MB 降至 ~2.6 MB）。
-    * **内置正式服实测偏移 + 启动加速**：新增内置正式服 `12.1.7.71319`（`arm64`）实测偏移（`RVA 0x63656B8`），正式服与魔兽 Forever 双版本开箱零延迟生效；命中 UUID 缓存时跳过 4MB `__cstring` 磁盘扫描；进程追踪加入启动时间戳校验防止 PID 复用误判。
-    * **待机功耗优化**：进程扫描复用缓冲区实现单次 `sysctl` 零分配查询，三档自适应轮询（点击启动 15ms 突发 / 战网运行 40ms / 战网关闭 500ms），战网常驻待机 CPU 降低一半以上。
-    * **并发、日志回看与界面同步修复**：消除后台服务 IPC 跨线程 `close(fd)` 竞态与非阻塞 `recv(EAGAIN)` 误断连；后台新增最近 50 条内存环形日志缓存（不写磁盘，随时打开「日志」即可回看）；异步缓存本机 SIP 检测；持久化混乱模式选项并双向同步状态，正式服状态栏按真实扫描结果准确展示。
-  * **v1.12.0（macOS 原生化大升级）**：
-    * **极低功耗进程监控**：用单次 `sysctl(KERN_PROC_ALL)` 过滤取代全量 `proc_pidpath` 遍历（系统调用减少 99%+），并支持两档自适应频率（战网未运行时 500ms 省电待机，战网运行或点击启动时自动切 15ms 高速档）。
-    * **全盘/全版本自动发现**：通过 macOS LaunchServices + `Battle.net.config` 自动识别装在任意目录或外置 SSD 上的魔兽客户端（`_forever_` / `_retail_` / `_classic_` / `_classic_era_` / `_classic_titan_` / `_anniversary_`），自动读取 `.flavor.info`。
-    * **更安全的系统规范**：偏移缓存迁至 `root:wheel (0644)` 的 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`；免密后台服务固定安装至 `/Library/PrivilegedHelperTools/com.cnwow.patcher.helper`，移动 `.app` 位置不再失效，且支持版本不一致检测与一键更新。
-    * **Mac 原生交互**：新增主界面与菜单栏同步的**反和谐一键暂停/启用开关**（无需卸载后台服务），支持菜单栏直接「进入游戏」及**「隐藏 Dock 图标（仅菜单栏运行）」**模式。
-  * **v1.11.2**：修复点击 App 内「进入游戏」按钮启动魔兽约 11 秒后触发 macOS 隐私框架（TCC 麦克风权限责任进程）崩溃 `SIGABRT` 的问题——改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份拉起 `World of Warcraft.app`，与战网启动行为完全一致。
-  * **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级，解决后台服务偶发未命中问题（实测命中率 10/10 = 100%）；修复切换免密服务时可能出现双 `cnwow-helper` 实例的问题。
-  * **v1.11.0**：首个 macOS Apple Silicon 原生版本，完整对齐上游 `v1.11.0`。
-* **自动偏移校准 + UUID 缓存（兼容未来小更新）**
-  * 已内置魔兽 Forever `1.60.1.71309`（`RVA 0x6326BD8`）与正式服 `12.1.7.71319`（`RVA 0x63656B8`）的 `arm64` 实测偏移，开箱零延迟生效。
-  * 遇到新版本（新 Mach-O `LC_UUID`）时，自动扫描运行时解密后的 ARM64 `__TEXT,__text`，通过 `"overrideArchive"` 字符串的 `ADRP + ADD` 引用与 `CVarBool` 构造函数自动推导新版本偏移并缓存到 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`。
-  * **安全护栏**：写入前严格校验目标 RVA 必须位于 `__DATA` 可写段内，绝不触碰 `__TEXT` 代码段。
-* **载入界面修复（仅正式服 `_retail_`，魔兽 Forever 自动跳过）**
-  * 扫描私有可写堆内存修改 DB2 `Locale` 的 `ClientDisplayExpansion`（`6 → 11`，解除国服 7.0 军团载入界面锁定）。
-  * 支持**混乱模式**（每次启动随机 1.0–12.0 历代登录界面；右键复选框可固定任意版本）。
-* **原生 macOS 体验**
-  * 顶部菜单栏常驻图标，关闭主窗口自动隐藏后台运行，支持多开独立处理。
-  * 一键切换 **「免密后台服务」**（LaunchDaemon）：开启后双击 App 无需每次输密码，甚至不开主界面直接从战网进游戏也能后台自动生效。
+> **重要机制说明（12.1.7+）**：当前版本是否和谐**完全由登录的服务器区域决定，与客户端语言（简中 / 繁中 / 英文）无关**——无论何种语言的客户端，登录**国服**都会被强制和谐（且改 `Config.wtf` / `/console` 均已失效）；而登录美/欧/台服等非国服服务器则天然无和谐且界面正常。因此本工具统一按 `SET portal "CN"` 识别国服：登国服全语言客户端完整处理，登外服全部跳过、绝不附加外服进程。
 
 ---
 
-## 系统前提（必读）
+## 快速上手（3 步完成安装与设置）
 
-* **硬件与系统**：Apple Silicon Mac（M1 / M2 / M3 / M4 / M5 及后续全系 `arm64` 芯片，macOS 14.0+）。
-* **SIP 调试限制**：暴雪官方 `World of Warcraft.app` 启用了 Hardened Runtime（无 `get-task-allow`），macOS 默认会阻止任何外部程序（包括 `root`）对其调用 `task_for_pid()`。因此使用前需在恢复模式**仅放开调试限制**（保留文件系统、内核扩展等其余全部 SIP 保护）：
+### 适用环境
+* **机型与系统**：Apple Silicon Mac（M1 / M2 / M3 / M4 / M5 及后续全系 `arm64` 芯片，**macOS 14.0+**；不支持 Intel Mac）。
+* **已实测并内置偏移的客户端**：**正式服（`_retail_` `12.1.7.71319`）**、**魔兽 Forever / 无限服（`_forever_` `1.60.1.71309`）**，开箱零延迟生效。其他怀旧系客户端或未来小更新会在首次启动时自动校准偏移。
 
-### 恢复模式操作步骤（约 2 分钟）
+---
 
-1. 点左上角苹果菜单 → **关机**。
-2. **长按电源键 / Touch ID 键不松手**，直到屏幕出现 **“正在载入启动选项”** 再松开。
-3. 点击 **“选项”** → **“继续”** → 选择管理员账号并输入密码。
-4. 顶部菜单栏点击 **“实用工具” → “终端”**，执行：
+### 第 1 步：放开 macOS SIP 调试限制（仅需做一次，约 2 分钟）
+
+暴雪官方 `World of Warcraft.app` 启用了 Hardened Runtime，macOS 默认会阻止任何外部程序（包括 `root`）读写其运行内存。使用前需在恢复模式**仅放开调试限制**（文件系统保护、内核扩展保护、系统签名卷等其余全部 SIP 防护均保持开启，随时可一键还原）：
+
+1. 点击屏幕左上角苹果菜单 `` → **关机**（请彻底关机，不要选重启）。
+2. 等屏幕完全黑屏后，**长按电源键 / Touch ID 键不松手**（约 5～10 秒），直到屏幕下方出现 **「正在载入启动选项」** 再松开。
+3. 点击 **「选项」** → **「继续」**，选择你的管理员账号并输入开机密码。
+4. 在顶部菜单栏点击 **「实用工具」→「终端」**，输入以下命令并回车：
    ```bash
    csrutil enable --without debug
    ```
-5. 执行完成后输入 `reboot` 回车重启回到系统。
-
-> **如何随时还原出厂 SIP？** 再次进入恢复模式终端执行 `csrutil enable` 并重启即可 100% 恢复。
+5. 按提示输入 `y` 并输入管理员密码确认；执行完成后输入 `reboot` 回车重启回到系统。
+6. **验证是否成功**：回到桌面后打开 macOS「终端」执行 `csrutil status`，看到 **`Debugging Restrictions: disabled`** 即表示设置成功。
 
 ---
 
-## 安装与使用
+### 第 2 步：下载、安装与放行 App
 
-### 方式一：下载预编译版本（Releases）
-
-1. 前往本仓库 **Releases** 页面下载 `CN-WoW-Patcher-Mac-*-arm64.zip` 并解压。
-2. 将 `CN-WoW Patcher.app` 拖入「应用程序（`/Applications`）」文件夹。
-3. **如遇“已损坏 / 无法验证开发者 / 双击打不开”**（由于未使用付费 Apple Developer 证书公证），在终端执行：
+1. 前往本仓库 **[Releases](https://github.com/vecelli12/CNWoW-Patcher-Mac/releases/latest)** 页面，下载最新的 `CN-WoW-Patcher-Mac-v*-arm64.zip` 并双击解压。
+2. 将解压出的 **`CN-WoW Patcher.app`** 拖入 **「应用程序（`/Applications`）」** 文件夹。
+3. **如首次打开提示「已损坏，无法打开」或「无法验证开发者」**（个人开源编译未使用付费 Apple 开发者公证证书，macOS 会默认拦截浏览器下载的应用），打开「终端」执行以下两行命令即可放行：
    ```bash
    xattr -cr "/Applications/CN-WoW Patcher.app"
    codesign --force --deep --sign - "/Applications/CN-WoW Patcher.app"
    ```
-4. 双击打开 `CN-WoW Patcher.app`：
-   * 首次打开会弹出系统密码框以启动底层核心服务（若希望以后免输密码，可点击右下角 **「安装免密服务」**）。
-   * 保持程序运行（或已装免密后台服务），从**战网**或点击 App 内 **「▶ 进入游戏」** 启动游戏即可；状态栏变绿并显示 `已生效` 即成功。
 
-### 方式二：从源码本地编译
+---
+
+### 第 3 步：启动授权与进入游戏
+
+双击打开 `/Applications/CN-WoW Patcher.app`，确认左上角显示 **「SIP 调试：已放行」**（绿灯），随后任选以下一种运行方式：
+
+* **方式 A（推荐）：安装免密后台服务**
+  * 点击主界面右下角 **「安装免密服务」** 并输入一次 Mac 管理员密码。
+  * 安装后开机自动在后台静默省电待命，**以后玩游戏甚至无需打开本 App 窗口**，直接从战网点「进入游戏」即可自动生效。
+  * 后台服务固定安装于系统标准目录，之后移动或整理 `.app` 不影响运行。
+* **方式 B：按需临时授权**
+  * 不安装后台服务，每次打开 App 点击右上角 **「授权启动」** 输入密码，保持 App 运行即可（关闭主窗口会自动最小化到顶部菜单栏 `12` 图标继续工作，彻底退出时后台进程自动退出）。
+
+**进入游戏（顺序很关键）**：
+* 确保本工具（或免密后台服务）**已经在运行**，然后再从**战网**点击「进入游戏」，或直接点击 App 内的 **「▶ 进入游戏」**（两种方式效果完全一致，支持多开及外置硬盘/自定义安装目录）。
+* 主界面状态变绿并显示 **`已生效`** 即成功；点击右下角 **「日志」** 可随时查看最近 50 条详细生效记录。
+
+---
+
+## 常见问题（FAQ）
+
+* **Q1：日志显示反和谐已生效，为什么正式服我的亡灵角色还是没骨头？**
+  * 正式服从 9.0 起为亡灵新增了外观选项 **「皮肤类型」（完整 / 腐朽 / 露骨）**，原本已建好的亡灵角色默认可能是「完整」皮肤。反和谐生效后，前往主城**理发店**或在**创建新角色**界面将「皮肤类型」切为 **「露骨」** 即可显示完整骨骼（魔兽 Forever 生效后会自动露骨）。
+* **Q2：我已经开着游戏才打开本工具，为什么没有生效？**
+  * 反和谐必须在客户端启动瞬间拦截 `overrideArchive` 注册，若游戏已在运行，退出并重新启动一次游戏即可。
+* **Q3：魔兽小版本更新后失效了怎么办？**
+  * 无需等待软件发版或手动修改配置文件。游戏更新后正常启动一次，后台会自动扫描解密后的内存并推导新版本偏移写入缓存，待提示校准成功后**重启一次游戏**即恢复零延迟生效。
+* **Q4：以后发布新版 Patcher 时如何升级？**
+  * 下载新版 `.app` 覆盖到 `/Applications` 并打开；如果之前装过免密服务，界面会自动提示 **「后台服务待更新」**，点击右下角 **「更新后台服务」** 输一次密码即可一键同步升级。
+* **Q5：如何临时暂停、彻底卸载或还原 SIP？**
+  * **临时暂停**：关闭主界面或顶部菜单栏里的 **「反和谐」开关**，后续新启动的游戏将保持原版，无需卸载服务。
+  * **彻底卸载**：先在 App 内点击 **「卸载免密服务」** 清理后台守护进程，再将 `/Applications/CN-WoW Patcher.app` 拖入废纸篓即可。
+  * **还原出厂 SIP**：按第 1 步方式进入恢复模式终端，执行 `csrutil enable` 后输入 `reboot` 重启即可 100% 恢复。
+
+---
+
+## 核心特性与技术亮点
+
+* **零竞速反和谐 + 2 分钟登录续护**
+  * 客户端启动约 759ms 时会强制将 `overrideArchive` 默认值写为 `1`。本工具通过三档自适应低功耗进程监控（战网未开 `500ms` 省电 / 战网运行 `40ms` 待命 / 点击启动 `15ms` 突发，单次 `sysctl` 复用缓冲区零分配）在启动瞬间捕获进程，利用 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，约 `0.8s` 内完成锁定并实读 `CVar` 运行值验证为 `0`。
+  * 启动报绿后自动降级至 E 核 `QOS_CLASS_UTILITY`，以零系统调用方式每 `50ms` 轻守护至进程启动满 2 分钟（覆盖部分账号登录阶段重新注册 `overrideArchive` 的情况），满 2 分钟或游戏退出即刻释放所有映射与句柄。
+* **正式服 12.0 载入界面修复（ARM64 NEON 加速，魔兽 Forever 自动跳过）**
+  * 采用 **ARM64 NEON 16 字节 SIMD 向量过滤 + 4 核任务窃取分片池**（实测单次全堆扫描 ~143ms），修改 DB2 `Locale` 的 `ClientDisplayExpansion`（`6 → 11`），启动前 10 秒以 `150ms` 节奏抢跑登录首屏；运行时解析表就绪并复核补齐后即彻底停手，扫描缓冲使用 `mmap`/`munmap` 扫完即刻归还系统内存（常驻内存约 `2.5 MB`）。
+  * 支持 **混乱模式**（每次启动随机 1.0–12.0 历代登录界面；右键复选框可固定任意版本，自动记忆配置）。
+* **全自动偏移校准 + UUID 缓存**
+  * 已内置魔兽 Forever `1.60.1.71309`（`RVA 0x6326BD8`）与正式服 `12.1.7.71319`（`RVA 0x63656B8`）的 `arm64` 实测偏移；命中 UUID 缓存时跳过 4MB `__cstring` 磁盘扫描。
+  * 遇到新版本（新 Mach-O `LC_UUID`）自动扫描运行时解密后的 ARM64 `__TEXT,__text`，通过 `"overrideArchive"` 的 `ADRP + ADD` 引用与 `CVarBool` 构造函数自动推导偏移并缓存至 `root:wheel (0644)` 的 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`。
+  * **安全护栏**：写入前严格校验目标 RVA 必须位于 `__DATA` 可写段内，绝不触碰 `__TEXT` 代码段。
+* **原生 macOS 体验**
+  * 通过 macOS LaunchServices + `Battle.net.config` 自动发现任意目录及外置 SSD 上的多版本客户端（`_forever_` / `_retail_` / `_classic_` / `_classic_era_` / `_classic_titan_` / `_anniversary_`）。
+  * 顶部菜单栏常驻图标，支持直接「进入游戏」、一键暂停/启用开关、**「隐藏 Dock 图标（仅菜单栏运行）」**，以及**后台最近 50 条内存环形日志缓存**（不写磁盘，随时打开「日志」即可回看）。
+
+---
+
+## 从源码本地编译
 
 需要已安装 Xcode Command Line Tools（`xcode-select --install`）：
 
@@ -85,7 +104,8 @@
 git clone https://github.com/vecelli12/CNWoW-Patcher-Mac.git
 cd CNWoW-Patcher-Mac
 make app
-cp -R "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
+rm -rf "/Applications/CN-WoW Patcher.app"
+ditto "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 ```
 
 ---
@@ -96,9 +116,9 @@ cp -R "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 CNWoW-Patcher-Mac/
 ├── core/
 │   ├── mach_patcher.h        # Mach VM 核心引擎公共接口
-│   └── mach_patcher.c        # 进程发现、Mach-O 解析、ARM64 自动偏移校准、反和谐盲写、正式服载入界面扫描
+│   └── mach_patcher.c        # 进程发现、Mach-O 解析、ARM64 自动校准、共享内存直写与登录续护、NEON 载入界面扫描
 ├── helper/
-│   └── cnwow_helper.c        # root 权限常驻/按需守护进程（Unix Socket IPC + UUID 偏移缓存）
+│   └── cnwow_helper.c        # root 权限常驻/按需守护进程（Unix Socket IPC、50 条环形日志、UUID 偏移缓存）
 ├── cli/
 │   └── cnwow_probe.c         # 命令行诊断、校准与验证探针（status / calibrate / dump / pin）
 ├── app/
@@ -112,6 +132,23 @@ CNWoW-Patcher-Mac/
 ├── LICENSE
 └── README.md
 ```
+
+---
+
+## 更新日志
+
+* **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
+* **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
+* **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
+
+<details>
+<summary>查看早期版本记录（v1.11.0 ～ v1.11.2）</summary>
+
+* **v1.11.2**：改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份启动 `World of Warcraft.app`，修复点击 App 内「进入游戏」约 11 秒后触发 macOS TCC 崩溃 `SIGABRT` 的问题。
+* **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级（连续压测 10/10 = 100% 命中）；加入单实例 PID 锁防止重复守护进程。
+* **v1.11.0**：首个 macOS Apple Silicon 原生版本，功能对齐上游 `v1.11.0`。
+
+</details>
 
 ---
 
