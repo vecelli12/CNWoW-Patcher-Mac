@@ -18,8 +18,8 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion           = "v1.12.1"
-private let kExpectedHelperVer    = "1.12.1"
+private let kAppVersion           = "v1.12.2"
+private let kExpectedHelperVer    = "1.12.2"
 private let kSockPath             = "/tmp/cnwow-patcher.sock"
 private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
@@ -125,7 +125,7 @@ struct HelperState {
     var chaosFixed = 0
     var enabled = true
     var fastGear = false
-    var retailPatchState = 0   // 0 = scanning, 1 = patched/verified, 2 = gave up, 3 = non-zhCN skipped
+    var retailPatchState = 0   // 0 = scanning, 1 = patched/verified, 2 = gave up
 }
 
 final class HelperClient {
@@ -996,20 +996,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 statusText = "反和谐未命中，请重启游戏重试（查看日志）"
                 color = .dotRed
             case "non_cn":
-                if st.hasRetail && st.retailPatchState == 1 {
-                    trayMode = .active
-                    color = .dotGreen
-                    statusText = st.chaosOn
-                        ? "非国服简体 · 混乱模式已生效 → \(st.expValue + 1).0"
-                        : "非国服简体 · 载入界面已生效 → \(st.expValue + 1).0"
-                } else if st.hasRetail && st.retailPatchState == 0 {
-                    color = .dotOrange
-                    statusText = "非国服简体 · 载入界面扫描中…"
-                } else {
-                    trayMode = .active
-                    color = .dotGreen
-                    statusText = "非国服客户端（无需反和谐，已自动跳过）"
-                }
+                trayMode = .active
+                color = .dotGreen
+                statusText = "非国服客户端（无需处理，已自动跳过）"
             case "active":
                 trayMode = .active
                 color = .dotGreen
@@ -1021,8 +1010,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         : "载入界面 → \(st.expValue + 1).0"
                 case 2:
                     retailSuffix = "载入界面未匹配"
-                case 3:
-                    retailSuffix = "非 zhCN 已跳过载入界面"
                 default:
                     retailSuffix = "载入界面扫描中…"
                 }

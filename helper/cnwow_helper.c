@@ -18,7 +18,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "1.12.1"
+#define HELPER_VER        "1.12.2"
 #define SOCK_PATH         "/tmp/cnwow-patcher.sock"
 #define PID_PATH          "/tmp/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -58,9 +58,8 @@ typedef struct {
     bool calibrating;
     bool need_restart;
     bool paused_launch;         /* launched while anti-censorship was paused */
-    bool non_cn_skipped;        /* portal != CN: non-CN realms are uncensored natively */
-    /* Retail locale patching */
-    bool non_zhcn_locale;       /* textLocale != zhCN: no 7.0 loading screen lock */
+    bool non_cn_skipped;        /* portal != CN: non-CN servers are uncensored & unblocked natively */
+    /* Retail locale patching (CN servers only, regardless of client language) */
     int target_exp;
     uint64_t launch_ms;
     uint64_t last_retail_scan_ms;
@@ -160,7 +159,6 @@ static void build_state_line_locked(char *buf, size_t cap) {
     bool any_failed = false;
     bool any_paused = false;
     bool any_non_cn = false;
-    bool any_retail_zhcn = false;
     bool any_retail_patched = false;
     bool any_retail_gave_up = false;
 
@@ -168,7 +166,6 @@ static void build_state_line_locked(char *buf, size_t cap) {
         if (g_procs[i].flavor == CNWOW_FLAVOR_FOREVER) has_forever = true;
         if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL) {
             has_retail = true;
-            if (!g_procs[i].non_zhcn_locale) any_retail_zhcn = true;
             if (g_procs[i].retail_patched) any_retail_patched = true;
             if (g_procs[i].retail_gave_up) any_retail_gave_up = true;
         }
@@ -197,7 +194,6 @@ static void build_state_line_locked(char *buf, size_t cap) {
 
     int rpatch = 0;
     if (any_retail_patched) rpatch = 1;
-    else if (has_retail && !any_retail_zhcn) rpatch = 3;
     else if (any_retail_gave_up) rpatch = 2;
 
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
@@ -492,19 +488,11 @@ static void *watch_thread(void *arg) {
     uint64_t boot_us = wall_now_us();
 
     bool boot_non_cn[MAX_PROCS] = {0};
-    bool boot_non_zhcn[MAX_PROCS] = {0};
     for (int i = 0; i < nb; i++) {
         char portal[64] = {0};
         if (cnwow_read_wtf_value(boot_procs[i].path, "portal", portal, sizeof(portal)) &&
             strcasecmp(portal, "CN") != 0) {
             boot_non_cn[i] = true;
-        }
-        if (boot_procs[i].flavor == CNWOW_FLAVOR_RETAIL) {
-            char loc[64] = {0};
-            if (cnwow_read_wtf_value(boot_procs[i].path, "textLocale", loc, sizeof(loc)) &&
-                strcasecmp(loc, "zhCN") != 0) {
-                boot_non_zhcn[i] = true;
-            }
         }
     }
 
@@ -520,7 +508,6 @@ static void *watch_thread(void *arg) {
         tp->pin_started = true;
         tp->pin_done = false;
         tp->non_cn_skipped = boot_non_cn[i];
-        tp->non_zhcn_locale = boot_non_zhcn[i];
         tp->need_restart = !boot_non_cn[i];
         tp->cvar_val_after = -1;
         tp->target_exp = pick_target_expansion_locked();
@@ -603,12 +590,11 @@ static void *watch_thread(void *arg) {
         }
         pthread_mutex_unlock(&g_lock);
 
-        /* Step 2: Outside lock, read Config.wtf gates (portal & textLocale) only for newly launched PIDs */
+        /* Step 2: Outside lock, read Config.wtf portal gate only for newly launched PIDs.
+         * Server-region rule (regardless of client language): CN -> handle all; non-CN -> skip all. */
         typedef struct {
             bool non_cn;
-            bool non_zhcn;
             char portal[64];
-            char locale[64];
         } wtf_gate_t;
         wtf_gate_t gates[MAX_PROCS];
         for (int k = 0; k < nnew; k++) {
@@ -617,12 +603,6 @@ static void *watch_thread(void *arg) {
             if (cnwow_read_wtf_value(cur[i].path, "portal", gates[k].portal, sizeof(gates[k].portal)) &&
                 strcasecmp(gates[k].portal, "CN") != 0) {
                 gates[k].non_cn = true;
-            }
-            if (cur[i].flavor == CNWOW_FLAVOR_RETAIL) {
-                if (cnwow_read_wtf_value(cur[i].path, "textLocale", gates[k].locale, sizeof(gates[k].locale)) &&
-                    strcasecmp(gates[k].locale, "zhCN") != 0) {
-                    gates[k].non_zhcn = true;
-                }
             }
         }
 
@@ -640,18 +620,17 @@ static void *watch_thread(void *arg) {
             snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
             tp->cvar_val_after = -1;
             tp->non_cn_skipped = gates[k].non_cn;
-            tp->non_zhcn_locale = gates[k].non_zhcn;
             tp->target_exp = pick_target_expansion_locked();
             tp->launch_ms = now_ms;
             tp->last_retail_scan_ms = 0;
-            if (tp->flavor == CNWOW_FLAVOR_RETAIL && !tp->non_zhcn_locale) {
+            if (tp->flavor == CNWOW_FLAVOR_RETAIL && !tp->non_cn_skipped) {
                 g_last_exp = tp->target_exp;
                 if (g_uncensor_enabled) wake_retail = true;
             }
             changed = true;
 
             if (gates[k].non_cn) {
-                /* Non-CN realm: uncensored natively, skip anti-censorship memory write */
+                /* Non-CN server (any language): uncensored & native 12.0, skip all patching */
             } else if (!g_uncensor_enabled) {
                 tp->paused_launch = true;
             } else {
@@ -682,12 +661,8 @@ static void *watch_thread(void *arg) {
         for (int k = 0; k < nnew; k++) {
             int i = new_idx[k];
             if (gates[k].non_cn) {
-                emit_log("PID %d [%s]: 区域为 %s（非国服），跳过反和谐",
+                emit_log("PID %d [%s]: 区域为 %s（非国服），已全部跳过",
                          cur[i].pid, cnwow_flavor_name(cur[i].flavor), gates[k].portal);
-            }
-            if (gates[k].non_zhcn) {
-                emit_log("PID %d: 正式服语言为 %s（非 zhCN），跳过载入界面修复",
-                         cur[i].pid, gates[k].locale);
             }
         }
 
@@ -739,7 +714,7 @@ static void *retail_thread(void *arg) {
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].flavor != CNWOW_FLAVOR_RETAIL ||
                     g_procs[i].paused_launch ||
-                    g_procs[i].non_zhcn_locale ||
+                    g_procs[i].non_cn_skipped ||
                     g_procs[i].retail_done ||
                     g_procs[i].retail_gave_up) {
                     continue;
