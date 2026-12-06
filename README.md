@@ -8,6 +8,23 @@
 
 ---
 
+## 更新日志
+
+* **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
+* **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
+* **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
+
+<details>
+<summary>查看早期版本记录（v1.11.0 ～ v1.11.2）</summary>
+
+* **v1.11.2**：改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份启动 `World of Warcraft.app`，修复点击 App 内「进入游戏」约 11 秒后触发 macOS TCC 崩溃 `SIGABRT` 的问题。
+* **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级（连续压测 10/10 = 100% 命中）；加入单实例 PID 锁防止重复守护进程。
+* **v1.11.0**：首个 macOS Apple Silicon 原生版本，功能对齐上游 `v1.11.0`。
+
+</details>
+
+---
+
 ## 快速上手（3 步完成安装与设置）
 
 ### 适用环境
@@ -132,23 +149,6 @@ CNWoW-Patcher-Mac/
 ├── LICENSE
 └── README.md
 ```
-
----
-
-## 更新日志
-
-* **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
-* **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
-* **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
-
-<details>
-<summary>查看早期版本记录（v1.11.0 ～ v1.11.2）</summary>
-
-* **v1.11.2**：改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份启动 `World of Warcraft.app`，修复点击 App 内「进入游戏」约 11 秒后触发 macOS TCC 崩溃 `SIGABRT` 的问题。
-* **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级（连续压测 10/10 = 100% 命中）；加入单实例 PID 锁防止重复守护进程。
-* **v1.11.0**：首个 macOS Apple Silicon 原生版本，功能对齐上游 `v1.11.0`。
-
-</details>
 
 ---
 
