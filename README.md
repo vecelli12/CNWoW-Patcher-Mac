@@ -21,6 +21,33 @@
 
 ---
 
+## 更新日志
+
+* **v2.0.0**：底层安全边界、稳定性与工程架构大升级（核心功能保持专注正式服与无限服；**从 `v1.12.5` 及更早版本升级请打开新版后点击一次「重装免密服务」**）——
+  * **通道收敛与单账号隔离**：后台通信 Socket 迁至 root 专属 `/var/run/cnwow-patcher.sock` 并执行双向 `getpeereid` 校验（客户端仅信任 `uid == 0` 服务端）；单实例锁新增 `O_NONBLOCK | O_NOFOLLOW` 防软链接与 FIFO 阻塞；**按需模式（方式 B）实现完整单账号隔离**（Socket 归属授权用户 `0600`、仅筛选处理该 UID 的游戏与战网进程、不读写全机 `prefs.ini`）；彻底移除旧版 `/tmp`、`/Users/Shared` 及旧协议兼容路径。
+  * **双门禁 Fail-Closed**：前后端统一仅检查 `World of Warcraft.app` **直接父目录**（防止祖先目录名误判），严格启用版本白名单（仅处理正式服 `_retail_` 与无限服 `_forever_`，自动跳过怀旧系绝不附加也不污染状态灯）与区服门禁（必须显式存在有效的 `SET portal "CN"`，缺失 `Config.wtf`、末行空值或缺右引号一律判为 `region_unknown` 安全跳过）。
+  * **正式服冷启动 12.0 修复与状态诚实度**：重构正式服载入界面扫描收手状态机，未凑齐 2 处运行时表前持续以低延迟监听补充副本（凑齐后再经 `1.5s` 稳定复核停手，并输出精确 `(原始=..., 运行时=...)` 日志），彻底修复首次冷启动偶发错过第 3 处副本而落回 7.0 界面的问题；细化正式服写入失败（`write_failed`）与多开部分生效（`partial`）状态；常驻后台原子持久化混乱模式偏好，统一 `READY` 键值握手协议与 `ConnectionPhase` 状态机消除偏好覆写竞态。
+  * **事务式升级、SHA-256 核验与自动回滚**：移除 `/tmp` 临时 plist 文件，改为由 `root` 直接在系统目录生成固定配置并 `plutil -lint`；构建期预签 `cnwow-helper` 并将 SHA-256 摘要嵌入主程序，安装与按需启动前强制校验摘要与 `codesign --verify --strict`（不再盲目重签）；新增界面防重入锁与 `/var/run/cnwow-patcher-maint.lock` 原子互斥锁；服务注册启动阶段失败自动还原旧二进制/旧配置并拉起旧服务，已注册但 5 秒握手超时则主窗口明确提示「服务未就绪」并提供重装/卸载恢复入口；所有产物执行 `minos=14.0` 门禁。
+  * **底层健壮性与交互打磨**：瞬时 `sysctl` 错误保留进程快照、检查所有 `pthread_create`、非阻塞 `outbuf` + `select(wfds)` 排空、过长行丢弃与 EOF 冲刷、单包超 16 条命令分批完整消费不丢指令；偏移/偏好文件全链路原子写盘与 64 条缓存淘汰保留内置项；首次打开不自动弹管理员密码框、离线禁用反和谐开关、同名安装目录自动消歧并按规范路径记忆、动态退出菜单文案、日志窗口智能自动滚动、按需启动错误 stderr 捕获、无支持客户端时诚实提示。
+  * **模块化重构与 CI 测试防线**：`app/` 拆分为 5 个独立模块、`helper/` 抽离 `instance_lock.h/.c`；内置 `make test`（C Core + Retail `write_failed` + Helper Release/ASan+UBSan/TSan + Swift 状态机/脚本事务回滚单测 + Shell 故障注入）并接入 GitHub Actions CI 与 Release 发布门禁。
+* **v1.12.5**：收尾单实例锁生命周期与双开分端状态展示——卸载/更新免密服务前先轮询确认 `launchd` 服务已卸载且无存活 `root` helper 进程（未停止则报错中止，绝不破坏正在运行的实例），全链路不再删除 `/var/run/cnwow-patcher.pid` 以严格保持 `flock` 同 inode 不变量；后台 `STATE` 协议新增无限服（`fstate`）与正式服（`rstate`）独立状态字段，双开混合状态（如一端已验证、另一端需重启/外服跳过）精准分端展示，不再张冠李戴。
+* **v1.12.4**：加固后台服务单实例锁与界面状态诚实度——将 PID 锁文件迁至 root 专属 `/var/run/cnwow-patcher.pid` 并启用内核 `flock` 独占锁与 `O_NOFOLLOW` 防软链接保护，发 `SIGTERM` 前严格校验 `root UID + 进程启动时间 + proc_pidpath`，杜绝 PID 复用误杀无关进程；后台状态细分为 `active`（实读 `overrideArchive = 0` 已验证）与 `locked`（默认值已写入但未读回 CVar），前端诚实区分绿灯已验证与橙灯未验证，多开场景不再隐藏异常状态。
+* **v1.12.3**：增强自动校准与目录发现兼容性——新增 ARM64 寄存器传递追踪（兼容未来编译器把 `this`/默认值转存至 callee-saved 寄存器的 `CVarBool` 构造形态，含 `RET` 边界与 `WZR` 防误匹配保护，保留原规则回退）、新版本首次校准解密等待放宽至 30 秒；客户端自动发现补充扫描 `/Applications/<子目录>`（方便独立文件夹存放正式服/无限服）；开发探针 `cnwow-probe` 新增只读 `refdump` 诊断指令。
+* **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
+* **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
+* **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
+
+<details>
+<summary>查看早期版本记录（v1.11.0 ～ v1.11.2）</summary>
+
+* **v1.11.2**：改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份启动 `World of Warcraft.app`，修复点击 App 内「进入游戏」约 11 秒后触发 macOS TCC 崩溃 `SIGABRT` 的问题。
+* **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级（连续压测 10/10 = 100% 命中）；加入单实例 PID 锁防止重复守护进程。
+* **v1.11.0**：首个 macOS Apple Silicon 原生版本，功能对齐上游 `v1.11.0`。
+
+</details>
+
+---
+
 ## 快速上手（3 步完成安装与设置）
 
 ### 第 1 步：放开 macOS SIP 调试限制（仅需做一次，约 2 分钟）
@@ -94,33 +121,6 @@
   * **临时暂停**：关闭主界面或顶部菜单栏里的 **「反和谐」开关**，后续新启动的游戏将保持原版，无需卸载服务。
   * **卸载服务**：先在 App 内点击 **「卸载免密服务」**（或顶部菜单栏中的独立卸载项）移除后台守护进程与特权助手，再将 `/Applications/CN-WoW Patcher.app` 拖入废纸篓即可（卸载时刻意保留 0 字节单实例锁文件 `/var/run/cnwow-patcher.pid`（重启自动清除）以及 `/Library/Application Support/CN-WoW Patcher` 下的偏移/偏好缓存，如需连同缓存一并清理可手动删除该目录）。
   * **还原出厂 SIP**：按第 1 步方式进入恢复模式终端，输入 `csrutil enable` 回车，按屏幕提示分步输入 `y` 回车、输入开机密码回车，完成后输入 `reboot` 回车重启即可 100% 恢复。
-
----
-
-## 更新日志
-
-* **v2.0.0**：底层安全边界、稳定性与工程架构大升级（核心功能保持专注正式服与无限服；**从 `v1.12.5` 及更早版本升级请打开新版后点击一次「重装免密服务」**）——
-  * **通道收敛与单账号隔离**：后台通信 Socket 迁至 root 专属 `/var/run/cnwow-patcher.sock` 并执行双向 `getpeereid` 校验（客户端仅信任 `uid == 0` 服务端）；单实例锁新增 `O_NONBLOCK | O_NOFOLLOW` 防软链接与 FIFO 阻塞；**按需模式（方式 B）实现完整单账号隔离**（Socket 归属授权用户 `0600`、仅筛选处理该 UID 的游戏与战网进程、不读写全机 `prefs.ini`）；彻底移除旧版 `/tmp`、`/Users/Shared` 及旧协议兼容路径。
-  * **双门禁 Fail-Closed**：前后端统一仅检查 `World of Warcraft.app` **直接父目录**（防止祖先目录名误判），严格启用版本白名单（仅处理正式服 `_retail_` 与无限服 `_forever_`，自动跳过怀旧系绝不附加也不污染状态灯）与区服门禁（必须显式存在有效的 `SET portal "CN"`，缺失 `Config.wtf`、末行空值或缺右引号一律判为 `region_unknown` 安全跳过）。
-  * **正式服冷启动 12.0 修复与状态诚实度**：重构正式服载入界面扫描收手状态机，未凑齐 2 处运行时表前持续以低延迟监听补充副本（凑齐后再经 `1.5s` 稳定复核停手，并输出精确 `(原始=..., 运行时=...)` 日志），彻底修复首次冷启动偶发错过第 3 处副本而落回 7.0 界面的问题；细化正式服写入失败（`write_failed`）与多开部分生效（`partial`）状态；常驻后台原子持久化混乱模式偏好，统一 `READY` 键值握手协议与 `ConnectionPhase` 状态机消除偏好覆写竞态。
-  * **事务式升级、SHA-256 核验与自动回滚**：移除 `/tmp` 临时 plist 文件，改为由 `root` 直接在系统目录生成固定配置并 `plutil -lint`；构建期预签 `cnwow-helper` 并将 SHA-256 摘要嵌入主程序，安装与按需启动前强制校验摘要与 `codesign --verify --strict`（不再盲目重签）；新增界面防重入锁与 `/var/run/cnwow-patcher-maint.lock` 原子互斥锁；服务注册启动阶段失败自动还原旧二进制/旧配置并拉起旧服务，已注册但 5 秒握手超时则主窗口明确提示「服务未就绪」并提供重装/卸载恢复入口；所有产物执行 `minos=14.0` 门禁。
-  * **底层健壮性与交互打磨**：瞬时 `sysctl` 错误保留进程快照、检查所有 `pthread_create`、非阻塞 `outbuf` + `select(wfds)` 排空、过长行丢弃与 EOF 冲刷、单包超 16 条命令分批完整消费不丢指令；偏移/偏好文件全链路原子写盘与 64 条缓存淘汰保留内置项；首次打开不自动弹管理员密码框、离线禁用反和谐开关、同名安装目录自动消歧并按规范路径记忆、动态退出菜单文案、日志窗口智能自动滚动、按需启动错误 stderr 捕获、无支持客户端时诚实提示。
-  * **模块化重构与 CI 测试防线**：`app/` 拆分为 5 个独立模块、`helper/` 抽离 `instance_lock.h/.c`；内置 `make test`（C Core + Retail `write_failed` + Helper Release/ASan+UBSan/TSan + Swift 状态机/脚本事务回滚单测 + Shell 故障注入）并接入 GitHub Actions CI 与 Release 发布门禁。
-* **v1.12.5**：收尾单实例锁生命周期与双开分端状态展示——卸载/更新免密服务前先轮询确认 `launchd` 服务已卸载且无存活 `root` helper 进程（未停止则报错中止，绝不破坏正在运行的实例），全链路不再删除 `/var/run/cnwow-patcher.pid` 以严格保持 `flock` 同 inode 不变量；后台 `STATE` 协议新增无限服（`fstate`）与正式服（`rstate`）独立状态字段，双开混合状态（如一端已验证、另一端需重启/外服跳过）精准分端展示，不再张冠李戴。
-* **v1.12.4**：加固后台服务单实例锁与界面状态诚实度——将 PID 锁文件迁至 root 专属 `/var/run/cnwow-patcher.pid` 并启用内核 `flock` 独占锁与 `O_NOFOLLOW` 防软链接保护，发 `SIGTERM` 前严格校验 `root UID + 进程启动时间 + proc_pidpath`，杜绝 PID 复用误杀无关进程；后台状态细分为 `active`（实读 `overrideArchive = 0` 已验证）与 `locked`（默认值已写入但未读回 CVar），前端诚实区分绿灯已验证与橙灯未验证，多开场景不再隐藏异常状态。
-* **v1.12.3**：增强自动校准与目录发现兼容性——新增 ARM64 寄存器传递追踪（兼容未来编译器把 `this`/默认值转存至 callee-saved 寄存器的 `CVarBool` 构造形态，含 `RET` 边界与 `WZR` 防误匹配保护，保留原规则回退）、新版本首次校准解密等待放宽至 30 秒；客户端自动发现补充扫描 `/Applications/<子目录>`（方便独立文件夹存放正式服/无限服）；开发探针 `cnwow-probe` 新增只读 `refdump` 诊断指令。
-* **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
-* **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
-* **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
-
-<details>
-<summary>查看早期版本记录（v1.11.0 ～ v1.11.2）</summary>
-
-* **v1.11.2**：改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份启动 `World of Warcraft.app`，修复点击 App 内「进入游戏」约 11 秒后触发 macOS TCC 崩溃 `SIGABRT` 的问题。
-* **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级（连续压测 10/10 = 100% 命中）；加入单实例 PID 锁防止重复守护进程。
-* **v1.11.0**：首个 macOS Apple Silicon 原生版本，功能对齐上游 `v1.11.0`。
-
-</details>
 
 ---
 
