@@ -56,9 +56,13 @@ static int cmd_status(void) {
 
     cnwow_proc_t procs[16];
     int n = cnwow_find_wow_procs(procs, 16);
-    printf("运行中 WoW 进程: %d 个\n", n);
-    for (int i = 0; i < n; i++) {
-        printf("  - PID %-6d [%s] %s\n", procs[i].pid, cnwow_flavor_name(procs[i].flavor), procs[i].path);
+    if (n < 0) {
+        printf("运行中 WoW 进程: 读取失败\n");
+    } else {
+        printf("运行中 WoW 进程: %d 个\n", n);
+        for (int i = 0; i < n; i++) {
+            printf("  - PID %-6d [%s] %s\n", procs[i].pid, cnwow_flavor_name(procs[i].flavor), procs[i].path);
+        }
     }
 
     printf("\n本机已安装客户端静态分析 (arm64):\n");

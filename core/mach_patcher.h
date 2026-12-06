@@ -25,6 +25,7 @@ typedef enum {
 
 typedef struct {
     pid_t pid;
+    uid_t uid;                  /* effective owner UID (e_ucred.cr_uid) for per-user isolation */
     uint64_t start_time_us;     /* process start timestamp (us since epoch) for PID-reuse & age checks */
     cnwow_flavor_t flavor;
     char path[4096];
@@ -64,7 +65,9 @@ typedef struct {
 /* SIP debugging status: returns 0 if CSR_ALLOW_TASK_FOR_PID is allowed, 1 if restricted, -1 on error */
 int cnwow_check_sip_debug_allowed(void);
 
-/* Process discovery (single-sysctl fast path) */
+/* Process discovery (single-sysctl fast path): returns >= 0 on valid snapshot, -1 on enumeration error */
+int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
+                                 bool filter_uid, uid_t target_uid);
 int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running);
 int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count);
 bool cnwow_is_bnet_running(void);
@@ -187,6 +190,8 @@ typedef struct {
     int patched;
     int raw_matched;
     int parsed_matched;
+    int write_failed;
+    int parsed_write_failed;
 } cnwow_retail_scan_t;
 
 int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats);

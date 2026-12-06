@@ -1,0 +1,226 @@
+import Foundation
+
+// MARK: - Shared App & Helper Constants
+let kAppVersion           = "v2.0.0"
+let kExpectedHelperVer    = "2.0.0"
+let kSockPath             = "/var/run/cnwow-patcher.sock"
+// Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
+// so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
+let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
+let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
+let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
+let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"
+let kMaintLockDir         = "/var/run/cnwow-patcher-maint.lock"
+let kHideDockKey          = "CNWoWHideDockIcon"
+let kChaosOnKey           = "CNWoWChaosOn"
+let kChaosFixedKey        = "CNWoWChaosFixed"
+
+// MARK: - Typed Connection & Display State
+enum ConnectionPhase: Equatable {
+    case disconnected
+    case handshaking
+    case ready
+}
+
+enum StatusTone: Equatable {
+    case green
+    case orange
+    case red
+    case gray
+}
+
+enum TrayMode: Equatable {
+    case ready
+    case active
+    case paused
+}
+
+struct HelperState: Equatable {
+    var phase: ConnectionPhase = .disconnected
+    var prefsLoaded = false
+    var daemonMode = false
+    var helperVersion = ""
+    var sipOK = false
+    var bnetRunning = false
+    var gameRunning = false
+    var hasForever = false
+    var hasRetail = false
+    var procCount = 0
+    var uncensorState = "idle"
+    var foreverState = ""
+    var retailState = ""
+    var expValue = 11
+    var chaosOn = false
+    var chaosFixed = 0
+    var enabled = true
+    var fastGear = false
+    var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial
+
+    var isConnected: Bool { phase == .ready }
+    var isDaemonOutdated: Bool {
+        phase == .ready && daemonMode && helperVersion != kExpectedHelperVer
+    }
+}
+
+struct DisplayStatus: Equatable {
+    let text: String
+    let tone: StatusTone
+    let trayMode: TrayMode
+    let menuTitle: String
+}
+
+// MARK: - Pure Chaos Preference Reconciliation (Zero READY/STATE Race)
+enum ChaosPreferenceSync {
+    struct Result: Equatable {
+        let on: Bool
+        let fixed: Int
+        let pushToHelper: Bool
+    }
+
+    /// Reconcile local UserDefaults with helper's authoritative handshake state.
+    /// READY already carries persisted chaos/fixed + prefsLoaded, so UserDefaults is never clobbered.
+    static func reconcileOnHandshake(localOn: Bool, localFixed: Int, state: HelperState) -> Result {
+        if !state.prefsLoaded && (localOn || localFixed != 0) {
+            return Result(on: localOn, fixed: localFixed, pushToHelper: true)
+        }
+        return Result(on: state.chaosOn, fixed: state.chaosFixed, pushToHelper: false)
+    }
+}
+
+// MARK: - Pure UI Status Formatter (Fully Unit-Testable)
+enum StatusFormatter {
+    static func format(_ st: HelperState) -> DisplayStatus {
+        if st.phase == .handshaking {
+            let text = "正在与核心服务握手验证…"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · 握手中…")
+        }
+        if st.phase != .ready {
+            let text = "核心服务未连接，请点击「安装免密服务」或「授权启动」"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+        if !st.sipOK {
+            let text = "SIP 调试限制未放行，无法读写游戏内存"
+            return DisplayStatus(text: text, tone: .red, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+        if !st.gameRunning {
+            let text = st.enabled ? "等待游戏启动…" : "反和谐已暂停（新开游戏将保持原版）"
+            let tone: StatusTone = st.enabled ? .gray : .orange
+            let tray: TrayMode = st.enabled ? .ready : .paused
+            return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+
+        let retailSuffix: String
+        let retailCompact: String
+        switch st.retailPatchState {
+        case 1:
+            retailSuffix = st.chaosOn
+                ? "混乱模式 → \(st.expValue + 1).0"
+                : "载入界面 → \(st.expValue + 1).0"
+            retailCompact = st.chaosOn ? "混乱→\(st.expValue + 1).0" : "\(st.expValue + 1).0"
+        case 2:
+            retailSuffix = "载入界面未匹配"
+            retailCompact = "界面未匹配"
+        case 3:
+            retailSuffix = "载入界面写入失败"
+            retailCompact = "界面写入失败"
+        case 4:
+            retailSuffix = "部分载入界面生效"
+            retailCompact = "部分界面生效"
+        default:
+            retailSuffix = "载入界面扫描中…"
+            retailCompact = "界面扫描中"
+        }
+
+        let fState = st.foreverState.isEmpty ? st.uncensorState : st.foreverState
+        let rState = st.retailState.isEmpty ? st.uncensorState : st.retailState
+
+        if st.hasForever && st.hasRetail && fState != rState {
+            func shortBadge(_ s: String, isRetail: Bool) -> String {
+                switch s {
+                case "active":         return isRetail ? "已生效(\(retailCompact))" : "已验证"
+                case "locked":         return "已锁定(未验证)"
+                case "partial":        return "部分生效"
+                case "region_unknown": return "区服未知"
+                case "pinning":        return "锁定中…"
+                case "calibrating":    return "校准中…"
+                case "need_restart":   return "需重启"
+                case "failed":         return "未命中"
+                case "paused":         return "已暂停"
+                case "non_cn":         return "外服跳过"
+                default:               return "运行中"
+                }
+            }
+            let text = "无限服：\(shortBadge(fState, isRetail: false)) · 正式服：\(shortBadge(rState, isRetail: true))"
+            let tone: StatusTone
+            let tray: TrayMode
+            if fState == "failed" || rState == "failed" || (rState == "active" && st.retailPatchState == 3) {
+                tone = .red
+                tray = .ready
+            } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
+                tone = .green
+                tray = .active
+            } else {
+                tone = .orange
+                tray = .ready
+            }
+            return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+
+        let effState = st.hasForever ? fState : (st.hasRetail ? rState : st.uncensorState)
+        switch effState {
+        case "paused":
+            let text = "游戏运行中（反和谐已暂停，保持原版）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        case "calibrating":
+            let text = "发现新版本，正在自动校准反和谐偏移…"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "pinning":
+            let text = "已捕获游戏启动 · 共享内存直写锁定中…"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "need_restart":
+            let text = "请重启一次游戏（反和谐需在游戏启动前开启）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "failed":
+            let text = "反和谐未命中，请重启游戏重试（查看日志）"
+            return DisplayStatus(text: text, tone: .red, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "region_unknown":
+            let text = "未检测到区服配置，已安全跳过（登录国服后重启生效）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "partial":
+            let text = "部分生效 · 同端存在暂停进程（请查看日志）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "non_cn":
+            let text = "非国服客户端（无需处理，已自动跳过）"
+            return DisplayStatus(text: text, tone: .green, trayMode: .active, menuTitle: "CN-WoW Patcher · \(text)")
+        case "active", "locked":
+            let isVerified = (effState == "active")
+            let retailWriteErr = (st.hasRetail && st.retailPatchState == 3)
+            let allVerified = isVerified && !retailWriteErr
+            let tone: StatusTone = retailWriteErr ? .orange : (isVerified ? .green : .orange)
+            let tray: TrayMode = allVerified ? .active : .ready
+            let text: String
+            if isVerified {
+                if st.hasRetail && st.hasForever {
+                    text = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
+                } else if st.hasRetail {
+                    text = "已生效 · 正式服反和谐 + \(retailSuffix)"
+                } else {
+                    text = "已生效 · 反和谐已验证 (overrideArchive = 0)"
+                }
+            } else {
+                if st.hasRetail && st.hasForever {
+                    text = "已锁定（未读回 CVar） · Forever + 正式服 (\(retailSuffix))"
+                } else if st.hasRetail {
+                    text = "已锁定（未读回 CVar） · 正式服 + \(retailSuffix)"
+                } else {
+                    text = "已锁定 · 默认值已写入（未读回 CVar 验证）"
+                }
+            }
+            let menuTitle = allVerified ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
+            return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
+        default:
+            let text = "检测到运行中游戏 (\(st.procCount) 个进程)"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+    }
+}

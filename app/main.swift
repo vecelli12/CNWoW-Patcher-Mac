@@ -16,20 +16,16 @@ private extension NSColor {
     static let dotRed     = NSColor(srgbRed: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0, alpha: 1)
     static let dotGray    = NSColor(srgbRed: 0x5C/255.0, green: 0x64/255.0, blue: 0x70/255.0, alpha: 1)
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
-}
 
-private let kAppVersion           = "v1.12.5"
-private let kExpectedHelperVer    = "1.12.5"
-private let kSockPath             = "/tmp/cnwow-patcher.sock"
-// Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
-// so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
-private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
-private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
-private let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
-private let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"
-private let kHideDockKey          = "CNWoWHideDockIcon"
-private let kChaosOnKey           = "CNWoWChaosOn"
-private let kChaosFixedKey        = "CNWoWChaosFixed"
+    static func forTone(_ tone: StatusTone) -> NSColor {
+        switch tone {
+        case .green:  return .dotGreen
+        case .orange: return .dotOrange
+        case .red:    return .dotRed
+        case .gray:   return .dotGray
+        }
+    }
+}
 
 // MARK: - Custom Views
 final class StatusDotView: NSView {
@@ -66,23 +62,12 @@ final class PrimaryButton: NSButton {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        isPressed = false
-        needsDisplay = true
-    }
-
+    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent)  { isHovered = false; isPressed = false; needsDisplay = true }
     override func mouseDown(with event: NSEvent) {
-        isPressed = true
-        needsDisplay = true
+        isPressed = true; needsDisplay = true
         super.mouseDown(with: event)
-        isPressed = false
-        needsDisplay = true
+        isPressed = false; needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -109,229 +94,11 @@ final class ChaosCheckbox: NSButton {
     }
 }
 
-// MARK: - Helper Socket Client
-struct HelperState {
-    var connected = false
-    var readyReceived = false
-    var daemonMode = false
-    var helperVersion = ""
-    var sipOK = false
-    var bnetRunning = false
-    var gameRunning = false
-    var hasForever = false
-    var hasRetail = false
-    var procCount = 0
-    var uncensorState = "idle"
-    var foreverState = ""
-    var retailState = ""
-    var expValue = 11
-    var chaosOn = false
-    var chaosFixed = 0
-    var enabled = true
-    var fastGear = false
-    var retailPatchState = 0   // 0 = scanning, 1 = patched/verified, 2 = gave up
-}
-
-final class HelperClient {
-    private var fd: Int32 = -1
-    private var readSource: DispatchSourceRead?
-    private var buffer = Data()
-    private let queue = DispatchQueue(label: "com.cnwow.patcher.ipc")
-    private var state = HelperState()
-
-    var onState: ((HelperState) -> Void)?
-    var onLog: ((String, Bool) -> Void)?
-    var onDisconnect: (() -> Void)?
-
-    var isConnected: Bool {
-        queue.sync { fd >= 0 }
-    }
-
-    func connect() -> Bool {
-        queue.sync { connectLocked() }
-    }
-
-    private func connectLocked() -> Bool {
-        disconnectLocked(sendQuit: false)
-        let s = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard s >= 0 else { return false }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = kSockPath.utf8CString
-        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            close(s)
-            return false
-        }
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
-                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
-            }
-        }
-
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(s, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if rc != 0 {
-            close(s)
-            return false
-        }
-
-        var nosig: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
-        var rcvbuf: Int32 = 65536
-        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
-        _ = fcntl(s, F_SETFL, O_NONBLOCK)
-        fd = s
-        buffer.removeAll(keepingCapacity: true)
-        state = HelperState()
-        state.connected = true
-
-        let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: queue)
-        src.setEventHandler { [weak self] in
-            self?.handleReadable()
-        }
-        src.setCancelHandler {
-            close(s)
-        }
-        readSource = src
-        src.resume()
-        return true
-    }
-
-    func sendCommand(_ cmd: String) {
-        queue.async { [weak self] in
-            guard let self = self, self.fd >= 0 else { return }
-            let line = cmd.hasSuffix("\n") ? cmd : (cmd + "\n")
-            _ = line.withCString { cstr in
-                Darwin.send(self.fd, cstr, strlen(cstr), 0)
-            }
-        }
-    }
-
-    func disconnect(sendQuit: Bool) {
-        queue.sync { disconnectLocked(sendQuit: sendQuit) }
-    }
-
-    private func disconnectLocked(sendQuit: Bool) {
-        if sendQuit && fd >= 0 {
-            let q = "QUIT\n"
-            _ = q.withCString { Darwin.send(fd, $0, strlen($0), 0) }
-        }
-        if let src = readSource {
-            readSource = nil
-            fd = -1
-            src.cancel()
-        } else if fd >= 0 {
-            close(fd)
-            fd = -1
-        }
-        state.connected = false
-        state.readyReceived = false
-    }
-
-    private func handleReadable() {
-        guard fd >= 0 else { return }
-        var tmp = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = Darwin.recv(fd, &tmp, tmp.count, 0)
-            if n > 0 {
-                buffer.append(contentsOf: tmp[0..<n])
-            } else if n == 0 {
-                handleDrop()
-                return
-            } else {
-                if errno == EAGAIN || errno == EWOULDBLOCK { break }
-                handleDrop()
-                return
-            }
-        }
-        while let nl = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer.subdata(in: 0..<nl)
-            buffer.removeSubrange(0...nl)
-            if let line = String(data: lineData, encoding: .utf8) {
-                parseLine(line)
-            }
-        }
-    }
-
-    private func handleDrop() {
-        let src = readSource
-        readSource = nil
-        fd = -1
-        src?.cancel()
-        state.connected = false
-        let st = state
-        DispatchQueue.main.async { [weak self] in
-            self?.onState?(st)
-            self?.onDisconnect?()
-        }
-    }
-
-    private func parseLine(_ line: String) {
-        let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-        guard let tag = parts.first else { return }
-        if tag == "READY" {
-            state.readyReceived = true
-            if parts.count >= 4 {
-                state.sipOK = (parts[2] == "1")
-                state.daemonMode = (parts[3] == "1")
-            }
-            state.helperVersion = (parts.count >= 5) ? parts[4] : ""
-            if parts.count >= 6 { state.enabled = (parts[5] == "1") }
-            let st = state
-            DispatchQueue.main.async { [weak self] in self?.onState?(st) }
-        } else if tag == "LOG" {
-            let msg = parts.dropFirst().joined(separator: "\t")
-            DispatchQueue.main.async { [weak self] in self?.onLog?(msg, false) }
-        } else if tag == "HIST" {
-            let msg = parts.dropFirst().joined(separator: "\t")
-            DispatchQueue.main.async { [weak self] in self?.onLog?(msg, true) }
-        } else if tag == "STATE" {
-            state.foreverState = ""
-            state.retailState = ""
-            for kv in parts.dropFirst() {
-                let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
-                guard pair.count == 2 else { continue }
-                switch pair[0] {
-                case "sip":      state.sipOK = (pair[1] == "1")
-                case "bnet":     state.bnetRunning = (pair[1] == "1")
-                case "game":     state.gameRunning = (pair[1] == "1")
-                case "forever":  state.hasForever = (pair[1] == "1")
-                case "retail":   state.hasRetail = (pair[1] == "1")
-                case "procs":    state.procCount = Int(pair[1]) ?? 0
-                case "uncensor": state.uncensorState = pair[1]
-                case "fstate":   state.foreverState = pair[1]
-                case "rstate":   state.retailState = pair[1]
-                case "exp":      state.expValue = Int(pair[1]) ?? 11
-                case "chaos":    state.chaosOn = (pair[1] == "1")
-                case "fixed":    state.chaosFixed = Int(pair[1]) ?? 0
-                case "enabled":  state.enabled = (pair[1] == "1")
-                case "gear":     state.fastGear = (pair[1] == "fast")
-                case "rpatch":   state.retailPatchState = Int(pair[1]) ?? 0
-                default: break
-                }
-            }
-            let st = state
-            DispatchQueue.main.async { [weak self] in self?.onState?(st) }
-        }
-    }
-}
-
-// MARK: - Flavor Info
-struct WowInstall {
-    let label: String
-    let uidArg: String
-    let appBundlePath: String
-    let execPath: String
-}
-
 // MARK: - Main Application Delegate
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: NSWindow!
     private var logWindow: NSWindow?
+    private var logScrollView: NSScrollView?
     private var logTextView: NSTextView?
     private var statusItem: NSStatusItem!
     private var statusMenuInfoItem: NSMenuItem!
@@ -339,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusMenuEnableItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
+    private var statusMenuUninstallItem: NSMenuItem!
+    private var statusMenuQuitItem: NSMenuItem!
 
     private let dotSIP = StatusDotView()
     private let lblSIP = NSTextField(labelWithString: "SIP：检测中…")
@@ -365,10 +134,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let client = HelperClient()
     private var latestState = HelperState()
     private var wowInstalls: [WowInstall] = []
+    private var selectedInstallPath: String = ""
     private var logLines: [String] = []
     private var chaosOn = false
     private var chaosFixed = 0
     private var chaosSyncTarget: (on: Bool, fixed: Int)? = nil
+    private var syncedPrefsForConnection = false
+    private var pendingDaemonVerify = false
+    private var daemonHandshakeTimedOut = false
+    private var daemonOpInProgress = false
     private var cachedLocalSIP: Bool? = nil
     private var probingLocalSIP = false
     private var uncensorEnabled = true
@@ -381,15 +155,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let bundled = Bundle.main.bundlePath + "/Contents/Helpers/cnwow-helper"
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         return "/Applications/CN-WoW Patcher.app/Contents/Helpers/cnwow-helper"
-    }
-
-    private var isLaunchDaemonInstalled: Bool {
-        FileManager.default.fileExists(atPath: kLaunchDaemonPlist)
-    }
-
-    private var isDaemonOutdated: Bool {
-        latestState.connected && latestState.readyReceived && latestState.daemonMode &&
-        latestState.helperVersion != kExpectedHelperVer
     }
 
     private var hideDockIcon: Bool {
@@ -406,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let savedFixed = UserDefaults.standard.integer(forKey: kChaosFixedKey)
         chaosFixed = (savedFixed >= 0 && savedFixed <= 12) ? savedFixed : 0
         applyDockPolicy()
-        detectInstalledClients()
+        wowInstalls = ClientDiscovery.detectInstalledClients()
         buildMainWindow()
         buildStatusItem()
         setupKeyEasterEgg()
@@ -414,25 +179,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         client.onState = { [weak self] st in self?.applyState(st) }
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
-            self?.latestState.connected = false
-            self?.latestState.readyReceived = false
+            self?.latestState.phase = .disconnected
             self?.chaosSyncTarget = nil
+            self?.syncedPrefsForConnection = false
             self?.appendLog("[系统] 与核心服务断开连接")
             self?.refreshLocalIndicators()
         }
 
         probeLocalSIPOnce()
         refreshLocalIndicators()
-        connectOrStartHelper(interactive: true)
+        // Never auto-prompt admin password on first launch; connect silently if helper is already running
+        connectOrStartHelper(interactive: false)
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.client.isConnected {
                 self.client.sendCommand("PING")
-            } else {
+            } else if !self.client.isSocketOpen {
                 if self.client.connect() {
                     self.appendLog("[系统] 已重新连接到核心服务")
-                    self.sendModeToHelper()
                 } else {
                     self.refreshLocalIndicators()
                 }
@@ -481,7 +246,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.layer?.backgroundColor = NSColor.bgDark.cgColor
         mainWindow.contentView = root
 
-        // Top subtitle
         let topLbl = NSTextField(labelWithString: "保持本程序运行，从战网或点击下方按钮启动游戏")
         topLbl.font = NSFont.systemFont(ofSize: 13)
         topLbl.textColor = .textMuted
@@ -489,7 +253,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         topLbl.frame = NSRect(x: 20, y: H - 36, width: W - 40, height: 20)
         root.addSubview(topLbl)
 
-        // Status Card
         let card = NSView(frame: NSRect(x: 24, y: H - 136, width: W - 48, height: 88))
         card.wantsLayer = true
         card.layer?.backgroundColor = NSColor.panelDark.cgColor
@@ -498,7 +261,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         card.layer?.borderWidth = 1
         root.addSubview(card)
 
-        // Row 1: SIP & Helper
         dotSIP.frame = NSRect(x: 16, y: 56, width: 12, height: 12)
         lblSIP.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         lblSIP.textColor = .textLight
@@ -520,13 +282,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         btnAuth.frame = NSRect(x: card.bounds.width - 88, y: 50, width: 76, height: 24)
         card.addSubview(btnAuth)
 
-        // Divider inside card
         let div = NSView(frame: NSRect(x: 14, y: 43, width: card.bounds.width - 28, height: 1))
         div.wantsLayer = true
         div.layer?.backgroundColor = NSColor.borderDark.cgColor
         card.addSubview(div)
 
-        // Row 2: Battle.net & Client selector
         dotBnet.frame = NSRect(x: 16, y: 15, width: 12, height: 12)
         lblBnet.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         lblBnet.textColor = .textLight
@@ -547,14 +307,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         populateFlavorPopup()
         card.addSubview(flavorPopup)
 
-        // Big Start Game button
         btnStart.title = "▶   进入游戏"
         btnStart.frame = NSRect(x: 24, y: H - 210, width: W - 48, height: 54)
         btnStart.target = self
         btnStart.action = #selector(onLaunchGame)
         root.addSubview(btnStart)
 
-        // Live Patch Status box + native Anti-Censorship toggle switch
         let statusCard = NSView(frame: NSRect(x: 24, y: H - 282, width: W - 48, height: 56))
         statusCard.wantsLayer = true
         statusCard.layer?.backgroundColor = NSColor.panelDark.cgColor
@@ -585,13 +343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         swEnable.frame = NSRect(x: statusCard.bounds.width - 52, y: 17, width: 38, height: 22)
         statusCard.addSubview(swEnable)
 
-        // Hint line
         lblHint.font = NSFont.systemFont(ofSize: 12.5)
         lblHint.textColor = .dotOrange
         lblHint.frame = NSRect(x: 26, y: 58, width: W - 52, height: 20)
         root.addSubview(lblHint)
 
-        // Bottom controls
         chkChaos.font = NSFont.systemFont(ofSize: 13)
         chkChaos.contentTintColor = .textLight
         chkChaos.state = chaosOn ? .on : .off
@@ -662,17 +418,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusMenuDaemonItem.target = self
         menu.addItem(statusMenuDaemonItem)
 
+        statusMenuUninstallItem = NSMenuItem(title: "卸载免密后台服务", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
+        statusMenuUninstallItem.target = self
+        statusMenuUninstallItem.isHidden = true
+        menu.addItem(statusMenuUninstallItem)
+
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "彻底退出", action: #selector(onQuitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        statusMenuQuitItem = NSMenuItem(title: "彻底退出", action: #selector(onQuitApp), keyEquivalent: "q")
+        statusMenuQuitItem.target = self
+        menu.addItem(statusMenuQuitItem)
 
         statusItem.menu = menu
         updateDaemonButtonTitle()
         updateLaunchMenuTitle()
     }
-
-    private enum TrayMode { case ready, active, paused }
 
     private func makeTrayImage(mode: TrayMode) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
@@ -714,137 +473,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // MARK: - macOS-Native Multi-Drive / Multi-Flavor Client Auto-Discovery
-    private func readFlavorUID(near bundlePath: String) -> String {
-        let parentDir = URL(fileURLWithPath: bundlePath).deletingLastPathComponent()
-        let flavorInfo = parentDir.appendingPathComponent(".flavor.info")
-        if let content = try? String(contentsOf: flavorInfo, encoding: .utf8) {
-            let lines = content.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            if lines.count >= 2 { return lines[1] }
-        }
-        let dirName = parentDir.lastPathComponent
-        switch dirName {
-        case "_forever_":       return "wowf"
-        case "_retail_":        return "wow"
-        case "_classic_":       return "wow_classic"
-        case "_classic_era_":   return "wow_classic_era"
-        case "_classic_titan_": return "wow_classic_titan"
-        case "_anniversary_":   return "wow_anniversary"
-        default:                return "wow"
-        }
-    }
-
-    private func formatFlavorLabel(bundlePath: String) -> String {
-        let parentDir = URL(fileURLWithPath: bundlePath).deletingLastPathComponent()
-        let dirName = parentDir.lastPathComponent
-        let baseLabel: String
-        switch dirName {
-        case "_forever_":       baseLabel = "魔兽 Forever (_forever_)"
-        case "_retail_":        baseLabel = "正式服 (_retail_)"
-        case "_classic_":       baseLabel = "怀旧服 (_classic_)"
-        case "_classic_era_":   baseLabel = "经典旧世 (_classic_era_)"
-        case "_classic_titan_": baseLabel = "泰坦重铸 (_classic_titan_)"
-        case "_anniversary_":   baseLabel = "周年服 (_anniversary_)"
-        default:                baseLabel = "魔兽世界 (\(dirName))"
-        }
-        if bundlePath.hasPrefix("/Volumes/") {
-            let comps = bundlePath.split(separator: "/")
-            if comps.count >= 2 {
-                return "\(baseLabel) [\(comps[1])]"
-            }
-        }
-        return baseLabel
-    }
-
-    private func discoverWowRootsFromBattleNetConfig() -> [String] {
-        var roots: [String] = []
-        let cfgPath = NSHomeDirectory() + "/Library/Application Support/Battle.net/Battle.net.config"
-        guard let data = FileManager.default.contents(atPath: cfgPath),
-              let text = String(data: data, encoding: .utf8) else { return roots }
-        // Extract any JSON string paths containing "World of Warcraft"
-        let pattern = "\"([^\"]*World of Warcraft[^\"]*)\""
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let ns = text as NSString
-            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let raw = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\/", with: "/")
-                if raw.hasPrefix("/") { roots.append(raw) }
-            }
-        }
-        return roots
-    }
-
-    private func detectInstalledClients() {
-        var bundlePaths: [String] = []
-        var seen = Set<String>()
-
-        func considerBundle(_ path: String) {
-            let std = URL(fileURLWithPath: path).standardizedFileURL.path
-            guard !seen.contains(std) else { return }
-            let exec = std + "/Contents/MacOS/World of Warcraft"
-            if FileManager.default.isExecutableFile(atPath: exec) {
-                seen.insert(std)
-                bundlePaths.append(std)
-            }
-        }
-
-        // 1. macOS LaunchServices (auto-discovers external SSDs & custom install paths!)
-        for url in NSWorkspace.shared.urlsForApplications(withBundleIdentifier: "com.blizzard.worldofwarcraft") {
-            considerBundle(url.path)
-        }
-
-        // 2. Standard /Applications + Battle.net.config + /Applications/<subdir> roots
-        var searchRoots = ["/Applications/World of Warcraft"]
-        searchRoots.append(contentsOf: discoverWowRootsFromBattleNetConfig())
-        if let subs = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
-            for sub in subs.sorted() where !sub.hasPrefix(".") && !sub.hasSuffix(".app") {
-                let subPath = "/Applications/\(sub)"
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: subPath, isDirectory: &isDir), isDir.boolValue {
-                    searchRoots.append(subPath + "/World of Warcraft")
-                    searchRoots.append(subPath)
-                }
-            }
-        }
-        let subdirs = ["_forever_", "_retail_"]
-        for root in searchRoots {
-            for sub in subdirs {
-                considerBundle("\(root)/\(sub)/World of Warcraft.app")
-            }
-            considerBundle("\(root)/World of Warcraft.app")
-        }
-
-        // Sort with _forever_ and _retail_ prioritized
-        let priority: (String) -> Int = { p in
-            if p.contains("/_forever_/") { return 0 }
-            if p.contains("/_retail_/")  { return 1 }
-            return 2
-        }
-        bundlePaths.sort { (a, b) in
-            let pa = priority(a), pb = priority(b)
-            return pa != pb ? (pa < pb) : (a < b)
-        }
-
-        wowInstalls = bundlePaths.map { bp in
-            WowInstall(
-                label: formatFlavorLabel(bundlePath: bp),
-                uidArg: readFlavorUID(near: bp),
-                appBundlePath: bp,
-                execPath: bp + "/Contents/MacOS/World of Warcraft"
-            )
-        }
-    }
-
+    // MARK: - Client Selector & Local Environment Probes
     private func populateFlavorPopup() {
-        let prev = flavorPopup.titleOfSelectedItem
         flavorPopup.removeAllItems()
         if wowInstalls.isEmpty {
             flavorPopup.addItem(withTitle: "未检测到客户端")
             flavorPopup.isEnabled = false
+            selectedInstallPath = ""
         } else {
             for item in wowInstalls { flavorPopup.addItem(withTitle: item.label) }
             flavorPopup.isEnabled = true
-            if let prev = prev, flavorPopup.itemTitles.contains(prev) {
-                flavorPopup.selectItem(withTitle: prev)
+            if !selectedInstallPath.isEmpty,
+               let idx = wowInstalls.firstIndex(where: { $0.appBundlePath == selectedInstallPath }) {
+                flavorPopup.selectItem(at: idx)
+            } else {
+                flavorPopup.selectItem(at: 0)
+                selectedInstallPath = wowInstalls[0].appBundlePath
             }
         }
         updateLaunchMenuTitle()
@@ -884,7 +528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self = self else { return }
                 self.probingLocalSIP = false
                 self.cachedLocalSIP = ok
-                if !self.client.isConnected {
+                if !self.client.isSocketOpen {
                     self.refreshLocalIndicators()
                 }
             }
@@ -897,12 +541,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: - State & Indicators Rendering
     private func refreshLocalIndicators() {
-        if client.isConnected { return }
+        if client.isSocketOpen { return }
         if let sipOK = cachedLocalSIP {
             dotSIP.color = sipOK ? .dotGreen : .dotRed
             lblSIP.stringValue = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
-            lblStatus.stringValue = sipOK ? "请点击右上角「授权启动」激活反和谐引擎" : "请先在恢复模式执行 csrutil enable --without debug"
+            if !sipOK {
+                lblStatus.stringValue = "请先在恢复模式执行 csrutil enable --without debug"
+            } else if daemonHandshakeTimedOut && DaemonManager.isLaunchDaemonInstalled {
+                lblStatus.stringValue = "后台服务已注册但未就绪，请点击「重装免密服务」或从菜单栏卸载"
+            } else if DaemonManager.isLaunchDaemonInstalled {
+                lblStatus.stringValue = "检测到旧版或未运行的后台服务，请点击「重装免密服务」"
+            } else {
+                lblStatus.stringValue = "请点击「安装免密服务」或右上角「授权启动」"
+            }
         } else {
             dotSIP.color = .dotGray
             lblSIP.stringValue = "SIP：检测中…"
@@ -911,8 +564,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         dotHelper.color = .dotOrange
-        lblHelper.stringValue = "核心服务：未授权"
+        lblHelper.stringValue = "核心服务：未连接"
         btnAuth.isHidden = false
+        swEnable.isEnabled = false
+        statusMenuEnableItem?.isEnabled = false
+        statusMenuQuitItem?.title = "彻底退出"
 
         let bnet = isBattleNetRunningLocally()
         dotBnet.color = bnet ? .dotGreen : .dotGray
@@ -922,7 +578,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblHint.stringValue = bnet ? "多开/重开自动独立处理" : "⚠ 战网未运行，仅可查看登录界面"
         lblHint.textColor = bnet ? .hintGold : .dotOrange
         statusItem.button?.image = makeTrayImage(mode: .ready)
-        statusMenuInfoItem.title = "CN-WoW Patcher · 未授权"
+        statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
+        updateDaemonButtonTitle()
     }
 
     private func saveChaosPrefs() {
@@ -932,26 +589,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func sendModeToHelper() {
         saveChaosPrefs()
+        guard client.isConnected else { return }
         chaosSyncTarget = (chaosOn, chaosFixed)
         client.sendCommand("MODE\t\(chaosOn ? 1 : 0)\t\(chaosFixed)")
     }
 
     private func applyState(_ st: HelperState) {
         latestState = st
-        cachedLocalSIP = st.sipOK
-        uncensorEnabled = st.enabled
-        swEnable.state = st.enabled ? .on : .off
-        statusMenuEnableItem?.state = st.enabled ? .on : .off
-        lblSwitch.stringValue = st.enabled ? "反和谐" : "已暂停"
-        lblSwitch.textColor = st.enabled ? .dotGreen : .dotOrange
+        swEnable.isEnabled = st.isConnected
+        statusMenuEnableItem?.isEnabled = st.isConnected
+        statusMenuQuitItem?.title = (st.isConnected && st.daemonMode) ? "关闭界面（后台继续运行）" : "彻底退出"
 
-        // Sync Chaos Mode UI cleanly without flickering on stale in-flight STATE packets
-        if let target = chaosSyncTarget {
-            if st.chaosOn == target.on && st.chaosFixed == target.fixed {
-                chaosSyncTarget = nil
+        if st.phase == .handshaking {
+            let disp = StatusFormatter.format(st)
+            dotHelper.color = .dotOrange
+            lblHelper.stringValue = "核心服务：握手中…"
+            btnAuth.isHidden = true
+            dotStatus.color = .forTone(disp.tone)
+            lblStatus.stringValue = disp.text
+            lblStatus.toolTip = disp.text
+            statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
+            statusMenuInfoItem.title = disp.menuTitle
+            return
+        }
+
+        if st.phase == .ready {
+            cachedLocalSIP = st.sipOK
+            daemonHandshakeTimedOut = false
+            if pendingDaemonVerify && st.daemonMode {
+                pendingDaemonVerify = false
+                if st.helperVersion == kExpectedHelperVer {
+                    appendLog("[系统] 免密后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
+                } else {
+                    let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
+                    appendLog("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
+                }
             }
-        } else if st.readyReceived {
-            if chaosOn != st.chaosOn || chaosFixed != st.chaosFixed {
+            if !syncedPrefsForConnection {
+                syncedPrefsForConnection = true
+                let rec = ChaosPreferenceSync.reconcileOnHandshake(
+                    localOn: chaosOn, localFixed: chaosFixed, state: st
+                )
+                if rec.pushToHelper {
+                    sendModeToHelper()
+                } else if chaosOn != rec.on || chaosFixed != rec.fixed {
+                    chaosOn = rec.on
+                    chaosFixed = rec.fixed
+                    chkChaos.state = chaosOn ? .on : .off
+                    updateChaosLabel()
+                    saveChaosPrefs()
+                }
+            } else if let target = chaosSyncTarget {
+                if st.chaosOn == target.on && st.chaosFixed == target.fixed {
+                    chaosSyncTarget = nil
+                }
+            } else if chaosOn != st.chaosOn || chaosFixed != st.chaosFixed {
                 chaosOn = st.chaosOn
                 chaosFixed = st.chaosFixed
                 chkChaos.state = chaosOn ? .on : .off
@@ -960,13 +652,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        uncensorEnabled = st.enabled
+        swEnable.state = st.enabled ? .on : .off
+        statusMenuEnableItem?.state = st.enabled ? .on : .off
+        lblSwitch.stringValue = st.enabled ? "反和谐" : "已暂停"
+        lblSwitch.textColor = st.enabled ? .dotGreen : .dotOrange
+
         dotSIP.color = st.sipOK ? .dotGreen : .dotRed
         lblSIP.stringValue = st.sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
 
-        dotHelper.color = st.connected ? (isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
-        if !st.connected {
+        dotHelper.color = st.isConnected ? (st.isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
+        if !st.isConnected {
             lblHelper.stringValue = "核心服务：未连接"
-        } else if isDaemonOutdated {
+        } else if st.isDaemonOutdated {
             let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
             lblHelper.stringValue = "后台服务待更新 (\(verLabel))"
         } else if st.daemonMode {
@@ -974,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             lblHelper.stringValue = "核心服务：运行中"
         }
-        btnAuth.isHidden = st.connected
+        btnAuth.isHidden = st.isConnected
 
         dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
         lblBnet.stringValue = st.bnetRunning ? "战网：运行中" : "战网：未运行"
@@ -983,133 +681,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             : "⚠ 战网未运行，仅可查看登录界面（后台已进入低功耗省电待机）"
         lblHint.textColor = st.bnetRunning ? .hintGold : .dotOrange
 
-        var statusText = st.enabled ? "等待游戏启动…" : "反和谐已暂停（新开游戏将保持原版）"
-        var color = st.enabled ? NSColor.dotGray : NSColor.dotOrange
-        var trayMode: TrayMode = st.enabled ? .ready : .paused
-        var allVerified = false
-
-        if !st.connected {
-            statusText = "核心服务未连接，请点击「授权启动」"
-            color = .dotOrange
-            trayMode = .paused
-        } else if !st.sipOK {
-            statusText = "SIP 调试限制未放行，无法读写游戏内存"
-            color = .dotRed
-            trayMode = .paused
-        } else if st.gameRunning {
-            let fState = st.foreverState.isEmpty ? st.uncensorState : st.foreverState
-            let rState = st.retailState.isEmpty ? st.uncensorState : st.retailState
-            let retailSuffix: String
-            let retailCompact: String
-            switch st.retailPatchState {
-            case 1:
-                retailSuffix = st.chaosOn
-                    ? "混乱模式 → \(st.expValue + 1).0"
-                    : "载入界面 → \(st.expValue + 1).0"
-                retailCompact = st.chaosOn ? "混乱→\(st.expValue + 1).0" : "\(st.expValue + 1).0"
-            case 2:
-                retailSuffix = "载入界面未匹配"
-                retailCompact = "界面未匹配"
-            default:
-                retailSuffix = "载入界面扫描中…"
-                retailCompact = "界面扫描中"
-            }
-
-            if st.hasForever && st.hasRetail && fState != rState {
-                func shortBadge(_ s: String, isRetail: Bool) -> String {
-                    switch s {
-                    case "active":       return isRetail ? "已生效(\(retailCompact))" : "已验证"
-                    case "locked":       return "已锁定(未验证)"
-                    case "pinning":      return "锁定中…"
-                    case "calibrating":  return "校准中…"
-                    case "need_restart": return "需重启"
-                    case "failed":       return "未命中"
-                    case "paused":       return "已暂停"
-                    case "non_cn":       return "外服跳过"
-                    default:             return "运行中"
-                    }
-                }
-                statusText = "无限服：\(shortBadge(fState, isRetail: false)) · 正式服：\(shortBadge(rState, isRetail: true))"
-                if fState == "failed" || rState == "failed" {
-                    color = .dotRed
-                    trayMode = .ready
-                } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
-                    color = .dotGreen
-                    trayMode = .active
-                } else {
-                    color = .dotOrange
-                    trayMode = .ready
-                }
-            } else {
-                let effState = st.hasForever ? fState : (st.hasRetail ? rState : st.uncensorState)
-                switch effState {
-                case "paused":
-                    statusText = "游戏运行中（反和谐已暂停，保持原版）"
-                    color = .dotOrange
-                    trayMode = .paused
-                case "calibrating":
-                    statusText = "发现新版本，正在自动校准反和谐偏移…"
-                    color = .dotOrange
-                case "pinning":
-                    statusText = "已捕获游戏启动 · 共享内存直写锁定中…"
-                    color = .dotOrange
-                case "need_restart":
-                    statusText = "请重启一次游戏（反和谐需在游戏启动前开启）"
-                    color = .dotOrange
-                case "failed":
-                    statusText = "反和谐未命中，请重启游戏重试（查看日志）"
-                    color = .dotRed
-                case "non_cn":
-                    trayMode = .active
-                    color = .dotGreen
-                    statusText = "非国服客户端（无需处理，已自动跳过）"
-                case "active", "locked":
-                    let isVerified = (effState == "active")
-                    allVerified = isVerified
-                    trayMode = isVerified ? .active : .ready
-                    color = isVerified ? .dotGreen : .dotOrange
-                    if isVerified {
-                        if st.hasRetail && st.hasForever {
-                            statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
-                        } else if st.hasRetail {
-                            statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
-                        } else {
-                            statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
-                        }
-                    } else {
-                        if st.hasRetail && st.hasForever {
-                            statusText = "已锁定（未读回 CVar） · Forever + 正式服 (\(retailSuffix))"
-                        } else if st.hasRetail {
-                            statusText = "已锁定（未读回 CVar） · 正式服 + \(retailSuffix)"
-                        } else {
-                            statusText = "已锁定 · 默认值已写入（未读回 CVar 验证）"
-                        }
-                    }
-                default:
-                    statusText = "检测到运行中游戏 (\(st.procCount) 个进程)"
-                    color = .dotOrange
-                }
-            }
-        }
-
-        lblStatus.stringValue = statusText
-        lblStatus.toolTip = statusText
-        dotStatus.color = color
-        statusItem.button?.image = makeTrayImage(mode: trayMode)
-        statusMenuInfoItem.title = allVerified ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(statusText)"
+        let disp = StatusFormatter.format(st)
+        lblStatus.stringValue = disp.text
+        lblStatus.toolTip = disp.text
+        dotStatus.color = .forTone(disp.tone)
+        statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
+        statusMenuInfoItem.title = disp.menuTitle
         updateDaemonButtonTitle()
         updateLaunchMenuTitle()
     }
 
-    private func shellSingleQuote(_ s: String) -> String {
-        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    // MARK: - Privileged Helper Launch & LaunchDaemon (Fixed /Library/PrivilegedHelperTools Path)
+    // MARK: - Daemon & On-Demand Helper Actions
     private func connectOrStartHelper(interactive: Bool) {
         if client.connect() {
-            appendLog("[系统] 已连接到核心服务")
-            sendModeToHelper()
+            appendLog("[系统] 正在与核心服务握手…")
             return
         }
         guard interactive, !launchingHelper else { return }
@@ -1122,214 +707,152 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let uid = getuid()
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let cmd = "\(shellSingleQuote(bin)) --uid \(uid) --parent-pid \(pid) >/dev/null 2>&1 &"
-        let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-            } catch {
-                DispatchQueue.main.async {
-                    self?.launchingHelper = false
-                    self?.appendLog("[错误] 拉起授权失败: \(error.localizedDescription)")
-                }
-                return
-            }
-
-            if proc.terminationStatus != 0 {
-                let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                DispatchQueue.main.async {
-                    self?.launchingHelper = false
-                    self?.appendLog("[提示] 未完成管理员授权: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
-                    self?.refreshLocalIndicators()
-                }
-                return
-            }
-
-            var connected = false
-            for _ in 0..<30 {
-                if self?.client.connect() == true {
-                    connected = true
-                    break
-                }
-                usleep(100_000)
-            }
-            DispatchQueue.main.async {
+        DaemonManager.launchOnDemandHelper(
+            bin: bin,
+            connectFn: { [weak self] in self?.client.connect() == true },
+            onAuthorizedAndConnected: { [weak self] in
                 self?.launchingHelper = false
-                if connected {
-                    self?.appendLog("[系统] 核心服务已启动并连接成功")
-                    self?.sendModeToHelper()
-                } else {
-                    self?.appendLog("[错误] 核心服务启动超时，请检查日志")
-                    self?.refreshLocalIndicators()
-                }
+                self?.appendLog("[系统] 按需核心服务已启动，正在握手确认…")
+            },
+            onFailure: { [weak self] msg, isAuthCancel in
+                self?.launchingHelper = false
+                self?.appendLog(isAuthCancel ? "[提示] \(msg)" : "[错误] \(msg)")
+                self?.refreshLocalIndicators()
             }
-        }
+        )
     }
 
     private func updateDaemonButtonTitle() {
-        if isDaemonOutdated {
-            btnDaemon.title = "更新后台服务"
-            statusMenuDaemonItem?.title = "更新免密后台服务到 \(kAppVersion)"
+        let installed = DaemonManager.isLaunchDaemonInstalled
+        btnDaemon.isEnabled = !daemonOpInProgress
+        statusMenuDaemonItem?.isEnabled = !daemonOpInProgress
+        statusMenuUninstallItem?.isEnabled = !daemonOpInProgress
+        if daemonOpInProgress {
+            btnDaemon.title = "处理中…"
+            statusMenuDaemonItem?.title = "后台服务维护进行中…"
             return
         }
-        let installed = isLaunchDaemonInstalled
-        btnDaemon.title = installed ? "卸载免密服务" : "安装免密服务"
-        statusMenuDaemonItem?.title = installed ? "卸载免密后台服务" : "安装免密后台服务（下次免输密码）"
+        if latestState.isDaemonOutdated {
+            btnDaemon.title = "更新后台服务"
+            statusMenuDaemonItem?.title = "更新免密后台服务到 \(kAppVersion)"
+            statusMenuUninstallItem?.isHidden = !installed
+        } else if installed && !latestState.isConnected {
+            btnDaemon.title = "重装免密服务"
+            statusMenuDaemonItem?.title = "重装免密后台服务 (\(kAppVersion))"
+            statusMenuUninstallItem?.isHidden = false
+        } else if installed {
+            btnDaemon.title = "卸载免密服务"
+            statusMenuDaemonItem?.title = "卸载免密后台服务"
+            statusMenuUninstallItem?.isHidden = true
+        } else {
+            btnDaemon.title = "安装免密服务"
+            statusMenuDaemonItem?.title = "安装免密后台服务（下次免输密码）"
+            statusMenuUninstallItem?.isHidden = true
+        }
+    }
+
+    @objc private func onUninstallDaemonOnly() {
+        performUninstallDaemon()
+    }
+
+    private func performUninstallDaemon() {
+        guard !daemonOpInProgress else {
+            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+            return
+        }
+        daemonOpInProgress = true
+        daemonHandshakeTimedOut = false
+        updateDaemonButtonTitle()
+
+        let cmd = DaemonManager.makeUninstallScript()
+        DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
+            guard let self = self else { return }
+            self.daemonOpInProgress = false
+            if ok {
+                self.pendingDaemonVerify = false
+                self.appendLog("[系统] 已卸载免密后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
+                self.client.disconnect(sendQuit: false)
+                self.updateDaemonButtonTitle()
+                self.refreshLocalIndicators()
+            } else {
+                if !err.isEmpty {
+                    self.appendLog("[错误] 卸载失败: \(err)")
+                }
+                self.updateDaemonButtonTitle()
+            }
+        }
     }
 
     @objc private func onToggleDaemon() {
-        let stopHelpersSnippet = """
-        launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
-        i=0; \
-        while [ $i -lt 20 ]; do \
-            if ! launchctl print system/\(kLaunchDaemonLabel) >/dev/null 2>&1 \
-                && ! pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
-                && ! pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then break; fi; \
-            if [ $i -eq 4 ]; then \
-                launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
-                pkill -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
-                pkill -u 0 -x cnwow-helper 2>/dev/null || true; \
-            fi; \
-            sleep 0.1; \
-            i=$((i + 1)); \
-        done; \
-        if launchctl print system/\(kLaunchDaemonLabel) >/dev/null 2>&1 \
-            || pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
-            || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then \
-            echo "旧后台服务未能停止，已中止操作" >&2; exit 1; \
-        fi
-        """
-        if isLaunchDaemonInstalled && !isDaemonOutdated {
-            let cmd = """
-            \(stopHelpersSnippet); \
-            rm -f '\(kLaunchDaemonPlist)' '\(kPrivilegedHelperPath)' '\(kSockPath)'; \
-            if [ ! -L '/tmp/cnwow-patcher.pid' ] && [ -f '/tmp/cnwow-patcher.pid' ] && [ -O '/tmp/cnwow-patcher.pid' ]; then rm -f '/tmp/cnwow-patcher.pid'; fi
-            """
-            runAdminScript(cmd) { [weak self] ok, err in
-                if ok {
-                    self?.appendLog("[系统] 已彻底卸载免密后台服务及特权助手文件")
-                    self?.client.disconnect(sendQuit: false)
-                    self?.updateDaemonButtonTitle()
-                    self?.refreshLocalIndicators()
-                } else if !err.isEmpty {
-                    self?.appendLog("[错误] 卸载失败: \(err)")
+        guard !daemonOpInProgress else {
+            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+            return
+        }
+        if DaemonManager.isLaunchDaemonInstalled && latestState.isConnected && !latestState.isDaemonOutdated {
+            performUninstallDaemon()
+            return
+        }
+
+        daemonOpInProgress = true
+        daemonHandshakeTimedOut = false
+        updateDaemonButtonTitle()
+
+        let cmd = DaemonManager.makeInstallScript(srcBin: bundledHelperPath)
+        DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
+            guard let self = self else { return }
+            self.daemonOpInProgress = false
+            if ok {
+                self.pendingDaemonVerify = true
+                self.appendLog("[系统] 后台文件已部署至 \(kPrivilegedHelperPath)，正在等待 v\(kExpectedHelperVer) 握手校验…")
+                self.updateDaemonButtonTitle()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    _ = self?.client.connect()
                 }
-            }
-        } else {
-            let srcBin = bundledHelperPath
-            let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-            <dict>
-                <key>Label</key>
-                <string>\(kLaunchDaemonLabel)</string>
-                <key>ProgramArguments</key>
-                <array>
-                    <string>\(kPrivilegedHelperPath)</string>
-                    <string>--daemon</string>
-                </array>
-                <key>RunAtLoad</key>
-                <true/>
-                <key>KeepAlive</key>
-                <true/>
-                <key>ProcessType</key>
-                <string>Interactive</string>
-            </dict>
-            </plist>
-            """
-            let tmp = (NSTemporaryDirectory() as NSString)
-                .appendingPathComponent("cnwow-daemon-\(UUID().uuidString).plist")
-            do {
-                try plist.write(toFile: tmp, atomically: true, encoding: .utf8)
-            } catch {
-                appendLog("[错误] 无法写入临时配置文件: \(error.localizedDescription)")
-                return
-            }
-            let qSrcBin = shellSingleQuote(srcBin)
-            let qDstDir = shellSingleQuote(kPrivilegedHelperDir)
-            let qDstBin = shellSingleQuote(kPrivilegedHelperPath)
-            let qTmp    = shellSingleQuote(tmp)
-            let qPlist  = shellSingleQuote(kLaunchDaemonPlist)
-            let cmd = """
-            \(stopHelpersSnippet); \
-            mkdir -p \(qDstDir); \
-            cp \(qSrcBin) \(qDstBin); \
-            chown root:wheel \(qDstBin); \
-            chmod 755 \(qDstBin); \
-            codesign --force --sign - \(qDstBin) 2>/dev/null || true; \
-            cp \(qTmp) \(qPlist); \
-            chown root:wheel \(qPlist); \
-            chmod 644 \(qPlist); \
-            rm -f \(qTmp); \
-            launchctl bootstrap system \(qPlist)
-            """
-            runAdminScript(cmd) { [weak self] ok, err in
-                if ok {
-                    self?.appendLog("[系统] 免密后台服务已安装至 \(kPrivilegedHelperPath)，移动 App 位置不影响运行")
-                    self?.updateDaemonButtonTitle()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        if self?.client.connect() == true {
-                            self?.sendModeToHelper()
-                        }
-                    }
-                } else {
-                    try? FileManager.default.removeItem(atPath: tmp)
-                    if !err.isEmpty {
-                        self?.appendLog("[错误] 安装免密服务失败: \(err)")
-                    }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                    guard let self = self, self.pendingDaemonVerify else { return }
+                    self.pendingDaemonVerify = false
+                    self.daemonHandshakeTimedOut = true
+                    self.appendLog("[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装免密服务」或卸载")
+                    self.refreshLocalIndicators()
+                }
+            } else {
+                if !err.isEmpty {
+                    self.appendLog("[错误] 安装或更新免密服务失败: \(err)")
+                }
+                self.updateDaemonButtonTitle()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self, !self.client.isSocketOpen else { return }
+                    _ = self.client.connect()
                 }
             }
         }
     }
 
-    private func runAdminScript(_ shellCmd: String, completion: @escaping (Bool, String) -> Void) {
-        let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script]
-            let errPipe = Pipe()
-            p.standardError = errPipe
-            do {
-                try p.run()
-                p.waitUntilExit()
-                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                DispatchQueue.main.async { completion(p.terminationStatus == 0, err) }
-            } catch {
-                DispatchQueue.main.async { completion(false, error.localizedDescription) }
-            }
-        }
-    }
-
-    // MARK: - Actions
+    // MARK: - User Actions
     @objc private func onAuthClicked() {
         connectOrStartHelper(interactive: true)
     }
 
     @objc private func onFlavorChanged() {
+        let idx = flavorPopup.indexOfSelectedItem
+        if idx >= 0 && idx < wowInstalls.count {
+            selectedInstallPath = wowInstalls[idx].appBundlePath
+        }
         updateLaunchMenuTitle()
     }
 
     @objc private func onSwitchEnableChanged() {
+        guard latestState.isConnected else {
+            swEnable.state = uncensorEnabled ? .on : .off
+            return
+        }
         let en = (swEnable.state == .on)
         uncensorEnabled = en
         client.sendCommand("ENABLED\t\(en ? 1 : 0)")
     }
 
     @objc private func onMenuToggleEnable() {
+        guard latestState.isConnected else { return }
         let next = !uncensorEnabled
         uncensorEnabled = next
         swEnable.state = next ? .on : .off
@@ -1347,12 +870,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func onLaunchGame() {
-        detectInstalledClients()
+        wowInstalls = ClientDiscovery.detectInstalledClients()
         populateFlavorPopup()
         guard !wowInstalls.isEmpty else {
             let alert = NSAlert()
-            alert.messageText = "未找到魔兽世界客户端"
-            alert.informativeText = "未通过系统及战网配置检测到已安装的魔兽世界客户端。您也可以直接从战网点击「进入游戏」，本程序会在后台自动生效。"
+            alert.messageText = "未找到受支持的魔兽世界客户端"
+            if client.isConnected {
+                alert.informativeText = "未检测到正式服（_retail_）或无限服（_forever_）客户端（本工具暂不适配怀旧系客户端）。如果您已将正式服或无限服安装在其他目录，可直接从战网启动，后台服务会在启动时自动识别国服并生效。"
+            } else {
+                alert.informativeText = "未检测到正式服（_retail_）或无限服（_forever_）客户端（本工具暂不适配怀旧系客户端），且核心服务尚未启动。请先点击「安装免密服务」或右上角「授权启动」，再从战网启动受支持的国服客户端。"
+            }
             alert.runModal()
             return
         }
@@ -1362,7 +889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !client.isConnected {
             let alert = NSAlert()
             alert.messageText = "核心服务尚未授权启动"
-            alert.informativeText = "请先点击右上角「授权启动」后再启动游戏，否则反和谐不会在本次启动中生效。"
+            alert.informativeText = "请先点击「安装免密服务」或右上角「授权启动」后再启动游戏，否则反和谐不会在本次启动中生效。"
             alert.addButton(withTitle: "立即授权")
             alert.addButton(withTitle: "取消")
             if alert.runModal() == .alertFirstButtonReturn {
@@ -1371,9 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        // Wake helper into 15ms fast gear BEFORE launching WoW (handles case when Battle.net is closed)
         client.sendCommand("WAKE")
-
         let appURL = URL(fileURLWithPath: chosen.appBundlePath)
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
@@ -1438,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainWindow.makeKeyAndOrderFront(nil)
     }
 
+    // MARK: - Log Window
     @objc private func onOpenLogWindow() {
         if logWindow == nil {
             let win = NSWindow(
@@ -1467,8 +993,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             win.contentView?.addSubview(scroll)
             logWindow = win
+            logScrollView = scroll
             logTextView = tv
-            refreshLogTextView()
+            refreshLogTextView(forceScrollToBottom: true)
         }
         if let lw = logWindow {
             var pt = mainWindow.frame.origin
@@ -1483,13 +1010,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isHistory && logLines.contains(line) { return }
         logLines.append(line)
         if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
-        refreshLogTextView()
+        refreshLogTextView(forceScrollToBottom: false)
     }
 
-    private func refreshLogTextView() {
+    private func refreshLogTextView(forceScrollToBottom: Bool) {
         guard let tv = logTextView else { return }
+        let scroll = logScrollView
+        let wasAtBottom: Bool
+        let prevOrigin = scroll?.contentView.bounds.origin ?? .zero
+        if forceScrollToBottom {
+            wasAtBottom = true
+        } else if let sv = scroll {
+            let visibleMaxY = sv.documentVisibleRect.maxY
+            let contentMaxY = tv.bounds.maxY
+            wasAtBottom = (contentMaxY <= sv.contentSize.height) || (visibleMaxY >= contentMaxY - 24)
+        } else {
+            wasAtBottom = true
+        }
         tv.string = logLines.joined(separator: "\n")
-        tv.scrollToEndOfDocument(nil)
+        if wasAtBottom {
+            tv.scrollToEndOfDocument(nil)
+        } else if let sv = scroll {
+            tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+            let maxY = max(0, tv.bounds.height - sv.contentSize.height)
+            let clamped = NSPoint(x: prevOrigin.x, y: min(prevOrigin.y, maxY))
+            sv.contentView.scroll(to: clamped)
+            sv.reflectScrolledClipView(sv.contentView)
+        }
     }
 
     @objc private func onQuitApp() {

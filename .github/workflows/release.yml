@@ -18,6 +18,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Run test suite before release build
+        run: |
+          make test
+
       - name: Build CN-WoW Patcher.app (Apple Silicon arm64)
         run: |
           make app

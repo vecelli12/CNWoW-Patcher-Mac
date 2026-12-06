@@ -1,0 +1,477 @@
+import Cocoa
+import Foundation
+
+// Test-only placeholder (production build generates build/HelperDigest.swift from real cnwow-helper)
+let kExpectedHelperSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file, line: Int = #line) {
+    if !cond() {
+        fputs("FAIL (\(file):\(line)): \(msg)\n", stderr)
+        exit(1)
+    }
+}
+
+func testReadyAndPreferenceReconciliation() {
+    var st = HelperState()
+    // 1. Unified READY carries chaos & fixed -> zero READY/STATE window where chaos resets to false
+    let ev = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\tchaos=1\tfixed=7",
+        into: &st
+    )
+    check(ev != nil, "READY should parse")
+    check(st.phase == .ready, "phase must become .ready")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.0.0", "handshake metadata")
+    check(st.prefsLoaded && st.chaosOn && st.chaosFixed == 7, "READY must carry persisted chaos/fixed")
+
+    let r1 = ChaosPreferenceSync.reconcileOnHandshake(localOn: true, localFixed: 7, state: st)
+    check(r1.on == true && r1.fixed == 7 && r1.pushToHelper == false, "daemon prefs win when prefsLoaded=true")
+
+    // Even if local UserDefaults differed, helper prefs.ini is authoritative when prefsLoaded=true
+    let r2 = ChaosPreferenceSync.reconcileOnHandshake(localOn: false, localFixed: 0, state: st)
+    check(r2.on == true && r2.fixed == 7 && r2.pushToHelper == false, "adopt daemon prefs.ini")
+
+    // When helper has no prefs.ini yet (prefs=0) and local has chaos enabled -> push local to helper
+    var stFresh = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=0\tchaos=0\tfixed=0",
+        into: &stFresh
+    )
+    let r3 = ChaosPreferenceSync.reconcileOnHandshake(localOn: true, localFixed: 3, state: stFresh)
+    check(r3.on == true && r3.fixed == 3 && r3.pushToHelper == true, "migrate local UserDefaults when prefs=0")
+
+    print("  [OK] READY key-value parsing & ChaosPreferenceSync reconciliation")
+}
+
+func testStatusFormatterMatrix() {
+    // Handshaking
+    var st = HelperState()
+    st.phase = .handshaking
+    let dHandshake = StatusFormatter.format(st)
+    check(dHandshake.tone == .orange && dHandshake.text.contains("握手"), "handshaking tone/text")
+
+    // Disconnected
+    st.phase = .disconnected
+    let dDisc = StatusFormatter.format(st)
+    check(dDisc.tone == .orange && dDisc.trayMode == .paused, "disconnected tone/tray")
+
+    // SIP blocked
+    st.phase = .ready
+    st.sipOK = false
+    let dSip = StatusFormatter.format(st)
+    check(dSip.tone == .red && dSip.trayMode == .paused, "SIP blocked red")
+
+    // Idle standby
+    st.sipOK = true
+    st.gameRunning = false
+    let dIdle = StatusFormatter.format(st)
+    check(dIdle.tone == .gray && dIdle.trayMode == .ready, "idle standby")
+
+    // Single Forever verified
+    st.gameRunning = true
+    st.hasForever = true
+    st.hasRetail = false
+    st.uncensorState = "active"
+    st.foreverState = "active"
+    let dFAct = StatusFormatter.format(st)
+    check(dFAct.tone == .green && dFAct.trayMode == .active && dFAct.text.contains("已验证"), "forever active")
+    check(dFAct.menuTitle == "已生效 · 反和谐运行中", "forever active menu title")
+
+    // Single Forever locked (unread CVar) -> MUST NOT be green or claim "已验证"
+    st.uncensorState = "locked"
+    st.foreverState = "locked"
+    let dFLock = StatusFormatter.format(st)
+    check(dFLock.tone == .orange && dFLock.trayMode == .ready, "forever locked orange/ready")
+    check(!dFLock.text.contains("反和谐已验证"), "locked must not claim verified")
+    check(dFLock.menuTitle != "已生效 · 反和谐运行中", "locked menu must not claim active")
+
+    // Single Forever region_unknown -> fail-closed orange
+    st.uncensorState = "region_unknown"
+    st.foreverState = "region_unknown"
+    let dFUnk = StatusFormatter.format(st)
+    check(dFUnk.tone == .orange && dFUnk.text.contains("区服"), "region_unknown text")
+
+    // Same-flavor partial
+    st.uncensorState = "partial"
+    st.foreverState = "partial"
+    let dFPart = StatusFormatter.format(st)
+    check(dFPart.tone == .orange && dFPart.text.contains("部分生效"), "partial text")
+
+    // Dual-box: Forever active + Retail need_restart -> exact split, NOT green!
+    st.hasForever = true
+    st.hasRetail = true
+    st.uncensorState = "need_restart"
+    st.foreverState = "active"
+    st.retailState = "need_restart"
+    let dMix1 = StatusFormatter.format(st)
+    check(dMix1.tone == .orange && dMix1.trayMode == .ready, "dual mix need_restart orange")
+    check(dMix1.text == "无限服：已验证 · 正式服：需重启", "got: \(dMix1.text)")
+
+    // Dual-box: Forever active + Retail non_cn -> green exact split
+    st.uncensorState = "active"
+    st.retailState = "non_cn"
+    let dMix2 = StatusFormatter.format(st)
+    check(dMix2.tone == .green && dMix2.trayMode == .active, "dual mix active+non_cn green")
+    check(dMix2.text == "无限服：已验证 · 正式服：外服跳过", "got: \(dMix2.text)")
+
+    // Dual-box: Forever active + Retail region_unknown -> orange exact split
+    st.uncensorState = "region_unknown"
+    st.retailState = "region_unknown"
+    let dMix3 = StatusFormatter.format(st)
+    check(dMix3.tone == .orange && dMix3.text == "无限服：已验证 · 正式服：区服未知", "got: \(dMix3.text)")
+
+    // Dual-box: Forever active + Retail failed -> red exact split
+    st.uncensorState = "failed"
+    st.retailState = "failed"
+    let dMix4 = StatusFormatter.format(st)
+    check(dMix4.tone == .red && dMix4.text == "无限服：已验证 · 正式服：未命中", "got: \(dMix4.text)")
+
+    // Single Retail verified + write_failed (rpatch=3) -> NOT green
+    st.hasForever = false
+    st.hasRetail = true
+    st.uncensorState = "active"
+    st.retailState = "active"
+    st.retailPatchState = 3
+    let dRWf = StatusFormatter.format(st)
+    check(dRWf.tone == .orange && dRWf.trayMode == .ready && dRWf.text.contains("写入失败"), "retail write_failed")
+
+    // Single Retail verified + rpatch=1 (12.0) -> green
+    st.retailPatchState = 1
+    st.expValue = 11
+    st.chaosOn = false
+    let dROk = StatusFormatter.format(st)
+    check(dROk.tone == .green && dROk.trayMode == .active && dROk.text.contains("12.0"), "retail 12.0 green")
+
+    print("  [OK] 14 StatusFormatter single-box & dual-box state assertions passed")
+}
+
+func testClientDisambiguation() {
+    let inputs = [
+        WowInstall(label: "魔兽 Forever (_forever_)", uidArg: "wowf",
+                   appBundlePath: "/Applications/World of Warcraft/_forever_/World of Warcraft.app", execPath: "e1"),
+        WowInstall(label: "正式服 (_retail_)", uidArg: "wow",
+                   appBundlePath: "/Applications/World of Warcraft/_retail_/World of Warcraft.app", execPath: "e2"),
+        WowInstall(label: "正式服 (_retail_)", uidArg: "wow",
+                   appBundlePath: "/Applications/WoWAlt/World of Warcraft/_retail_/World of Warcraft.app", execPath: "e3"),
+    ]
+    let out = ClientDiscovery.disambiguate(inputs)
+    check(out[0].label == "魔兽 Forever (_forever_)", "unique label unchanged")
+    check(out[1].label != out[2].label, "duplicate _retail_ labels must be disambiguated")
+    check(out[2].label.contains("WoWAlt"), "disambiguated label includes parent dir: \(out[2].label)")
+
+    // Flavor allowlist in ClientDiscovery: strictly direct parent _forever_ & _retail_ only
+    check(ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_retail_/World of Warcraft.app"), "retail allowed")
+    check(ClientDiscovery.isSupportedBundlePath("/Volumes/SSD/WoW/_forever_/World of Warcraft.app"), "forever allowed")
+    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_/World of Warcraft.app"), "classic rejected")
+    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_era_/World of Warcraft.app"), "classic_era rejected")
+    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_titan_/World of Warcraft.app"), "classic_titan rejected")
+    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_anniversary_/World of Warcraft.app"), "anniversary rejected")
+    // Ancestor directory named _retail_ MUST NOT misclassify _classic_!
+    check(!ClientDiscovery.isSupportedBundlePath("/Volumes/_retail_/WoW/_classic_/World of Warcraft.app"), "ancestor _retail_ must not spoof _classic_")
+    check(ClientDiscovery.isSupportedBundlePath("/Volumes/_classic_/WoW/_forever_/World of Warcraft.app"), "direct parent _forever_ allowed under _classic_ ancestor")
+    print("  [OK] ClientDiscovery direct-parent allowlist & duplicate label disambiguation (\(out[1].label) vs \(out[2].label))")
+}
+
+func sha256Hex(of path: String) -> String {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+    p.arguments = ["-a", "256", path]
+    let out = Pipe()
+    p.standardOutput = out
+    try! p.run()
+    p.waitUntilExit()
+    let str = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return String(str.split(separator: " ").first ?? "")
+}
+
+func runShellWithMockPath(_ script: String, mockBinDir: String) -> (Int32, String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", script]
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "\(mockBinDir):/usr/bin:/bin:/usr/sbin:/sbin"
+    p.environment = env
+    let errPipe = Pipe()
+    p.standardError = errPipe
+    p.standardOutput = Pipe()
+    try! p.run()
+    p.waitUntilExit()
+    let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return (p.terminationStatus, err)
+}
+
+func testTransactionalUpgradeAndRollback() {
+    let fm = FileManager.default
+    let root = (NSTemporaryDirectory() as NSString).appendingPathComponent("cnwow-upgr-test-\(getpid())")
+    try? fm.removeItem(atPath: root)
+    let mockBin = root + "/mockbin"
+    let dstDir  = root + "/dst"
+    let dstBin  = dstDir + "/com.cnwow.patcher.helper"
+    let dstPlist = root + "/com.cnwow.patcher.helper.plist"
+    let srcBin  = root + "/new-helper"
+    let maintLock = root + "/maint.lock"
+    let stateFile = root + "/service.state"
+    let bootoutLog = root + "/bootout.log"
+    let failNewFlag = root + "/fail_new_bootstrap"
+
+    try! fm.createDirectory(atPath: mockBin, withIntermediateDirectories: true)
+    try! fm.createDirectory(atPath: dstDir, withIntermediateDirectories: true)
+
+    func writeExec(_ name: String, _ body: String) {
+        let path = mockBin + "/" + name
+        try! body.write(toFile: path, atomically: true, encoding: .utf8)
+        chmod(path, 0o755)
+    }
+
+    // Mock privileged/system tools (keep real shasum, base64, awk, cp, mv!)
+    writeExec("chown", "#!/bin/sh\nexit 0\n")
+    writeExec("codesign", "#!/bin/sh\nexit 0\n")
+    writeExec("pgrep", "#!/bin/sh\nexit 1\n")
+    writeExec("pkill", "#!/bin/sh\nexit 0\n")
+    writeExec("plutil", "#!/bin/sh\ngrep -q '<plist' \"$2\"\n")
+    writeExec("launchctl", """
+    #!/bin/sh
+    sub="$1"
+    case "$sub" in
+      bootout)
+        echo "bootout" >> "\(bootoutLog)"
+        rm -f "\(stateFile)"
+        exit 0
+        ;;
+      print)
+        [ -f "\(stateFile)" ]
+        exit $?
+        ;;
+      bootstrap)
+        plist="$3"
+        if [ -f "\(failNewFlag)" ] && grep -q "NEW_PLIST" "$plist"; then
+          exit 1
+        fi
+        cat "$plist" > "\(stateFile)"
+        exit 0
+        ;;
+    esac
+    exit 0
+    """)
+
+    let oldPlistContent = "<plist>OLD_PLIST</plist>\n"
+    let newPlistContent = "<plist>NEW_PLIST</plist>\n"
+    try! "NEW_BIN".write(toFile: srcBin, atomically: true, encoding: .utf8)
+    let validSHA = sha256Hex(of: srcBin)
+    check(validSHA.count == 64, "computed real sha256")
+
+    // Case 1: Missing srcBin (cp failure) BEFORE bootout -> old service NEVER stopped!
+    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: bootoutLog)
+    try? fm.removeItem(atPath: srcBin)
+
+    let sGood = DaemonManager.makeInstallScript(
+        srcBin: srcBin, expectedSHA256: validSHA, plistXML: newPlistContent,
+        dstDir: dstDir, dstBin: dstBin, dstPlist: dstPlist, maintLock: maintLock
+    )
+    let (rc1, err1) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc1 != 0, "Case 1 cp failure must exit non-zero")
+    check(!fm.fileExists(atPath: bootoutLog), "Case 1 MUST NOT stop old service on staging failure")
+    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 1 old bin preserved")
+    check((try? String(contentsOfFile: stateFile)) == oldPlistContent, "Case 1 old service still running")
+    check(!fm.fileExists(atPath: maintLock), "Case 1 maintLock released via trap")
+    check(err1.contains("原服务未受影响"), "Case 1 clear stderr: \(err1)")
+
+    // Case 2: Tampered helper binary (SHA-256 mismatch) -> aborts BEFORE bootout!
+    try! "TAMPERED_BIN".write(toFile: srcBin, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: bootoutLog)
+    let (rcTamper, _) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rcTamper != 0, "Case 2 tampered helper must exit non-zero")
+    check(!fm.fileExists(atPath: bootoutLog), "Case 2 MUST NOT stop old service when SHA-256 mismatches")
+    check(!fm.fileExists(atPath: dstBin + ".new"), "Case 2 staged tampered .new cleaned")
+    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 2 old bin untouched")
+
+    // Case 3: Empty expectedSHA256 -> fails closed BEFORE bootout!
+    try! "NEW_BIN".write(toFile: srcBin, atomically: true, encoding: .utf8)
+    let sEmptySha = DaemonManager.makeInstallScript(
+        srcBin: srcBin, expectedSHA256: "", plistXML: newPlistContent,
+        dstDir: dstDir, dstBin: dstBin, dstPlist: dstPlist, maintLock: maintLock
+    )
+    let (rcEmptySha, _) = runShellWithMockPath(sEmptySha, mockBinDir: mockBin)
+    check(rcEmptySha != 0 && !fm.fileExists(atPath: bootoutLog), "Case 3 empty digest must fail closed")
+
+    // Case 4: Invalid plist XML (plutil -lint failure) BEFORE bootout -> old service NEVER stopped!
+    let sBadPlist = DaemonManager.makeInstallScript(
+        srcBin: srcBin, expectedSHA256: validSHA, plistXML: "CORRUPT_NOT_PLIST",
+        dstDir: dstDir, dstBin: dstBin, dstPlist: dstPlist, maintLock: maintLock
+    )
+    try? fm.removeItem(atPath: bootoutLog)
+    let (rc2, _) = runShellWithMockPath(sBadPlist, mockBinDir: mockBin)
+    check(rc2 != 0, "Case 4 plutil failure must exit non-zero")
+    check(!fm.fileExists(atPath: bootoutLog), "Case 4 MUST NOT stop old service on invalid plist")
+    check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 4 staged .new cleaned")
+
+    // Case 5: Concurrent maintenance lock already held -> immediate clean rejection!
+    try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+    let (rcBusy, errBusy) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rcBusy != 0 && errBusy.contains("正在进行中"), "Case 5 concurrent lock rejected cleanly: \(errBusy)")
+    check(!fm.fileExists(atPath: bootoutLog), "Case 5 busy lock must not touch old service")
+    try! fm.removeItem(atPath: maintLock)
+
+    // Case 6: launchctl bootstrap fails on NEW -> MUST auto-rollback old binary, old plist & restart old service!
+    try! "1".write(toFile: failNewFlag, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: bootoutLog)
+    let (rc3, err3) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc3 != 0, "Case 6 bootstrap failure must exit non-zero")
+    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 6 old binary restored on rollback")
+    check((try? String(contentsOfFile: dstPlist)) == oldPlistContent, "Case 6 old plist restored on rollback")
+    check((try? String(contentsOfFile: stateFile)) == oldPlistContent, "Case 6 old service restarted after rollback")
+    check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstBin + ".new"), "Case 6 temp files cleaned")
+    check(!fm.fileExists(atPath: maintLock), "Case 6 maintLock released")
+    check(err3.contains("已自动回滚并恢复旧版服务"), "Case 6 rollback message: \(err3)")
+
+    // Case 7: Fresh install (no old files) bootstrap failure -> cleans up half-installed files
+    try? fm.removeItem(atPath: dstBin)
+    try? fm.removeItem(atPath: dstPlist)
+    try? fm.removeItem(atPath: stateFile)
+    let (rc4, _) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc4 != 0, "Case 7 fresh bootstrap failure must exit non-zero")
+    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist), "Case 7 half-installed files cleaned")
+    check(!fm.fileExists(atPath: maintLock), "Case 7 maintLock released")
+
+    // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
+    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: failNewFlag)
+    let (rc5, err5) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc5 == 0, "Case 8 happy upgrade must exit 0 (err: \(err5))")
+    check((try? String(contentsOfFile: dstBin)) == "NEW_BIN", "Case 8 new binary installed")
+    check((try? String(contentsOfFile: dstPlist)) == newPlistContent, "Case 8 new plist installed directly")
+    check((try? String(contentsOfFile: stateFile)) == newPlistContent, "Case 8 new service active")
+    check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak") && !fm.fileExists(atPath: maintLock),
+          "Case 8 staging, backup & lock cleaned")
+
+    try? fm.removeItem(atPath: root)
+    print("  [OK] DaemonManager transactional upgrade (SHA-256 gate, no /tmp plist, maint lock, rollback, fresh cleanup, happy path)")
+}
+
+func testDaemonScriptsSyntaxAndLockInvariant() {
+    let uninst = DaemonManager.makeUninstallScript()
+    let inst   = DaemonManager.makeInstallScript(srcBin: "/tmp/fake-helper")
+
+    check(uninst.hasPrefix("set -e;"), "uninstall must start with set -e")
+    check(inst.hasPrefix("set -e;"), "install must start with set -e")
+    check(!uninst.contains("cnwow-patcher.pid"), "uninstall must NEVER touch /var/run/cnwow-patcher.pid")
+    check(!inst.contains("cnwow-patcher.pid"), "install must NEVER touch /var/run/cnwow-patcher.pid")
+    check(!inst.contains("/tmp/fake.plist"), "install must not stage plist in /tmp")
+    check(!uninst.contains("/tmp/cnwow-patcher"), "zero legacy /tmp references in uninstall")
+
+    for (name, script) in [("uninstall", uninst), ("install", inst)] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-n", "-c", script]
+        try! p.run()
+        p.waitUntilExit()
+        check(p.terminationStatus == 0, "\(name) script failed /bin/sh -n")
+    }
+    print("  [OK] DaemonManager scripts pass /bin/sh -n & preserve flock lockfile invariant")
+}
+
+func testHelperClientSecurityAndEofFraming() {
+    let sockPath = "/tmp/cnwow-swift-test-\(getpid()).sock"
+    unlink(sockPath)
+
+    let srv = socket(AF_UNIX, SOCK_STREAM, 0)
+    check(srv >= 0, "socket")
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = sockPath.utf8CString
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+            for i in 0..<bytes.count { dst[i] = bytes[i] }
+        }
+    }
+    let brc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(srv, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    check(brc == 0 && listen(srv, 4) == 0, "bind/listen")
+
+    // 1. Non-root peer MUST be rejected when requireRootPeer == true (#17)
+    if geteuid() != 0 {
+        let c1 = HelperClient()
+        check(c1.connect(path: sockPath, requireRootPeer: true) == false,
+              "HelperClient must reject non-root peer when requireRootPeer=true")
+        // Drain c1's closed connection from listen backlog before testing c2
+        let rejectedFd = accept(srv, nil, nil)
+        if rejectedFd >= 0 { close(rejectedFd) }
+    }
+
+    signal(SIGPIPE, SIG_IGN)
+
+    // 2. Fragmented READY + STATE + trailing unterminated LOG on immediate EOF (#14)
+    let gotLogs = DispatchSemaphore(value: 0)
+    var sawReady = false
+    var sawState = false
+    var sawTrailingLog = false
+    var sawDisconnect = false
+
+    let serverQueue = DispatchQueue(label: "test.mock.server")
+    serverQueue.async {
+        let cfd = accept(srv, nil, nil)
+        if cfd >= 0 {
+            let chunks = [
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\t",
+                "chaos=1\tfixed=5\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\texp=11\tchaos=1\tfixed=5\tenabled=1\tgear=fast\trpatch=0\n",
+                "LOG\tFINAL_LINE_NO_NEWLINE"
+            ]
+            for ch in chunks {
+                _ = ch.withCString { Darwin.send(cfd, $0, strlen($0), 0) }
+                usleep(15_000)
+            }
+            close(cfd)
+        }
+    }
+
+    let c2 = HelperClient()
+    c2.onState = { st in
+        if st.phase == .ready && st.chaosOn && st.chaosFixed == 5 { sawReady = true }
+        if st.bnetRunning && st.fastGear { sawState = true }
+    }
+    c2.onLog = { msg, _ in
+        if msg == "FINAL_LINE_NO_NEWLINE" { sawTrailingLog = true }
+    }
+    c2.onDisconnect = {
+        sawDisconnect = true
+        gotLogs.signal()
+    }
+    check(c2.connect(path: sockPath, requireRootPeer: false), "connect mock server")
+
+    // Pump main runloop briefly so DispatchQueue.main.async callbacks execute
+    let deadline = Date().addingTimeInterval(2.0)
+    while !sawDisconnect && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    _ = gotLogs.wait(timeout: .now())
+
+    check(sawReady, "fragmented READY parsed with chaos=1 fixed=5")
+    check(sawState, "STATE parsed")
+    check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
+    check(sawDisconnect, "disconnect callback fired")
+
+    close(srv)
+    unlink(sockPath)
+    print("  [OK] HelperClient getpeereid(uid==0) gate & fragmented EOF line delivery")
+}
+
+@main
+struct SwiftTestRunner {
+    static func main() {
+        print("=== Running Swift Unit Tests ===")
+        testReadyAndPreferenceReconciliation()
+        testStatusFormatterMatrix()
+        testClientDisambiguation()
+        testDaemonScriptsSyntaxAndLockInvariant()
+        testTransactionalUpgradeAndRollback()
+        testHelperClientSecurityAndEofFraming()
+        print("=== SWIFT TESTS: ALL PASSED ===")
+    }
+}

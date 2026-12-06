@@ -52,12 +52,30 @@ static bool ends_with(const char *str, const char *suffix) {
 
 cnwow_flavor_t cnwow_flavor_from_path(const char *path) {
     if (!path) return CNWOW_FLAVOR_UNKNOWN;
-    if (strstr(path, "/_forever_/"))       return CNWOW_FLAVOR_FOREVER;
-    if (strstr(path, "/_retail_/"))        return CNWOW_FLAVOR_RETAIL;
-    if (strstr(path, "/_classic_era_/"))   return CNWOW_FLAVOR_CLASSIC_ERA;
-    if (strstr(path, "/_classic_titan_/")) return CNWOW_FLAVOR_CLASSIC_TITAN;
-    if (strstr(path, "/_anniversary_/"))   return CNWOW_FLAVOR_ANNIVERSARY;
-    if (strstr(path, "/_classic_/"))       return CNWOW_FLAVOR_CLASSIC;
+    /* Inspect ONLY the direct parent directory of World of Warcraft.app so ancestor names
+     * like /Volumes/_retail_/WoW/_classic_/World of Warcraft.app cannot spoof flavor. */
+    const char *needle = "/World of Warcraft.app";
+    const char *app_marker = NULL;
+    for (const char *p = path; (p = strstr(p, needle)) != NULL; p++) {
+        char after = p[strlen(needle)];
+        if (after == '/' || after == '\0') {
+            app_marker = p;
+        }
+    }
+    if (!app_marker || app_marker == path) return CNWOW_FLAVOR_OTHER;
+
+    const char *dir_end = app_marker;
+    const char *dir_start = dir_end;
+    while (dir_start > path && dir_start[-1] != '/') {
+        dir_start--;
+    }
+    size_t dlen = (size_t)(dir_end - dir_start);
+    if (dlen == 9  && memcmp(dir_start, "_forever_", 9) == 0)        return CNWOW_FLAVOR_FOREVER;
+    if (dlen == 8  && memcmp(dir_start, "_retail_", 8) == 0)         return CNWOW_FLAVOR_RETAIL;
+    if (dlen == 13 && memcmp(dir_start, "_classic_era_", 13) == 0)   return CNWOW_FLAVOR_CLASSIC_ERA;
+    if (dlen == 15 && memcmp(dir_start, "_classic_titan_", 15) == 0) return CNWOW_FLAVOR_CLASSIC_TITAN;
+    if (dlen == 13 && memcmp(dir_start, "_anniversary_", 13) == 0)   return CNWOW_FLAVOR_ANNIVERSARY;
+    if (dlen == 9  && memcmp(dir_start, "_classic_", 9) == 0)        return CNWOW_FLAVOR_CLASSIC;
     return CNWOW_FLAVOR_OTHER;
 }
 
@@ -115,10 +133,15 @@ bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, siz
 
         char val[128];
         size_t vlen = 0;
+        bool valid_syntax = true;
         if (*p == '"') {
             p++;
             while (*p && *p != '"' && *p != '\r' && *p != '\n' && vlen + 1 < sizeof(val)) {
                 val[vlen++] = *p++;
+            }
+            if (*p != '"') {
+                /* Unterminated quoted value or truncated line: treat as invalid */
+                valid_syntax = false;
             }
         } else {
             while (*p && !isspace((unsigned char)*p) && vlen + 1 < sizeof(val)) {
@@ -126,9 +149,13 @@ bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, siz
             }
         }
         val[vlen] = '\0';
-        if (vlen > 0) {
+        if (valid_syntax && vlen > 0) {
             snprintf(out, cap, "%s", val);
             found = true;
+        } else {
+            /* Fail-closed: an empty or malformed last occurrence invalidates earlier entries */
+            out[0] = '\0';
+            found = false;
         }
     }
 
@@ -140,7 +167,8 @@ static pthread_mutex_t g_kproc_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kinfo_proc *g_kproc_buf = NULL;
 static size_t g_kproc_cap = 0;
 
-int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
+                                 bool filter_uid, uid_t target_uid) {
     if (out_bnet_running) *out_bnet_running = false;
     const char *wow_suffix  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
     const char *bnet_suffix = "/Battle.net.app/Contents/MacOS/Battle.net";
@@ -155,13 +183,13 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
         size_t need = 0;
         if (sysctl(mib, 4, NULL, &need, NULL, 0) != 0 || need == 0) {
             pthread_mutex_unlock(&g_kproc_lock);
-            return 0;
+            return -1;
         }
         need += sizeof(struct kinfo_proc) * 64;
         struct kinfo_proc *nbuf = (struct kinfo_proc *)malloc(need);
         if (!nbuf) {
             pthread_mutex_unlock(&g_kproc_lock);
-            return 0;
+            return -1;
         }
         g_kproc_buf = nbuf;
         g_kproc_cap = need;
@@ -175,7 +203,7 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
         }
         if (errno != ENOMEM) {
             pthread_mutex_unlock(&g_kproc_lock);
-            return 0;
+            return -1;
         }
         size_t need = 0;
         if (sysctl(mib, 4, NULL, &need, NULL, 0) != 0 || need == 0) {
@@ -187,7 +215,7 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
         struct kinfo_proc *nbuf = (struct kinfo_proc *)realloc(g_kproc_buf, need);
         if (!nbuf) {
             pthread_mutex_unlock(&g_kproc_lock);
-            return 0;
+            return -1;
         }
         g_kproc_buf = nbuf;
         g_kproc_cap = need;
@@ -195,7 +223,7 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
 
     if (!sysctl_ok) {
         pthread_mutex_unlock(&g_kproc_lock);
-        return 0;
+        return -1;
     }
 
     int count = (int)(buf_sz / sizeof(struct kinfo_proc));
@@ -204,6 +232,8 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
     for (int i = 0; i < count; i++) {
         pid_t pid = g_kproc_buf[i].kp_proc.p_pid;
         if (pid <= 0) continue;
+        uid_t proc_uid = g_kproc_buf[i].kp_eproc.e_ucred.cr_uid;
+        if (filter_uid && proc_uid != target_uid) continue;
         const char *comm = g_kproc_buf[i].kp_proc.p_comm;
 
         bool maybe_wow  = (strncmp(comm, "World of War", 12) == 0 || strcmp(comm, "Wow") == 0);
@@ -216,6 +246,7 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
 
         if (maybe_wow && out && found < max_count && ends_with(pathbuf, wow_suffix)) {
             out[found].pid = pid;
+            out[found].uid = proc_uid;
             out[found].start_time_us = (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_sec * 1000000ULL +
                                        (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_usec;
             out[found].flavor = cnwow_flavor_from_path(pathbuf);
@@ -228,6 +259,10 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
 
     pthread_mutex_unlock(&g_kproc_lock);
     return found;
+}
+
+int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+    return cnwow_scan_processes_for_uid(out, max_count, out_bnet_running, false, 0);
 }
 
 int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count) {
@@ -1258,7 +1293,9 @@ static inline void check_retail_at(
     size_t i,
     int *patched,
     int *raw_matched,
-    int *parsed_matched
+    int *parsed_matched,
+    int *write_failed,
+    int *parsed_write_failed
 ) {
     uint8_t b0 = buf[i];
     if (b0 == 0x64) {
@@ -1267,8 +1304,12 @@ static inline void check_retail_at(
             (*parsed_matched)++;
             uint8_t want = (uint8_t)(0x40 + target * 2);
             if (buf[i+3] != want) {
-                if (mach_vm_write(task, base_addr + i + 3, (vm_offset_t)(uintptr_t)&want, 1) == KERN_SUCCESS)
+                if (mach_vm_write(task, base_addr + i + 3, (vm_offset_t)(uintptr_t)&want, 1) == KERN_SUCCESS) {
                     (*patched)++;
+                } else {
+                    (*write_failed)++;
+                    (*parsed_write_failed)++;
+                }
             }
         }
         return;
@@ -1281,8 +1322,11 @@ static inline void check_retail_at(
             uint32_t cur = 0;
             memcpy(&cur, buf + i + 4, 4);
             if (cur != want) {
-                if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS)
+                if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
                     (*patched)++;
+                } else {
+                    (*write_failed)++;
+                }
             }
         }
         /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI) */
@@ -1297,8 +1341,12 @@ static inline void check_retail_at(
                 uint32_t cur = 0;
                 memcpy(&cur, buf + i + 4, 4);
                 if (cur != want) {
-                    if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS)
+                    if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
                         (*patched)++;
+                    } else {
+                        (*write_failed)++;
+                        (*parsed_write_failed)++;
+                    }
                 }
             }
         }
@@ -1314,11 +1362,15 @@ static int scan_retail_chunk(
     size_t scan_start,
     size_t scan_end,
     int *out_raw_matched,
-    int *out_parsed_matched
+    int *out_parsed_matched,
+    int *out_write_failed,
+    int *out_parsed_write_failed
 ) {
     int patched = 0;
     int raw_matched = 0;
     int parsed_matched = 0;
+    int write_failed = 0;
+    int parsed_write_failed = 0;
     if (scan_end > size) scan_end = size;
     size_t i = scan_start;
 
@@ -1336,7 +1388,9 @@ static int scan_retail_chunk(
         uint8x16_t m2 = vandq_u8(vceqq_u8(a, v64), vceqq_u8(b, v62));
         if (vmaxvq_u8(vorrq_u8(m1, m2)) != 0) {
             for (size_t k = i; k < i + 16; k++) {
-                check_retail_at(task, buf, size, base_addr, target, k, &patched, &raw_matched, &parsed_matched);
+                check_retail_at(task, buf, size, base_addr, target, k,
+                                &patched, &raw_matched, &parsed_matched,
+                                &write_failed, &parsed_write_failed);
             }
         }
         i += 16;
@@ -1344,10 +1398,14 @@ static int scan_retail_chunk(
 #endif
 
     for (; i < scan_end && i + 5 <= size; i++) {
-        check_retail_at(task, buf, size, base_addr, target, i, &patched, &raw_matched, &parsed_matched);
+        check_retail_at(task, buf, size, base_addr, target, i,
+                        &patched, &raw_matched, &parsed_matched,
+                        &write_failed, &parsed_write_failed);
     }
     if (out_raw_matched) *out_raw_matched += raw_matched;
     if (out_parsed_matched) *out_parsed_matched += parsed_matched;
+    if (out_write_failed) *out_write_failed += write_failed;
+    if (out_parsed_write_failed) *out_parsed_write_failed += parsed_write_failed;
     return patched;
 }
 
@@ -1375,6 +1433,8 @@ typedef struct {
     int patched;
     int raw_matched;
     int parsed_matched;
+    int write_failed;
+    int parsed_write_failed;
 } retail_worker_ctx_t;
 
 static void *retail_pool_worker(void *arg) {
@@ -1383,6 +1443,8 @@ static void *retail_pool_worker(void *arg) {
     ctx->patched = 0;
     ctx->raw_matched = 0;
     ctx->parsed_matched = 0;
+    ctx->write_failed = 0;
+    ctx->parsed_write_failed = 0;
 
     /* One mmap buffer per worker thread (4 total per scan, instead of hundreds),
      * returned immediately to macOS via munmap when scan finishes. */
@@ -1403,7 +1465,8 @@ static void *retail_pool_worker(void *arg) {
             ctx->patched += scan_retail_chunk(
                 pool->task, buf, (size_t)got, sl->read_addr,
                 pool->target, sl->scan_start, sl->scan_end,
-                &ctx->raw_matched, &ctx->parsed_matched
+                &ctx->raw_matched, &ctx->parsed_matched,
+                &ctx->write_failed, &ctx->parsed_write_failed
             );
         }
     }
@@ -1492,12 +1555,14 @@ done_enum:
         }
     }
 
-    int total = 0, total_raw = 0, total_parsed = 0;
+    int total = 0, total_raw = 0, total_parsed = 0, total_wfail = 0, total_pwfail = 0;
     for (int t = 0; t < nworkers; t++) {
         if (spawned[t]) pthread_join(th[t], NULL);
         total += wctx[t].patched;
         total_raw += wctx[t].raw_matched;
         total_parsed += wctx[t].parsed_matched;
+        total_wfail += wctx[t].write_failed;
+        total_pwfail += wctx[t].parsed_write_failed;
     }
 
     free(slices);
@@ -1506,6 +1571,8 @@ done_enum:
         out_stats->patched = total;
         out_stats->raw_matched = total_raw;
         out_stats->parsed_matched = total_parsed;
+        out_stats->write_failed = total_wfail;
+        out_stats->parsed_write_failed = total_pwfail;
     }
     return total;
 }

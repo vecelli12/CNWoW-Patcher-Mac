@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test-and-build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run full test suite (C Release + ASan/UBSan + TSan + Swift + Shell)
+        run: |
+          make test
+
+      - name: Build & verify CN-WoW Patcher.app (codesign + minos=14.0)
+        run: |
+          make app
