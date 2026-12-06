@@ -1,6 +1,11 @@
 # CN-WoW Patcher for macOS
 
-国服《魔兽世界》**macOS（Apple Silicon `arm64`）** 原生修复工具：解除模型和谐、恢复正式服 12.0 载入界面。采用 Swift / AppKit 原生界面 + 纯 C Mach VM 核心引擎，零第三方依赖，只改运行内存、绝不修改或重签名暴雪官方客户端文件。参考自 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
+国服《魔兽世界》**macOS（Apple Silicon `arm64`）** 原生修复工具：解除模型和谐、恢复正式服 12.0 载入界面。采用 Swift / AppKit 原生界面 + 纯 C Mach VM 核心引擎，零第三方依赖，只改运行内存、绝不修改或重签名暴雪官方客户端文件。
+
+## 致谢
+
+* 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
+* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CNWoW-Patcher-Mac/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
 
 ## 已适配客户端
 
@@ -154,9 +159,6 @@ CNWoW-Patcher-Mac/
 
 ---
 
-## 致谢与免责声明
+## 免责声明
 
-* **致谢**：
-  * 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
-  * 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CNWoW-Patcher-Mac/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
-* **免责声明**：本工具仅修改游戏进程数据段/堆区中的显示配置，不修改代码段与磁盘文件，也不提供任何影响游戏平衡的功能；但修改运行中游戏内存仍存在触发暴雪反作弊检测（Warden）的理论风险，请自行评估并承担使用风险。
+本工具仅修改游戏进程数据段/堆区中的显示配置，不修改代码段与磁盘文件，也不提供任何影响游戏平衡的功能；但修改运行中游戏内存仍存在触发暴雪反作弊检测（Warden）的理论风险，请自行评估并承担使用风险。
