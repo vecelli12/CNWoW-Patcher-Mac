@@ -134,6 +134,9 @@ bool cnwow_auto_calibrate(
     cnwow_calibration_t *out
 );
 
+/* Extract default-value field offset from first N ARM64 instructions of CVarBool::CVarBool */
+uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n);
+
 /* Anti-censorship pin loop: writes 0 to (base + rva) for duration_ms, ONLY if rva is inside __DATA */
 typedef struct {
     bool ok;

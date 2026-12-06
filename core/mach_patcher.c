@@ -739,6 +739,88 @@ static int32_t read_cvar_int_value(mach_port_t task, uint64_t base, uint64_t cva
     return (int32_t)val;
 }
 
+static bool is_arm64_ret(uint32_t insn) {
+    /* RET (0xd65f03c0), RETAA (0xd65f0bff), RETAB (0xd65f0fff) */
+    return (insn == 0xd65f03c0u || insn == 0xd65f0bffu || insn == 0xd65f0fffu);
+}
+
+/*
+ * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
+ * tracks register copies of `this` (x0) and `defaultVal` (w2) across MOV/BL/load/arith,
+ * stops at function RET, ignores XZR/WZR (reg 31), and falls back to direct STRB Wt, [X0, #imm].
+ */
+uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
+    if (!insns || n <= 0) return 0;
+
+    uint32_t this_regs = 1u << 0; /* x0 holds `this` */
+    uint32_t def_regs  = 1u << 2; /* w2 holds bool default */
+    int limit = n;
+
+    for (int i = 0; i < n; i++) {
+        uint32_t insn = insns[i];
+        if (is_arm64_ret(insn)) {
+            limit = i;
+            break;
+        }
+        /* STRB Wt, [Xn, #imm12] (unsigned offset) */
+        if ((insn & 0xffc00000u) == 0x39000000u) {
+            int rt = (int)(insn & 0x1fu);
+            int rn = (int)((insn >> 5) & 0x1fu);
+            uint32_t imm12 = (insn >> 10) & 0xfffu;
+            if (rn < 31 && rt < 31 &&
+                (this_regs & (1u << rn)) && (def_regs & (1u << rt)) &&
+                imm12 >= 0x20 && imm12 <= 0x400) {
+                return imm12;
+            }
+            continue;
+        }
+        /* MOV Xd, Xm / MOV Wd, Wm (ORR Rd, ZR, Rm, LSL #0) */
+        if ((insn & 0x7fe0ffe0u) == 0x2a0003e0u) {
+            int rd = (int)(insn & 0x1fu);
+            int rm = (int)((insn >> 16) & 0x1fu);
+            if (rd >= 31) continue;
+            bool is_this = (rm < 31) && ((this_regs >> rm) & 1u) && ((insn & 0x80000000u) != 0);
+            bool is_def  = (rm < 31) && ((def_regs >> rm) & 1u);
+            this_regs &= ~(1u << rd);
+            def_regs  &= ~(1u << rd);
+            if (is_this) this_regs |= (1u << rd);
+            if (is_def)  def_regs  |= (1u << rd);
+            continue;
+        }
+        /* BL: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved */
+        if ((insn & 0xfc000000u) == 0x94000000u) {
+            this_regs &= 0x1ff80000u;
+            def_regs  &= 0x1ff80000u;
+            continue;
+        }
+        /* Clobber tracking: ADRP, ADD/SUB (imm), LDR (32/64-bit unsigned), MOVZ/MOVN/MOVK */
+        if ((insn & 0x9f000000u) == 0x90000000u ||
+            (insn & 0x1f000000u) == 0x11000000u ||
+            (insn & 0xffc00000u) == 0xf9400000u ||
+            (insn & 0xffc00000u) == 0xb9400000u ||
+            (insn & 0x1f800000u) == 0x12800000u) {
+            int rd = (int)(insn & 0x1fu);
+            if (rd < 31) {
+                this_regs &= ~(1u << rd);
+                def_regs  &= ~(1u << rd);
+            }
+        }
+    }
+
+    /* Fallback: original direct STRB Wt, [X0, #imm12] (ignoring WZR rt == 31) */
+    for (int i = 0; i < limit; i++) {
+        uint32_t insn = insns[i];
+        if ((insn & 0xffc003e0u) == 0x39000000u) {
+            int rt = (int)(insn & 0x1fu);
+            uint32_t imm12 = (insn >> 10) & 0xfffu;
+            if (rt < 31 && imm12 >= 0x20 && imm12 <= 0x400) {
+                return imm12;
+            }
+        }
+    }
+    return 0;
+}
+
 bool cnwow_auto_calibrate(
     mach_port_t task,
     uint64_t base,
@@ -832,22 +914,11 @@ bool cnwow_auto_calibrate(
         }
         if (ctor_rva == 0) continue;
 
-        /* 4. Read first 32 instructions of ctor to find STRB w?, [x0, #field_off] */
+        /* 4. Read first 32 instructions of ctor to locate default-value byte offset */
         uint32_t ctor_insns[32];
         if (!cnwow_vm_read(task, base + ctor_rva, ctor_insns, sizeof(ctor_insns))) continue;
 
-        uint32_t field_off = 0;
-        for (int i = 0; i < 32; i++) {
-            uint32_t insn = ctor_insns[i];
-            /* STRB Wt, [X0, #imm12]: 0011 1001 00 imm12(12) 00000 rt(5) */
-            if ((insn & 0xffc003e0u) == 0x39000000u) {
-                uint32_t imm12 = (insn >> 10) & 0xfffu;
-                if (imm12 >= 0x20 && imm12 <= 0x400) {
-                    field_off = imm12;
-                    break;
-                }
-            }
-        }
+        uint32_t field_off = cnwow_ctor_find_default_field(ctor_insns, 32);
         if (field_off == 0) continue;
 
         uint64_t uncensor_rva = obj_rva + field_off;

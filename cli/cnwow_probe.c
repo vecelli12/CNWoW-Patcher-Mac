@@ -279,12 +279,96 @@ static int cmd_dump(int argc, char **argv) {
     return 0;
 }
 
+static void dump_insns(mach_port_t task, uint64_t base, uint64_t rva, int count, uint64_t mark_rva) {
+    uint32_t buf[128];
+    if (count > 128) count = 128;
+    if (!cnwow_vm_read(task, base + rva, buf, (size_t)count * 4)) {
+        printf("  读取 0x%llX 失败\n", (unsigned long long)rva);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        uint64_t pc = rva + (uint64_t)i * 4;
+        printf("  %s0x%08llX: %08x\n", pc == mark_rva ? ">>" : "  ", (unsigned long long)pc, buf[i]);
+    }
+}
+
+/* refdump: read-only dump of ARM64 instructions around overrideArchive references + nearby BL targets */
+static int cmd_refdump(void) {
+    if (geteuid() != 0) {
+        printf("错误: 请使用 sudo 运行 refdump\n");
+        return 1;
+    }
+    cnwow_proc_t procs[16];
+    int n = cnwow_find_wow_procs(procs, 16);
+    if (n <= 0) {
+        printf("未检测到运行中的 World of Warcraft 进程。\n");
+        return 1;
+    }
+    cnwow_proc_t *p = &procs[0];
+    cnwow_binary_info_t bin;
+    char err[256] = {0};
+    if (!cnwow_inspect_binary(p->path, &bin, err, sizeof(err))) {
+        printf("二进制静态分析失败: %s\n", err);
+        return 1;
+    }
+    printf("PID=%d [%s] UUID=%s\n", p->pid, cnwow_flavor_name(p->flavor), bin.uuid_str);
+    printf("str_rva=0x%llX text=0x%llX+0x%llX data=0x%llX-0x%llX\n",
+           (unsigned long long)bin.override_str_rva,
+           (unsigned long long)bin.text_sect_rva, (unsigned long long)bin.text_sect_size,
+           (unsigned long long)bin.data_rva_start, (unsigned long long)bin.data_rva_end);
+
+    mach_port_t task = MACH_PORT_NULL;
+    kern_return_t kr = cnwow_attach_task(p->pid, &task);
+    if (kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        printf("task_for_pid(%d) 失败: %s\n", p->pid, mach_error_string(kr));
+        return 2;
+    }
+    uint64_t base = 0;
+    char method[64] = {0};
+    if (!cnwow_get_main_base(task, &base, method, sizeof(method))) {
+        printf("无法获取基址\n");
+        mach_port_deallocate(mach_task_self(), task);
+        return 3;
+    }
+    printf("base=0x%llX (%s)\n", (unsigned long long)base, method);
+
+    cnwow_str_ref_t refs[16];
+    uint32_t rets = 0;
+    int nrefs = cnwow_find_override_archive_refs(task, base, &bin, refs, 16, &rets);
+    printf("RET=%u refs=%d\n", rets, nrefs);
+    for (int r = 0; r < nrefs; r++) {
+        uint64_t ref = refs[r].ref_rva;
+        uint64_t start = (ref >= bin.text_sect_rva + 64 * 4) ? (ref - 64 * 4) : bin.text_sect_rva;
+        printf("\n=== REF %d adrp=0x%llX add=0x%llX reg=x%d ===\n", r,
+               (unsigned long long)ref, (unsigned long long)refs[r].add_rva, refs[r].reg);
+        dump_insns(task, base, start, 128, ref);
+        uint32_t win[128];
+        if (!cnwow_vm_read(task, base + start, win, sizeof(win))) continue;
+        int shown = 0;
+        for (int i = 0; i < 128 && shown < 4; i++) {
+            uint64_t pc = start + (uint64_t)i * 4;
+            if (pc <= ref || (win[i] & 0xfc000000u) != 0x94000000u) continue;
+            int32_t imm26 = (int32_t)(win[i] & 0x03ffffffu);
+            if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
+            uint64_t tgt = pc + (uint64_t)((int64_t)imm26 << 2);
+            printf("\n--- BL @0x%llX -> 0x%llX ---\n", (unsigned long long)pc, (unsigned long long)tgt);
+            dump_insns(task, base, tgt, 48, 0);
+            shown++;
+        }
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "status") == 0) {
         return cmd_status();
     }
     if (strcmp(argv[1], "calibrate") == 0) {
         return cmd_calibrate();
+    }
+    if (strcmp(argv[1], "refdump") == 0) {
+        return cmd_refdump();
     }
     if (strcmp(argv[1], "dump") == 0) {
         return cmd_dump(argc, argv);
@@ -301,6 +385,7 @@ int main(int argc, char **argv) {
     printf("用法:\n");
     printf("  %s status                    检查 SIP、战网与本地游戏二进制信息\n", argv[0]);
     printf("  sudo %s calibrate            附加运行中 WoW，验证闸门 1 并定位 overrideArchive 偏移\n", argv[0]);
+    printf("  sudo %s refdump              导出 overrideArchive 引用附近的 ARM64 指令（诊断用）\n", argv[0]);
     printf("  sudo %s dump <rva:len> ...   读取运行中 WoW 指定 RVA 内存 (十六进制)\n", argv[0]);
     printf("  sudo %s pin <rva_hex> [cvar_ptr_rva_hex] [ms] 监视新启动的 WoW 并执行反和谐盲写测试\n", argv[0]);
     return 1;

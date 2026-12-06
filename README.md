@@ -17,6 +17,7 @@
 
 ## 更新日志
 
+* **v1.12.3**：增强自动校准与目录发现兼容性——新增 ARM64 寄存器传递追踪（兼容未来编译器把 `this`/默认值转存至 callee-saved 寄存器的 `CVarBool` 构造形态，含 `RET` 边界与 `WZR` 防误匹配保护，保留原规则回退）、新版本首次校准解密等待放宽至 30 秒；客户端自动发现补充扫描 `/Applications/<子目录>`（方便独立文件夹存放正式服/无限服）；开发探针 `cnwow-probe` 新增只读 `refdump` 诊断指令。
 * **v1.12.2**：精简区域门控，统一按登录服务器（`SET portal "CN"`）判定、移除冗余的 `textLocale` 语言分支——无论简/繁/英客户端，登国服统一完整处理，登外服全部跳过且绝不附加外服进程。
 * **v1.12.1**：正式服载入界面扫描升级为 ARM64 NEON SIMD + 4 核任务窃取分片池（单次 ~143ms 抢跑登录首屏，扫完 `munmap` 立即释放内存，常驻 RSS 降至 ~2.5 MB）；新增 2 分钟零系统调用登录续护、内置正式服 `12.1.7.71319` 偏移、后台 50 条内存环形日志回放、IPC 跨线程安全与界面状态同步修复。
 * **v1.12.0**：macOS 原生化大升级——单次 `sysctl` 低功耗监控、LaunchServices + `Battle.net.config` 全盘/外置 SSD 客户端发现、固定 `/Library/PrivilegedHelperTools` 免密服务与版本更新检测、一键暂停开关与隐藏 Dock 仅菜单栏模式。
@@ -155,5 +156,7 @@ CNWoW-Patcher-Mac/
 
 ## 致谢与免责声明
 
-* **致谢**：核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
+* **致谢**：
+  * 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
+  * 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CNWoW-Patcher-Mac/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
 * **免责声明**：本工具仅修改游戏进程数据段/堆区中的显示配置，不修改代码段与磁盘文件，也不提供任何影响游戏平衡的功能；但修改运行中游戏内存仍存在触发暴雪反作弊检测（Warden）的理论风险，请自行评估并承担使用风险。

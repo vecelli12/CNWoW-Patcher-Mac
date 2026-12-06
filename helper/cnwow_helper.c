@@ -18,7 +18,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "1.12.2"
+#define HELPER_VER        "1.12.3"
 #define SOCK_PATH         "/tmp/cnwow-patcher.sock"
 #define PID_PATH          "/tmp/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -397,10 +397,11 @@ static void *uncensor_worker(void *arg) {
         emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
 
+        /* Allow up to 30s for slow cold-boot __text decryption (exits early if process dies) */
         bool cal_ok = false;
         cnwow_calibration_t cal;
         memset(&cal, 0, sizeof(cal));
-        for (int attempt = 0; attempt < 16 && g_running; attempt++) {
+        for (int attempt = 0; attempt < 60 && g_running; attempt++) {
             usleep(500000);
             if (kill(pid, 0) != 0 && errno == ESRCH) {
                 snprintf(cal.error, sizeof(cal.error), "目标进程在校准完成前已退出");

@@ -18,8 +18,8 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion           = "v1.12.2"
-private let kExpectedHelperVer    = "1.12.2"
+private let kAppVersion           = "v1.12.3"
+private let kExpectedHelperVer    = "1.12.3"
 private let kSockPath             = "/tmp/cnwow-patcher.sock"
 private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
@@ -784,10 +784,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             considerBundle(url.path)
         }
 
-        // 2. Standard /Applications + Battle.net.config roots across all flavor subdirs
+        // 2. Standard /Applications + Battle.net.config + /Applications/<subdir> roots
         var searchRoots = ["/Applications/World of Warcraft"]
         searchRoots.append(contentsOf: discoverWowRootsFromBattleNetConfig())
-        let subdirs = ["_forever_", "_retail_", "_classic_", "_classic_era_", "_classic_titan_", "_anniversary_"]
+        if let subs = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
+            for sub in subs.sorted() where !sub.hasPrefix(".") && !sub.hasSuffix(".app") {
+                let subPath = "/Applications/\(sub)"
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: subPath, isDirectory: &isDir), isDir.boolValue {
+                    searchRoots.append(subPath + "/World of Warcraft")
+                    searchRoots.append(subPath)
+                }
+            }
+        }
+        let subdirs = ["_forever_", "_retail_"]
         for root in searchRoots {
             for sub in subdirs {
                 considerBundle("\(root)/\(sub)/World of Warcraft.app")
