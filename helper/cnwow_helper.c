@@ -22,7 +22,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "1.12.4"
+#define HELPER_VER        "1.12.5"
 #define SOCK_PATH         "/tmp/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define LEGACY_PID_PATH   "/tmp/cnwow-patcher.pid"
@@ -151,55 +151,74 @@ static void emit_log(const char *fmt, ...) {
     pthread_mutex_unlock(&g_lock);
 }
 
+typedef struct {
+    bool present;
+    bool any_verified;
+    bool any_locked;
+    bool any_pinning;
+    bool any_calibrating;
+    bool any_need_restart;
+    bool any_failed;
+    bool any_paused;
+    bool any_non_cn;
+} state_bucket_t;
+
+static void accumulate_proc_state(state_bucket_t *b, const tracked_proc_t *p) {
+    b->present = true;
+    if (p->non_cn_skipped) b->any_non_cn = true;
+    else if (p->paused_launch) b->any_paused = true;
+    else if (p->calibrating) b->any_calibrating = true;
+    else if (p->need_restart) b->any_need_restart = true;
+    else if (p->pin_done) {
+        if (p->pin_ok && p->cvar_val_after == 0)
+            b->any_verified = true;
+        else if (p->pin_ok && p->cvar_val_after < 0)
+            b->any_locked = true;
+        else
+            b->any_failed = true;
+    } else if (p->pin_started) {
+        b->any_pinning = true;
+    }
+}
+
+static const char *resolve_bucket_state(const state_bucket_t *b, bool is_global) {
+    if (!b->present) {
+        return (is_global && !g_uncensor_enabled) ? "paused" : "idle";
+    }
+    if (b->any_calibrating) return "calibrating";
+    if (b->any_pinning) return "pinning";
+    if (b->any_failed) return "failed";
+    if (b->any_need_restart) return "need_restart";
+    if (b->any_locked) return "locked";
+    if (b->any_verified) return "active";
+    if (b->any_paused) return "paused";
+    if (b->any_non_cn) return "non_cn";
+    return "idle";
+}
+
 static void build_state_line_locked(char *buf, size_t cap) {
     bool has_game = (g_proc_count > 0);
-    bool has_forever = false;
-    bool has_retail = false;
-    const char *uncensor_state = "idle";
-
-    bool any_verified = false;
-    bool any_locked = false;
-    bool any_pinning = false;
-    bool any_calibrating = false;
-    bool any_need_restart = false;
-    bool any_failed = false;
-    bool any_paused = false;
-    bool any_non_cn = false;
+    state_bucket_t all_b, forever_b, retail_b;
+    memset(&all_b, 0, sizeof(all_b));
+    memset(&forever_b, 0, sizeof(forever_b));
+    memset(&retail_b, 0, sizeof(retail_b));
     bool any_retail_patched = false;
     bool any_retail_gave_up = false;
 
     for (int i = 0; i < g_proc_count; i++) {
-        if (g_procs[i].flavor == CNWOW_FLAVOR_FOREVER) has_forever = true;
-        if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL) {
-            has_retail = true;
+        accumulate_proc_state(&all_b, &g_procs[i]);
+        if (g_procs[i].flavor == CNWOW_FLAVOR_FOREVER) {
+            accumulate_proc_state(&forever_b, &g_procs[i]);
+        } else if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL) {
+            accumulate_proc_state(&retail_b, &g_procs[i]);
             if (g_procs[i].retail_patched) any_retail_patched = true;
             if (g_procs[i].retail_gave_up) any_retail_gave_up = true;
         }
-        if (g_procs[i].non_cn_skipped) any_non_cn = true;
-        else if (g_procs[i].paused_launch) any_paused = true;
-        else if (g_procs[i].calibrating) any_calibrating = true;
-        else if (g_procs[i].need_restart) any_need_restart = true;
-        else if (g_procs[i].pin_done) {
-            if (g_procs[i].pin_ok && g_procs[i].cvar_val_after == 0)
-                any_verified = true;
-            else if (g_procs[i].pin_ok && g_procs[i].cvar_val_after < 0)
-                any_locked = true;
-            else
-                any_failed = true;
-        } else if (g_procs[i].pin_started) {
-            any_pinning = true;
-        }
     }
 
-    if (!g_uncensor_enabled && !has_game) uncensor_state = "paused";
-    else if (any_calibrating) uncensor_state = "calibrating";
-    else if (any_pinning) uncensor_state = "pinning";
-    else if (any_failed) uncensor_state = "failed";
-    else if (any_locked) uncensor_state = "locked";
-    else if (any_verified) uncensor_state = "active";
-    else if (any_non_cn) uncensor_state = "non_cn";
-    else if (any_paused) uncensor_state = "paused";
-    else if (any_need_restart) uncensor_state = "need_restart";
+    const char *uncensor_state = resolve_bucket_state(&all_b, true);
+    const char *forever_state  = resolve_bucket_state(&forever_b, false);
+    const char *retail_state   = resolve_bucket_state(&retail_b, false);
 
     int rpatch = 0;
     if (any_retail_patched) rpatch = 1;
@@ -208,10 +227,11 @@ static void build_state_line_locked(char *buf, size_t cap) {
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
 
     snprintf(buf, cap,
-             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\trpatch=%d\n",
+             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\tfstate=%s\trstate=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\trpatch=%d\n",
              sip_ok, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
-             has_forever ? 1 : 0, has_retail ? 1 : 0, g_proc_count,
-             uncensor_state, g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed,
+             forever_b.present ? 1 : 0, retail_b.present ? 1 : 0, g_proc_count,
+             uncensor_state, forever_state, retail_state,
+             g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed,
              g_uncensor_enabled ? 1 : 0, g_fast_gear ? "fast" : "idle", rpatch);
 }
 

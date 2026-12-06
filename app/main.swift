@@ -18,10 +18,11 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion           = "v1.12.4"
-private let kExpectedHelperVer    = "1.12.4"
+private let kAppVersion           = "v1.12.5"
+private let kExpectedHelperVer    = "1.12.5"
 private let kSockPath             = "/tmp/cnwow-patcher.sock"
-private let kPidPath              = "/var/run/cnwow-patcher.pid"
+// Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
+// so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
 private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
 private let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
@@ -121,6 +122,8 @@ struct HelperState {
     var hasRetail = false
     var procCount = 0
     var uncensorState = "idle"
+    var foreverState = ""
+    var retailState = ""
     var expValue = 11
     var chaosOn = false
     var chaosFixed = 0
@@ -287,6 +290,8 @@ final class HelperClient {
             let msg = parts.dropFirst().joined(separator: "\t")
             DispatchQueue.main.async { [weak self] in self?.onLog?(msg, true) }
         } else if tag == "STATE" {
+            state.foreverState = ""
+            state.retailState = ""
             for kv in parts.dropFirst() {
                 let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
                 guard pair.count == 2 else { continue }
@@ -298,6 +303,8 @@ final class HelperClient {
                 case "retail":   state.hasRetail = (pair[1] == "1")
                 case "procs":    state.procCount = Int(pair[1]) ?? 0
                 case "uncensor": state.uncensorState = pair[1]
+                case "fstate":   state.foreverState = pair[1]
+                case "rstate":   state.retailState = pair[1]
                 case "exp":      state.expValue = Int(pair[1]) ?? 11
                 case "chaos":    state.chaosOn = (pair[1] == "1")
                 case "fixed":    state.chaosFixed = Int(pair[1]) ?? 0
@@ -979,6 +986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var statusText = st.enabled ? "等待游戏启动…" : "反和谐已暂停（新开游戏将保持原版）"
         var color = st.enabled ? NSColor.dotGray : NSColor.dotOrange
         var trayMode: TrayMode = st.enabled ? .ready : .paused
+        var allVerified = false
 
         if !st.connected {
             statusText = "核心服务未连接，请点击「授权启动」"
@@ -989,69 +997,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             color = .dotRed
             trayMode = .paused
         } else if st.gameRunning {
-            switch st.uncensorState {
-            case "paused":
-                statusText = "游戏运行中（反和谐已暂停，保持原版）"
-                color = .dotOrange
-                trayMode = .paused
-            case "calibrating":
-                statusText = "发现新版本，正在自动校准反和谐偏移…"
-                color = .dotOrange
-            case "pinning":
-                statusText = "已捕获游戏启动 · 共享内存直写锁定中…"
-                color = .dotOrange
-            case "need_restart":
-                statusText = "请重启一次游戏（反和谐需在游戏启动前开启）"
-                color = .dotOrange
-            case "failed":
-                statusText = "反和谐未命中，请重启游戏重试（查看日志）"
-                color = .dotRed
-            case "non_cn":
-                trayMode = .active
-                color = .dotGreen
-                statusText = "非国服客户端（无需处理，已自动跳过）"
-            case "active", "locked":
-                let isVerified = (st.uncensorState == "active")
-                trayMode = isVerified ? .active : .ready
-                color = isVerified ? .dotGreen : .dotOrange
-                let retailSuffix: String
-                switch st.retailPatchState {
-                case 1:
-                    retailSuffix = st.chaosOn
-                        ? "混乱模式 → \(st.expValue + 1).0"
-                        : "载入界面 → \(st.expValue + 1).0"
-                case 2:
-                    retailSuffix = "载入界面未匹配"
-                default:
-                    retailSuffix = "载入界面扫描中…"
-                }
-                if isVerified {
-                    if st.hasRetail && st.hasForever {
-                        statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
-                    } else if st.hasRetail {
-                        statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
-                    } else {
-                        statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
-                    }
-                } else {
-                    if st.hasRetail && st.hasForever {
-                        statusText = "已锁定（未读回 CVar） · Forever + 正式服 (\(retailSuffix))"
-                    } else if st.hasRetail {
-                        statusText = "已锁定（未读回 CVar） · 正式服 + \(retailSuffix)"
-                    } else {
-                        statusText = "已锁定 · 默认值已写入（未读回 CVar 验证）"
-                    }
-                }
+            let fState = st.foreverState.isEmpty ? st.uncensorState : st.foreverState
+            let rState = st.retailState.isEmpty ? st.uncensorState : st.retailState
+            let retailSuffix: String
+            let retailCompact: String
+            switch st.retailPatchState {
+            case 1:
+                retailSuffix = st.chaosOn
+                    ? "混乱模式 → \(st.expValue + 1).0"
+                    : "载入界面 → \(st.expValue + 1).0"
+                retailCompact = st.chaosOn ? "混乱→\(st.expValue + 1).0" : "\(st.expValue + 1).0"
+            case 2:
+                retailSuffix = "载入界面未匹配"
+                retailCompact = "界面未匹配"
             default:
-                statusText = "检测到运行中游戏 (\(st.procCount) 个进程)"
-                color = .dotOrange
+                retailSuffix = "载入界面扫描中…"
+                retailCompact = "界面扫描中"
+            }
+
+            if st.hasForever && st.hasRetail && fState != rState {
+                func shortBadge(_ s: String, isRetail: Bool) -> String {
+                    switch s {
+                    case "active":       return isRetail ? "已生效(\(retailCompact))" : "已验证"
+                    case "locked":       return "已锁定(未验证)"
+                    case "pinning":      return "锁定中…"
+                    case "calibrating":  return "校准中…"
+                    case "need_restart": return "需重启"
+                    case "failed":       return "未命中"
+                    case "paused":       return "已暂停"
+                    case "non_cn":       return "外服跳过"
+                    default:             return "运行中"
+                    }
+                }
+                statusText = "无限服：\(shortBadge(fState, isRetail: false)) · 正式服：\(shortBadge(rState, isRetail: true))"
+                if fState == "failed" || rState == "failed" {
+                    color = .dotRed
+                    trayMode = .ready
+                } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
+                    color = .dotGreen
+                    trayMode = .active
+                } else {
+                    color = .dotOrange
+                    trayMode = .ready
+                }
+            } else {
+                let effState = st.hasForever ? fState : (st.hasRetail ? rState : st.uncensorState)
+                switch effState {
+                case "paused":
+                    statusText = "游戏运行中（反和谐已暂停，保持原版）"
+                    color = .dotOrange
+                    trayMode = .paused
+                case "calibrating":
+                    statusText = "发现新版本，正在自动校准反和谐偏移…"
+                    color = .dotOrange
+                case "pinning":
+                    statusText = "已捕获游戏启动 · 共享内存直写锁定中…"
+                    color = .dotOrange
+                case "need_restart":
+                    statusText = "请重启一次游戏（反和谐需在游戏启动前开启）"
+                    color = .dotOrange
+                case "failed":
+                    statusText = "反和谐未命中，请重启游戏重试（查看日志）"
+                    color = .dotRed
+                case "non_cn":
+                    trayMode = .active
+                    color = .dotGreen
+                    statusText = "非国服客户端（无需处理，已自动跳过）"
+                case "active", "locked":
+                    let isVerified = (effState == "active")
+                    allVerified = isVerified
+                    trayMode = isVerified ? .active : .ready
+                    color = isVerified ? .dotGreen : .dotOrange
+                    if isVerified {
+                        if st.hasRetail && st.hasForever {
+                            statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
+                        } else if st.hasRetail {
+                            statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
+                        } else {
+                            statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
+                        }
+                    } else {
+                        if st.hasRetail && st.hasForever {
+                            statusText = "已锁定（未读回 CVar） · Forever + 正式服 (\(retailSuffix))"
+                        } else if st.hasRetail {
+                            statusText = "已锁定（未读回 CVar） · 正式服 + \(retailSuffix)"
+                        } else {
+                            statusText = "已锁定 · 默认值已写入（未读回 CVar 验证）"
+                        }
+                    }
+                default:
+                    statusText = "检测到运行中游戏 (\(st.procCount) 个进程)"
+                    color = .dotOrange
+                }
             }
         }
 
         lblStatus.stringValue = statusText
+        lblStatus.toolTip = statusText
         dotStatus.color = color
         statusItem.button?.image = makeTrayImage(mode: trayMode)
-        statusMenuInfoItem.title = (st.uncensorState == "active") ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(statusText)"
+        statusMenuInfoItem.title = allVerified ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(statusText)"
         updateDaemonButtonTitle()
         updateLaunchMenuTitle()
     }
@@ -1143,8 +1188,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func onToggleDaemon() {
+        let stopHelpersSnippet = """
+        launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
+        i=0; \
+        while [ $i -lt 20 ]; do \
+            if ! launchctl print system/\(kLaunchDaemonLabel) >/dev/null 2>&1 \
+                && ! pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+                && ! pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then break; fi; \
+            if [ $i -eq 4 ]; then \
+                launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
+                pkill -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
+                pkill -u 0 -x cnwow-helper 2>/dev/null || true; \
+            fi; \
+            sleep 0.1; \
+            i=$((i + 1)); \
+        done; \
+        if launchctl print system/\(kLaunchDaemonLabel) >/dev/null 2>&1 \
+            || pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+            || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then \
+            echo "旧后台服务未能停止，已中止操作" >&2; exit 1; \
+        fi
+        """
         if isLaunchDaemonInstalled && !isDaemonOutdated {
-            let cmd = "launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; rm -f '\(kLaunchDaemonPlist)' '\(kPrivilegedHelperPath)' '\(kSockPath)' '\(kPidPath)' '/tmp/cnwow-patcher.pid'"
+            let cmd = """
+            \(stopHelpersSnippet); \
+            rm -f '\(kLaunchDaemonPlist)' '\(kPrivilegedHelperPath)' '\(kSockPath)'; \
+            if [ ! -L '/tmp/cnwow-patcher.pid' ] && [ -f '/tmp/cnwow-patcher.pid' ] && [ -O '/tmp/cnwow-patcher.pid' ]; then rm -f '/tmp/cnwow-patcher.pid'; fi
+            """
             runAdminScript(cmd) { [weak self] ok, err in
                 if ok {
                     self?.appendLog("[系统] 已彻底卸载免密后台服务及特权助手文件")
@@ -1192,10 +1262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let qTmp    = shellSingleQuote(tmp)
             let qPlist  = shellSingleQuote(kLaunchDaemonPlist)
             let cmd = """
-            launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
-            pkill -x cnwow-helper 2>/dev/null || true; \
-            pkill -x com.cnwow.patcher.helper 2>/dev/null || true; \
-            sleep 0.2; \
+            \(stopHelpersSnippet); \
             mkdir -p \(qDstDir); \
             cp \(qSrcBin) \(qDstBin); \
             chown root:wheel \(qDstBin); \
