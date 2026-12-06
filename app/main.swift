@@ -18,9 +18,10 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion           = "v1.12.3"
-private let kExpectedHelperVer    = "1.12.3"
+private let kAppVersion           = "v1.12.4"
+private let kExpectedHelperVer    = "1.12.4"
 private let kSockPath             = "/tmp/cnwow-patcher.sock"
+private let kPidPath              = "/var/run/cnwow-patcher.pid"
 private let kLaunchDaemonLabel    = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist    = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
 private let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
@@ -1009,9 +1010,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 trayMode = .active
                 color = .dotGreen
                 statusText = "非国服客户端（无需处理，已自动跳过）"
-            case "active":
-                trayMode = .active
-                color = .dotGreen
+            case "active", "locked":
+                let isVerified = (st.uncensorState == "active")
+                trayMode = isVerified ? .active : .ready
+                color = isVerified ? .dotGreen : .dotOrange
                 let retailSuffix: String
                 switch st.retailPatchState {
                 case 1:
@@ -1023,12 +1025,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 default:
                     retailSuffix = "载入界面扫描中…"
                 }
-                if st.hasRetail && st.hasForever {
-                    statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
-                } else if st.hasRetail {
-                    statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
+                if isVerified {
+                    if st.hasRetail && st.hasForever {
+                        statusText = "已生效 · 魔兽 Forever + 正式服 (\(retailSuffix))"
+                    } else if st.hasRetail {
+                        statusText = "已生效 · 正式服反和谐 + \(retailSuffix)"
+                    } else {
+                        statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
+                    }
                 } else {
-                    statusText = "已生效 · 反和谐已验证 (overrideArchive = 0)"
+                    if st.hasRetail && st.hasForever {
+                        statusText = "已锁定（未读回 CVar） · Forever + 正式服 (\(retailSuffix))"
+                    } else if st.hasRetail {
+                        statusText = "已锁定（未读回 CVar） · 正式服 + \(retailSuffix)"
+                    } else {
+                        statusText = "已锁定 · 默认值已写入（未读回 CVar 验证）"
+                    }
                 }
             default:
                 statusText = "检测到运行中游戏 (\(st.procCount) 个进程)"
@@ -1039,7 +1051,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblStatus.stringValue = statusText
         dotStatus.color = color
         statusItem.button?.image = makeTrayImage(mode: trayMode)
-        statusMenuInfoItem.title = trayMode == .active ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(statusText)"
+        statusMenuInfoItem.title = (st.uncensorState == "active") ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(statusText)"
         updateDaemonButtonTitle()
         updateLaunchMenuTitle()
     }
@@ -1132,7 +1144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func onToggleDaemon() {
         if isLaunchDaemonInstalled && !isDaemonOutdated {
-            let cmd = "launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; rm -f '\(kLaunchDaemonPlist)' '\(kPrivilegedHelperPath)' '\(kSockPath)' '/tmp/cnwow-patcher.pid'"
+            let cmd = "launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; rm -f '\(kLaunchDaemonPlist)' '\(kPrivilegedHelperPath)' '\(kSockPath)' '\(kPidPath)' '/tmp/cnwow-patcher.pid'"
             runAdminScript(cmd) { [weak self] ok, err in
                 if ok {
                     self?.appendLog("[系统] 已彻底卸载免密后台服务及特权助手文件")

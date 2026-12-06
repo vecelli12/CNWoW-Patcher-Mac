@@ -9,8 +9,12 @@
 #include <errno.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/time.h>
+#include <sys/file.h>
+#include <sys/sysctl.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/stat.h>
@@ -18,9 +22,10 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "1.12.3"
+#define HELPER_VER        "1.12.4"
 #define SOCK_PATH         "/tmp/cnwow-patcher.sock"
-#define PID_PATH          "/tmp/cnwow-patcher.pid"
+#define PID_PATH          "/var/run/cnwow-patcher.pid"
+#define LEGACY_PID_PATH   "/tmp/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
 #define CACHE_FILE        "/Library/Application Support/CN-WoW Patcher/offsets.tsv"
 #define LEGACY_CACHE_DIR  "/Users/Shared/CN-WoW Patcher"
@@ -152,7 +157,8 @@ static void build_state_line_locked(char *buf, size_t cap) {
     bool has_retail = false;
     const char *uncensor_state = "idle";
 
-    bool any_active = false;
+    bool any_verified = false;
+    bool any_locked = false;
     bool any_pinning = false;
     bool any_calibrating = false;
     bool any_need_restart = false;
@@ -174,8 +180,10 @@ static void build_state_line_locked(char *buf, size_t cap) {
         else if (g_procs[i].calibrating) any_calibrating = true;
         else if (g_procs[i].need_restart) any_need_restart = true;
         else if (g_procs[i].pin_done) {
-            if (g_procs[i].pin_ok && (g_procs[i].cvar_val_after == 0 || g_procs[i].cvar_val_after < 0))
-                any_active = true;
+            if (g_procs[i].pin_ok && g_procs[i].cvar_val_after == 0)
+                any_verified = true;
+            else if (g_procs[i].pin_ok && g_procs[i].cvar_val_after < 0)
+                any_locked = true;
             else
                 any_failed = true;
         } else if (g_procs[i].pin_started) {
@@ -186,11 +194,12 @@ static void build_state_line_locked(char *buf, size_t cap) {
     if (!g_uncensor_enabled && !has_game) uncensor_state = "paused";
     else if (any_calibrating) uncensor_state = "calibrating";
     else if (any_pinning) uncensor_state = "pinning";
-    else if (any_active) uncensor_state = "active";
+    else if (any_failed) uncensor_state = "failed";
+    else if (any_locked) uncensor_state = "locked";
+    else if (any_verified) uncensor_state = "active";
     else if (any_non_cn) uncensor_state = "non_cn";
     else if (any_paused) uncensor_state = "paused";
     else if (any_need_restart) uncensor_state = "need_restart";
-    else if (any_failed) uncensor_state = "failed";
 
     int rpatch = 0;
     if (any_retail_patched) rpatch = 1;
@@ -918,6 +927,186 @@ static void handle_client_cmd(int fd, const char *line) {
     }
 }
 
+static int g_pid_fd = -1;
+
+static bool query_proc_info(pid_t pid, uint64_t *out_start_us, uid_t *out_euid,
+                            char *out_path, size_t out_path_cap) {
+    if (pid <= 1) return false;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    struct kinfo_proc kp;
+    size_t sz = sizeof(kp);
+    memset(&kp, 0, sizeof(kp));
+    if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0 || sz < sizeof(kp)) return false;
+    if (kp.kp_proc.p_pid != pid) return false;
+    if (out_start_us) {
+        *out_start_us = (uint64_t)kp.kp_proc.p_starttime.tv_sec * 1000000ULL +
+                        (uint64_t)kp.kp_proc.p_starttime.tv_usec;
+    }
+    if (out_euid) {
+        *out_euid = kp.kp_eproc.e_ucred.cr_uid;
+    }
+    if (out_path && out_path_cap > 0) {
+        char tmp[PROC_PIDPATHINFO_MAXSIZE];
+        int plen = proc_pidpath(pid, tmp, sizeof(tmp));
+        if (plen <= 0) return false;
+        snprintf(out_path, out_path_cap, "%s", tmp);
+    }
+    return true;
+}
+
+static bool is_helper_exe_path(const char *path) {
+    if (!path || !path[0]) return false;
+    const char *base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    return (strcmp(base, "cnwow-helper") == 0 ||
+            strcmp(base, "com.cnwow.patcher.helper") == 0);
+}
+
+static bool is_verified_helper_pid(pid_t pid, uint64_t expected_start_us, uid_t required_uid) {
+    if (pid <= 1 || pid == getpid()) return false;
+    uint64_t actual_start_us = 0;
+    uid_t actual_euid = (uid_t)-1;
+    char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+    if (!query_proc_info(pid, &actual_start_us, &actual_euid, pathbuf, sizeof(pathbuf))) {
+        return false;
+    }
+    if (actual_euid != required_uid) return false;
+    if (expected_start_us != 0 && actual_start_us != expected_start_us) return false;
+    if (!is_helper_exe_path(pathbuf)) return false;
+    return true;
+}
+
+static void release_single_instance_lock(int *pfd) {
+    if (!pfd || *pfd < 0) return;
+    /* Truncate rather than unlink so concurrent starters never race across two inodes */
+    (void)ftruncate(*pfd, 0);
+    close(*pfd);
+    *pfd = -1;
+}
+
+/*
+ * Single-instance guard with kernel flock + strict process identity verification:
+ *  - Uses root-owned lockfile (/var/run/cnwow-patcher.pid) opened with O_NOFOLLOW.
+ *  - After a crash/SIGKILL, the kernel automatically releases flock, so we acquire the
+ *    lock immediately WITHOUT signaling any potentially reused PID.
+ *  - Only when another live process actively holds the flock do we read "<pid> <start_us>"
+ *    and send SIGTERM AFTER verifying uid + start_time_us + proc_pidpath basename.
+ */
+static int acquire_single_instance_lock(const char *pid_path, const char *legacy_pid_path,
+                                        uid_t required_uid) {
+    if (legacy_pid_path && legacy_pid_path[0]) {
+        int lfd = open(legacy_pid_path, O_RDONLY | O_NOFOLLOW);
+        if (lfd >= 0) {
+            struct stat lst;
+            if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode) && lst.st_uid == required_uid) {
+                char lbuf[64];
+                ssize_t ln = read(lfd, lbuf, sizeof(lbuf) - 1);
+                if (ln > 0) {
+                    lbuf[ln] = '\0';
+                    long lpid = 0;
+                    if (sscanf(lbuf, "%ld", &lpid) == 1 && lpid > 1 && lpid <= INT_MAX) {
+                        pid_t old_pid = (pid_t)lpid;
+                        if (is_verified_helper_pid(old_pid, 0, required_uid)) {
+                            kill(old_pid, SIGTERM);
+                            for (int w = 0; w < 20; w++) {
+                                if (!is_verified_helper_pid(old_pid, 0, required_uid)) break;
+                                usleep(25000);
+                            }
+                        }
+                    }
+                }
+                close(lfd);
+                struct stat lst2;
+                if (lstat(legacy_pid_path, &lst2) == 0 &&
+                    S_ISREG(lst2.st_mode) && lst2.st_uid == required_uid) {
+                    unlink(legacy_pid_path);
+                }
+            } else {
+                close(lfd);
+            }
+        }
+    }
+
+    int fd = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        fd = open(pid_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0644);
+        if (fd < 0) return -1;
+
+        struct stat st_fd;
+        if (fstat(fd, &st_fd) != 0 || !S_ISREG(st_fd.st_mode) || st_fd.st_uid != required_uid) {
+            close(fd);
+            return -1;
+        }
+
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            if (errno != EWOULDBLOCK) {
+                close(fd);
+                return -1;
+            }
+            /* Another live process holds the flock; wait briefly for its PID+start_us record */
+            pid_t old_pid = 0;
+            uint64_t old_start_us = 0;
+            bool parsed = false;
+            for (int r = 0; r < 10; r++) {
+                char buf[96];
+                ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    long p = 0;
+                    unsigned long long st_us = 0;
+                    if (sscanf(buf, "%ld %llu", &p, &st_us) == 2 &&
+                        p > 1 && p <= INT_MAX && st_us > 0) {
+                        old_pid = (pid_t)p;
+                        old_start_us = (uint64_t)st_us;
+                        parsed = true;
+                        break;
+                    }
+                }
+                usleep(10000);
+            }
+
+            if (parsed && is_verified_helper_pid(old_pid, old_start_us, required_uid)) {
+                kill(old_pid, SIGTERM);
+            }
+
+            bool locked = false;
+            for (int w = 0; w < 30; w++) {
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                    locked = true;
+                    break;
+                }
+                usleep(25000);
+            }
+            if (!locked) {
+                close(fd);
+                return -1;
+            }
+        }
+
+        struct stat st_path;
+        if (stat(pid_path, &st_path) == 0 &&
+            st_path.st_dev == st_fd.st_dev && st_path.st_ino == st_fd.st_ino) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+
+    if (fd < 0) return -1;
+
+    uint64_t my_start_us = 0;
+    (void)query_proc_info(getpid(), &my_start_us, NULL, NULL, 0);
+    char out[96];
+    int len = snprintf(out, sizeof(out), "%d %llu\n", (int)getpid(), (unsigned long long)my_start_us);
+    if (ftruncate(fd, 0) == 0 && len > 0) {
+        (void)pwrite(fd, out, (size_t)len, 0);
+    }
+    (void)fchmod(fd, 0644);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+#ifndef CNWOW_HELPER_TEST
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--daemon") == 0) {
@@ -938,26 +1127,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Enforce single instance: cleanly stop any previous cnwow-helper */
-    {
-        FILE *pf = fopen(PID_PATH, "r");
-        if (pf) {
-            int old_pid = 0;
-            if (fscanf(pf, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
-                kill((pid_t)old_pid, SIGTERM);
-                for (int w = 0; w < 20; w++) {
-                    if (kill((pid_t)old_pid, 0) != 0 && errno == ESRCH) break;
-                    usleep(25000);
-                }
-            }
-            fclose(pf);
-        }
-        pf = fopen(PID_PATH, "w");
-        if (pf) {
-            fprintf(pf, "%d\n", (int)getpid());
-            fclose(pf);
-            chmod(PID_PATH, 0644);
-        }
+    g_pid_fd = acquire_single_instance_lock(PID_PATH, LEGACY_PID_PATH, 0);
+    if (g_pid_fd < 0) {
+        fprintf(stderr, "cnwow-helper: failed to acquire instance lock (%s)\n", PID_PATH);
+        return 1;
     }
 
     load_offsets();
@@ -973,6 +1146,7 @@ int main(int argc, char **argv) {
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("socket");
+        release_single_instance_lock(&g_pid_fd);
         return 1;
     }
     struct sockaddr_un addr;
@@ -983,6 +1157,7 @@ int main(int argc, char **argv) {
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         close(srv);
+        release_single_instance_lock(&g_pid_fd);
         return 1;
     }
     chmod(SOCK_PATH, 0666);
@@ -990,6 +1165,7 @@ int main(int argc, char **argv) {
         perror("listen");
         close(srv);
         unlink(SOCK_PATH);
+        release_single_instance_lock(&g_pid_fd);
         return 1;
     }
     fcntl(srv, F_SETFL, O_NONBLOCK);
@@ -1144,6 +1320,7 @@ int main(int argc, char **argv) {
 
     close(srv);
     unlink(SOCK_PATH);
-    unlink(PID_PATH);
+    release_single_instance_lock(&g_pid_fd);
     return 0;
 }
+#endif /* CNWOW_HELPER_TEST */

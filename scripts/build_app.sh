@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-1.12.3}"
+APP_VER="${APP_VER:-1.12.4}"
 
 mkdir -p "$BUILD"
 
@@ -75,7 +75,7 @@ cat > "$APP/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${APP_VER}</string>
     <key>CFBundleVersion</key>
-    <string>1123</string>
+    <string>1124</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
