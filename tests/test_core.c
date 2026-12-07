@@ -239,22 +239,48 @@ int main(int argc, char **argv) {
         }
 
         write_u32(region + off_p2 + 4, 6);
-        size_t off_p1 = 0x1000;
-        region[off_p1 + 0] = 0x64;
-        region[off_p1 + 1] = 0x62;
-        region[off_p1 + 2] = 0x96;
-        region[off_p1 + 3] = (uint8_t)(0x40 + 6 * 2);
-        region[off_p1 + 4] = 0x01;
+
+        /* Legacy <=12.1.5 5-byte pattern MUST be ignored (removed as too loose on 12.1.7+ heaps) */
+        size_t off_legacy = 0x1000;
+        region[off_legacy + 0] = 0x64;
+        region[off_legacy + 1] = 0x62;
+        region[off_legacy + 2] = 0x96;
+        region[off_legacy + 3] = (uint8_t)(0x40 + 6 * 2);
+        region[off_legacy + 4] = 0x01;
+
+        /* Out-of-range (cur > 11) raw & parsed decoys MUST be rejected (neither counted nor modified) */
+        size_t off_bad_raw = 0x1400;
+        memcpy(region + off_bad_raw, raw_cde, 24);
+        write_u32(region + off_bad_raw + 4, 12u);
+
+        size_t off_bad_parsed = 0x1800;
+        write_u32(region + off_bad_parsed - 0x40, 6);
+        write_u32(region + off_bad_parsed - 0x3C, 5);
+        write_u32(region + off_bad_parsed + 0, 6);
+        write_u32(region + off_bad_parsed + 4, 0x12345678u);
+        write_u32(region + off_bad_parsed + 8, 0xFFFFFFFEu);
+        write_u32(region + off_bad_parsed + 0x40, 8);
+        write_u32(region + off_bad_parsed + 0x44, 4);
+
+        /* Two valid 12.1.7+ parsed runtime copies: one normal, one crossing the 4MB slice boundary */
+        size_t off_p3_a = 0x2000;
+        write_u32(region + off_p3_a - 0x40, 6);
+        write_u32(region + off_p3_a - 0x3C, 5);
+        write_u32(region + off_p3_a + 0, 6);
+        write_u32(region + off_p3_a + 4, 6);
+        write_u32(region + off_p3_a + 8, 0xFFFFFFFEu);
+        write_u32(region + off_p3_a + 0x40, 8);
+        write_u32(region + off_p3_a + 0x44, 4);
 
         size_t boundary4 = 4 * 1024 * 1024;
         size_t off_pair65 = boundary4 - 0x40;
-        size_t off_p3     = boundary4 + 0x20;
+        size_t off_p3_b   = boundary4 + 0x20;
         size_t off_pair84 = boundary4 + 0x60;
         write_u32(region + off_pair65 + 0, 6);
         write_u32(region + off_pair65 + 4, 5);
-        write_u32(region + off_p3 + 0, 6);
-        write_u32(region + off_p3 + 4, 6);
-        write_u32(region + off_p3 + 8, 0xFFFFFFFEu);
+        write_u32(region + off_p3_b + 0, 6);
+        write_u32(region + off_p3_b + 4, 6);
+        write_u32(region + off_p3_b + 8, 0xFFFFFFFEu);
         write_u32(region + off_pair84 + 0, 8);
         write_u32(region + off_pair84 + 4, 4);
 
@@ -266,6 +292,9 @@ int main(int argc, char **argv) {
             fails++;
         }
 
+        /* Also verify lower enum bound (cur=0 is valid 0..11) */
+        write_u32(region + off_p3_a + 4, 0);
+
         size_t rss_before = get_rss_kb();
         cnwow_patch_retail_locale(getpid(), 11, &st);
         size_t rss_after = get_rss_kb();
@@ -273,9 +302,21 @@ int main(int argc, char **argv) {
                st.patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
         if (st.patched != 3 || st.raw_matched != 1 || st.parsed_matched != 2 ||
             st.parsed_write_failed != 0 ||
-            region[off_p1 + 3] != (uint8_t)(0x40 + 11 * 2) ||
-            read_u32(region + off_p2 + 4) != 11 || read_u32(region + off_p3 + 4) != 11) {
+            read_u32(region + off_p2 + 4) != 11 ||
+            read_u32(region + off_p3_a + 4) != 11 ||
+            read_u32(region + off_p3_b + 4) != 11 ||
+            region[off_legacy + 3] != (uint8_t)(0x40 + 6 * 2) ||
+            read_u32(region + off_bad_raw + 4) != 12u ||
+            read_u32(region + off_bad_parsed + 4) != 0x12345678u) {
             printf("  FAIL Test 4c!\n");
+            fails++;
+        }
+
+        /* Confirm pass when all valid entries already at 11 (upper enum bound 11 <= 11) */
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
+            printf("  FAIL Test 4c confirm pass (patched=%d raw=%d parsed=%d wf=%d)!\n",
+                   st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
             fails++;
         }
         munmap(region, REG_SZ);

@@ -1268,6 +1268,7 @@ bool cnwow_pin_uncensor(
 }
 
 /* ---- Retail (_retail_) Loading Screen Fix: ClientDisplayExpansion (6 -> target) ---- */
+#define RETAIL_MAX_EXPANSION 11u
 static const uint8_t RAW_CDE[24] = {
     0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
     0x10,0,0,0, 0x01,0,0,0
@@ -1297,56 +1298,44 @@ static inline void check_retail_at(
     int *write_failed,
     int *parsed_write_failed
 ) {
-    uint8_t b0 = buf[i];
-    if (b0 == 0x64) {
-        /* <= 12.1.5: 5-byte Locale record (direct UI read -> counts as parsed_matched) */
-        if (i + 5 <= size && buf[i+1] == 0x62 && buf[i+2] == 0x96 && buf[i+4] == 0x01) {
-            (*parsed_matched)++;
-            uint8_t want = (uint8_t)(0x40 + target * 2);
-            if (buf[i+3] != want) {
-                if (mach_vm_write(task, base_addr + i + 3, (vm_offset_t)(uintptr_t)&want, 1) == KERN_SUCCESS) {
-                    (*patched)++;
-                } else {
-                    (*write_failed)++;
-                    (*parsed_write_failed)++;
-                }
-            }
-        }
+    if (target < 0 || (uint32_t)target > RETAIL_MAX_EXPANSION) return;
+    if (buf[i] != 0x06 || i + 12 > size ||
+        buf[i+1] != 0 || buf[i+2] != 0 || buf[i+3] != 0) {
         return;
     }
-    if (b0 == 0x06 && i + 12 <= size && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 0) {
-        /* 12.1.7+: raw common_data copy */
-        if (i + 24 <= size && memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
-            (*raw_matched)++;
-            uint32_t want = (uint32_t)target;
-            uint32_t cur = 0;
-            memcpy(&cur, buf + i + 4, 4);
+
+    uint32_t cur = 0;
+    memcpy(&cur, buf + i + 4, 4);
+    /* ClientDisplayExpansion is an enum in 0..11; reject random pointers/metadata */
+    if (cur > RETAIL_MAX_EXPANSION) return;
+
+    uint32_t want = (uint32_t)target;
+
+    /* 12.1.7+: raw common_data copy */
+    if (i + 24 <= size && memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
+        (*raw_matched)++;
+        if (cur != want) {
+            if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
+                (*patched)++;
+            } else {
+                (*write_failed)++;
+            }
+        }
+    }
+    /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI) */
+    if (memcmp(buf + i + 8, SENTINEL, 4) == 0) {
+        size_t lo = i > 0x100 ? i - 0x100 : 0;
+        size_t hi = i + 0x100;
+        if (hi > size) hi = size;
+        if (contains_bytes(buf + lo, hi - lo, PAIR_65, 8) &&
+            contains_bytes(buf + lo, hi - lo, PAIR_84, 8)) {
+            (*parsed_matched)++;
             if (cur != want) {
                 if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
                     (*patched)++;
                 } else {
                     (*write_failed)++;
-                }
-            }
-        }
-        /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI) */
-        if (memcmp(buf + i + 8, SENTINEL, 4) == 0) {
-            size_t lo = i > 0x100 ? i - 0x100 : 0;
-            size_t hi = i + 0x100;
-            if (hi > size) hi = size;
-            if (contains_bytes(buf + lo, hi - lo, PAIR_65, 8) &&
-                contains_bytes(buf + lo, hi - lo, PAIR_84, 8)) {
-                (*parsed_matched)++;
-                uint32_t want = (uint32_t)target;
-                uint32_t cur = 0;
-                memcpy(&cur, buf + i + 4, 4);
-                if (cur != want) {
-                    if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
-                        (*patched)++;
-                    } else {
-                        (*write_failed)++;
-                        (*parsed_write_failed)++;
-                    }
+                    (*parsed_write_failed)++;
                 }
             }
         }
@@ -1371,22 +1360,20 @@ static int scan_retail_chunk(
     int parsed_matched = 0;
     int write_failed = 0;
     int parsed_write_failed = 0;
+    if (target < 0 || (uint32_t)target > RETAIL_MAX_EXPANSION) return 0;
     if (scan_end > size) scan_end = size;
     size_t i = scan_start;
 
 #if defined(__aarch64__)
-    /* ARM64 NEON 16-byte SIMD fast filter: skips 99.95% of heap in 4 instructions per 16 bytes.
-     * Every valid signature starts with either (0x06, 0x00) or (0x64, 0x62). */
+    /* ARM64 NEON 16-byte SIMD fast filter: skips 99.99% of heap in 2 compares per 16 bytes.
+     * Every valid 12.1.7+ Locale record starts with uint32_t record ID 6: (0x06, 0x00, 0x00, 0x00). */
     const uint8x16_t v06 = vdupq_n_u8(0x06);
     const uint8x16_t v00 = vdupq_n_u8(0x00);
-    const uint8x16_t v64 = vdupq_n_u8(0x64);
-    const uint8x16_t v62 = vdupq_n_u8(0x62);
     while (i + 16 <= scan_end && i + 17 <= size) {
         uint8x16_t a = vld1q_u8(buf + i);
         uint8x16_t b = vld1q_u8(buf + i + 1);
-        uint8x16_t m1 = vandq_u8(vceqq_u8(a, v06), vceqq_u8(b, v00));
-        uint8x16_t m2 = vandq_u8(vceqq_u8(a, v64), vceqq_u8(b, v62));
-        if (vmaxvq_u8(vorrq_u8(m1, m2)) != 0) {
+        uint8x16_t m = vandq_u8(vceqq_u8(a, v06), vceqq_u8(b, v00));
+        if (vmaxvq_u8(m) != 0) {
             for (size_t k = i; k < i + 16; k++) {
                 check_retail_at(task, buf, size, base_addr, target, k,
                                 &patched, &raw_matched, &parsed_matched,
@@ -1397,7 +1384,7 @@ static int scan_retail_chunk(
     }
 #endif
 
-    for (; i < scan_end && i + 5 <= size; i++) {
+    for (; i < scan_end && i + 12 <= size; i++) {
         check_retail_at(task, buf, size, base_addr, target, i,
                         &patched, &raw_matched, &parsed_matched,
                         &write_failed, &parsed_write_failed);
@@ -1477,6 +1464,7 @@ static void *retail_pool_worker(void *arg) {
 
 int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION) return 0;
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
 
