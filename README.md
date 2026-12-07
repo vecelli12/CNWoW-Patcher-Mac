@@ -1,4 +1,4 @@
-# CN-WoW Patcher for macOS
+# CN WoW Uncensor Patch for macOS（魔兽反和谐补丁苹果版）
 
 国服《魔兽世界》**Apple Silicon（M 芯片）Mac** 原生修复工具：解除模型和谐、恢复正式服 12.0 载入界面。采用 macOS 原生界面与纯 C 底层引擎，零第三方依赖，仅在运行内存中生效，**绝不修改或重签名暴雪官方客户端文件**。
 
