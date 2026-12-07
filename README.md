@@ -5,7 +5,7 @@
 ## 致谢
 
 * 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
-* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CNWoW-Patcher-Mac/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
+* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
 
 ## 已适配客户端
 
@@ -79,7 +79,7 @@
 
 ### 第 2 步：下载、安装与放行 App
 
-1. 前往本仓库 **[Releases](https://github.com/vecelli12/CNWoW-Patcher-Mac/releases/latest)** 页面，在 `Assets` 列表中点击下载 **`CN-WoW-Patcher-Mac-v*-arm64.zip`**（⚠️ **不要**下载下方的 `Source code` 源码压缩包），下载后双击解压。
+1. 前往本仓库 **[Releases](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases/latest)** 页面，在 `Assets` 列表中点击下载 **`CN-WoW-Patcher-Mac-v*-arm64.zip`**（⚠️ **不要**下载下方的 `Source code` 源码压缩包），下载后双击解压。
 2. **先将解压出的 `CN-WoW Patcher.app` 拖入「应用程序（`/Applications`）」文件夹**（如果以前下载过旧版，请确认文件夹里的名称是 `CN-WoW Patcher.app`，而不是被系统改名后的 `CN-WoW Patcher 2.app`）。
 3. **如首次打开提示「已损坏，无法打开」或「无法验证开发者」**：
    * 这是因为个人开源编译未购买付费 Apple 开发者公证证书，macOS 会默认拦截浏览器下载的应用。
@@ -150,8 +150,8 @@
 需要已安装 Xcode Command Line Tools（`xcode-select --install`）：
 
 ```bash
-git clone https://github.com/vecelli12/CNWoW-Patcher-Mac.git
-cd CNWoW-Patcher-Mac
+git clone https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS.git
+cd CN_WoW_Uncensor_Patch_macOS
 make test
 make app
 rm -rf "/Applications/CN-WoW Patcher.app"
@@ -163,7 +163,7 @@ ditto "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 ## 项目结构
 
 ```text
-CNWoW-Patcher-Mac/
+CN_WoW_Uncensor_Patch_macOS/
 ├── core/
 │   ├── mach_patcher.h        # Mach VM 核心引擎公共接口
 │   └── mach_patcher.c        # 进程发现、Mach-O 解析、ARM64 自动校准、共享内存直写与登录续护、NEON 载入界面扫描
