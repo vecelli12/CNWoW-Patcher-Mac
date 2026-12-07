@@ -259,7 +259,7 @@ int main(int argc, char **argv) {
         write_u32(region + off_pair84 + 4, 4);
 
         cnwow_patch_retail_locale(getpid(), 6, &st);
-        printf("[Test 4b Chaos 7.0]    patched=%d raw=%d parsed=%d pwf=%d\n",
+        printf("[Test 4b Already Tgt]  patched=%d raw=%d parsed=%d pwf=%d\n",
                st.patched, st.raw_matched, st.parsed_matched, st.parsed_write_failed);
         if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.parsed_write_failed != 0) {
             printf("  FAIL Test 4b!\n");

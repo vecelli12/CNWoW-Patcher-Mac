@@ -51,18 +51,18 @@ NSColor(srgbRed: 0xF5/255.0, green: 0xC4/255.0, blue: 0x51/255.0, alpha: 0.85).s
 borderPath.lineWidth = 14
 borderPath.stroke()
 
-// Center emblem text "12" + small "MAC" tag
+// Center emblem letter "W" + subtle "CN-WOW" tag
 let shadow = NSShadow()
 shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
 shadow.shadowBlurRadius = 24
 shadow.shadowOffset = NSSize(width: 0, height: -10)
 
 let mainAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 460, weight: .heavy),
+    .font: NSFont.systemFont(ofSize: 450, weight: .heavy),
     .foregroundColor: NSColor.white,
     .shadow: shadow
 ]
-let mainStr = NSAttributedString(string: "12", attributes: mainAttrs)
+let mainStr = NSAttributedString(string: "W", attributes: mainAttrs)
 let mainSize = mainStr.size()
 mainStr.draw(at: NSPoint(
     x: (size - mainSize.width) / 2,

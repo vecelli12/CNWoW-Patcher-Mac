@@ -87,13 +87,6 @@ final class PrimaryButton: NSButton {
     }
 }
 
-final class ChaosCheckbox: NSButton {
-    var onRightClick: ((NSEvent) -> Void)?
-    override func rightMouseUp(with event: NSEvent) {
-        onRightClick?(event)
-    }
-}
-
 // MARK: - Main Application Delegate
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: NSWindow!
@@ -127,7 +120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let swEnable = NSSwitch()
 
     private let lblHint = NSTextField(labelWithString: "")
-    private let chkChaos = ChaosCheckbox(checkboxWithTitle: "混乱模式", target: nil, action: nil)
     private let btnLog = NSButton(title: "日志", target: nil, action: nil)
     private let btnDaemon = NSButton(title: "免密服务", target: nil, action: nil)
 
@@ -136,10 +128,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var wowInstalls: [WowInstall] = []
     private var selectedInstallPath: String = ""
     private var logLines: [String] = []
-    private var chaosOn = false
-    private var chaosFixed = 0
-    private var chaosSyncTarget: (on: Bool, fixed: Int)? = nil
-    private var syncedPrefsForConnection = false
     private var pendingDaemonVerify = false
     private var daemonHandshakeTimedOut = false
     private var daemonOpInProgress = false
@@ -148,8 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var uncensorEnabled = true
     private var launchingHelper = false
     private var pollTimer: Timer?
-    private var keyMonitor: Any?
-    private var wordBuf = ""
 
     private var bundledHelperPath: String {
         let bundled = Bundle.main.bundlePath + "/Contents/Helpers/cnwow-helper"
@@ -167,21 +153,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        chaosOn = UserDefaults.standard.bool(forKey: kChaosOnKey)
-        let savedFixed = UserDefaults.standard.integer(forKey: kChaosFixedKey)
-        chaosFixed = (savedFixed >= 0 && savedFixed <= 12) ? savedFixed : 0
         applyDockPolicy()
         wowInstalls = ClientDiscovery.detectInstalledClients()
         buildMainWindow()
         buildStatusItem()
-        setupKeyEasterEgg()
 
         client.onState = { [weak self] st in self?.applyState(st) }
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
             self?.latestState.phase = .disconnected
-            self?.chaosSyncTarget = nil
-            self?.syncedPrefsForConnection = false
             self?.appendLog("[系统] 与核心服务断开连接")
             self?.refreshLocalIndicators()
         }
@@ -348,16 +328,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblHint.frame = NSRect(x: 26, y: 58, width: W - 52, height: 20)
         root.addSubview(lblHint)
 
-        chkChaos.font = NSFont.systemFont(ofSize: 13)
-        chkChaos.contentTintColor = .textLight
-        chkChaos.state = chaosOn ? .on : .off
-        chkChaos.target = self
-        chkChaos.action = #selector(onChaosToggled)
-        chkChaos.toolTip = "仅正式服 (_retail_) 生效：右键可固定 1.0~12.0 载入界面"
-        chkChaos.frame = NSRect(x: 24, y: 20, width: 130, height: 22)
-        chkChaos.onRightClick = { [weak self] ev in self?.showChaosMenu(event: ev) }
-        updateChaosLabel()
-        root.addSubview(chkChaos)
+        let scopeLbl = NSTextField(labelWithString: "仅支持国服正式服与无限服")
+        scopeLbl.font = NSFont.systemFont(ofSize: 12)
+        scopeLbl.textColor = .textMuted
+        scopeLbl.frame = NSRect(x: 26, y: 21, width: 220, height: 18)
+        root.addSubview(scopeLbl)
 
         btnDaemon.bezelStyle = .rounded
         btnDaemon.target = self
@@ -446,31 +421,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         path.fill()
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 11.0, weight: .bold),
             .foregroundColor: NSColor.white
         ]
-        let s = NSAttributedString(string: "12", attributes: attrs)
+        let s = NSAttributedString(string: "W", attributes: attrs)
         let tsz = s.size()
         s.draw(at: NSPoint(x: (sz.width - tsz.width) / 2, y: (sz.height - tsz.height) / 2))
         img.unlockFocus()
         img.isTemplate = false
         return img
-    }
-
-    private func setupKeyEasterEgg() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            guard let self = self, let chars = ev.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else { return ev }
-            for ch in chars where ch.isLetter {
-                self.wordBuf.append(ch)
-                if self.wordBuf.count > 13 { self.wordBuf.removeFirst(self.wordBuf.count - 13) }
-                if self.wordBuf == "whosyourdaddy" {
-                    self.wordBuf = ""
-                    self.appendLog("秘籍生效！Log 模式开启")
-                    self.onOpenLogWindow()
-                }
-            }
-            return ev
-        }
     }
 
     // MARK: - Client Selector & Local Environment Probes
@@ -582,18 +541,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateDaemonButtonTitle()
     }
 
-    private func saveChaosPrefs() {
-        UserDefaults.standard.set(chaosOn, forKey: kChaosOnKey)
-        UserDefaults.standard.set(chaosFixed, forKey: kChaosFixedKey)
-    }
-
-    private func sendModeToHelper() {
-        saveChaosPrefs()
-        guard client.isConnected else { return }
-        chaosSyncTarget = (chaosOn, chaosFixed)
-        client.sendCommand("MODE\t\(chaosOn ? 1 : 0)\t\(chaosFixed)")
-    }
-
     private func applyState(_ st: HelperState) {
         latestState = st
         swEnable.isEnabled = st.isConnected
@@ -624,31 +571,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
                     appendLog("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
                 }
-            }
-            if !syncedPrefsForConnection {
-                syncedPrefsForConnection = true
-                let rec = ChaosPreferenceSync.reconcileOnHandshake(
-                    localOn: chaosOn, localFixed: chaosFixed, state: st
-                )
-                if rec.pushToHelper {
-                    sendModeToHelper()
-                } else if chaosOn != rec.on || chaosFixed != rec.fixed {
-                    chaosOn = rec.on
-                    chaosFixed = rec.fixed
-                    chkChaos.state = chaosOn ? .on : .off
-                    updateChaosLabel()
-                    saveChaosPrefs()
-                }
-            } else if let target = chaosSyncTarget {
-                if st.chaosOn == target.on && st.chaosFixed == target.fixed {
-                    chaosSyncTarget = nil
-                }
-            } else if chaosOn != st.chaosOn || chaosFixed != st.chaosFixed {
-                chaosOn = st.chaosOn
-                chaosFixed = st.chaosFixed
-                chkChaos.state = chaosOn ? .on : .off
-                updateChaosLabel()
-                saveChaosPrefs()
             }
         }
 
@@ -862,7 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func onToggleHideDock() {
         hideDockIcon = !hideDockIcon
         if hideDockIcon {
-            appendLog("[界面] 已切换为「仅菜单栏运行」，随时可点击顶部 12 图标呼出窗口")
+            appendLog("[界面] 已切换为「仅菜单栏运行」，随时可点击顶部 W 图标呼出窗口")
         } else {
             appendLog("[界面] 已恢复 Dock 图标显示")
             showMainWindow()
@@ -916,46 +838,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
-    }
-
-    @objc private func onChaosToggled() {
-        chaosOn = (chkChaos.state == .on)
-        updateChaosLabel()
-        sendModeToHelper()
-    }
-
-    private func updateChaosLabel() {
-        if chaosOn && chaosFixed >= 1 && chaosFixed <= 12 {
-            chkChaos.title = "混乱: \(chaosFixed).0"
-        } else {
-            chkChaos.title = "混乱模式"
-        }
-    }
-
-    private func showChaosMenu(event: NSEvent) {
-        let menu = NSMenu()
-        let randItem = NSMenuItem(title: "混乱模式（随机）", action: #selector(onSelectChaosVersion(_:)), keyEquivalent: "")
-        randItem.tag = 0
-        randItem.state = (chaosFixed == 0) ? .on : .off
-        randItem.target = self
-        menu.addItem(randItem)
-        menu.addItem(.separator())
-        for v in 1...12 {
-            let it = NSMenuItem(title: "\(v).0", action: #selector(onSelectChaosVersion(_:)), keyEquivalent: "")
-            it.tag = v
-            it.state = (chaosFixed == v) ? .on : .off
-            it.target = self
-            menu.addItem(it)
-        }
-        NSMenu.popUpContextMenu(menu, with: event, for: chkChaos)
-    }
-
-    @objc private func onSelectChaosVersion(_ sender: NSMenuItem) {
-        chaosFixed = sender.tag
-        chaosOn = true
-        chkChaos.state = .on
-        updateChaosLabel()
-        sendModeToHelper()
     }
 
     @objc private func showMainWindow() {

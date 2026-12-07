@@ -246,9 +246,6 @@ final class HelperClient {
                 case "daemon":  state.daemonMode = (pair[1] == "1")
                 case "ver":     state.helperVersion = pair[1]
                 case "enabled": state.enabled = (pair[1] == "1")
-                case "prefs":   state.prefsLoaded = (pair[1] == "1")
-                case "chaos":   state.chaosOn = (pair[1] == "1")
-                case "fixed":   state.chaosFixed = Int(pair[1]) ?? 0
                 default: break
                 }
             }
@@ -270,9 +267,6 @@ final class HelperClient {
                 case "uncensor": state.uncensorState = pair[1]
                 case "fstate":   state.foreverState = pair[1]
                 case "rstate":   state.retailState = pair[1]
-                case "exp":      state.expValue = Int(pair[1]) ?? 11
-                case "chaos":    state.chaosOn = (pair[1] == "1")
-                case "fixed":    state.chaosFixed = Int(pair[1]) ?? 0
                 case "enabled":  state.enabled = (pair[1] == "1")
                 case "gear":     state.fastGear = (pair[1] == "fast")
                 case "rpatch":   state.retailPatchState = Int(pair[1]) ?? 0

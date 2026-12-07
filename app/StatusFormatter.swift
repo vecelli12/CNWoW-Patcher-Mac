@@ -1,8 +1,8 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.0.0"
-let kExpectedHelperVer    = "2.0.0"
+let kAppVersion           = "v2.1.1"
+let kExpectedHelperVer    = "2.1.1"
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
@@ -12,8 +12,6 @@ let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
 let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"
 let kMaintLockDir         = "/var/run/cnwow-patcher-maint.lock"
 let kHideDockKey          = "CNWoWHideDockIcon"
-let kChaosOnKey           = "CNWoWChaosOn"
-let kChaosFixedKey        = "CNWoWChaosFixed"
 
 // MARK: - Typed Connection & Display State
 enum ConnectionPhase: Equatable {
@@ -37,7 +35,6 @@ enum TrayMode: Equatable {
 
 struct HelperState: Equatable {
     var phase: ConnectionPhase = .disconnected
-    var prefsLoaded = false
     var daemonMode = false
     var helperVersion = ""
     var sipOK = false
@@ -49,9 +46,6 @@ struct HelperState: Equatable {
     var uncensorState = "idle"
     var foreverState = ""
     var retailState = ""
-    var expValue = 11
-    var chaosOn = false
-    var chaosFixed = 0
     var enabled = true
     var fastGear = false
     var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial
@@ -67,24 +61,6 @@ struct DisplayStatus: Equatable {
     let tone: StatusTone
     let trayMode: TrayMode
     let menuTitle: String
-}
-
-// MARK: - Pure Chaos Preference Reconciliation (Zero READY/STATE Race)
-enum ChaosPreferenceSync {
-    struct Result: Equatable {
-        let on: Bool
-        let fixed: Int
-        let pushToHelper: Bool
-    }
-
-    /// Reconcile local UserDefaults with helper's authoritative handshake state.
-    /// READY already carries persisted chaos/fixed + prefsLoaded, so UserDefaults is never clobbered.
-    static func reconcileOnHandshake(localOn: Bool, localFixed: Int, state: HelperState) -> Result {
-        if !state.prefsLoaded && (localOn || localFixed != 0) {
-            return Result(on: localOn, fixed: localFixed, pushToHelper: true)
-        }
-        return Result(on: state.chaosOn, fixed: state.chaosFixed, pushToHelper: false)
-    }
 }
 
 // MARK: - Pure UI Status Formatter (Fully Unit-Testable)
@@ -113,10 +89,8 @@ enum StatusFormatter {
         let retailCompact: String
         switch st.retailPatchState {
         case 1:
-            retailSuffix = st.chaosOn
-                ? "混乱模式 → \(st.expValue + 1).0"
-                : "载入界面 → \(st.expValue + 1).0"
-            retailCompact = st.chaosOn ? "混乱→\(st.expValue + 1).0" : "\(st.expValue + 1).0"
+            retailSuffix = "载入界面 → 12.0"
+            retailCompact = "12.0"
         case 2:
             retailSuffix = "载入界面未匹配"
             retailCompact = "界面未匹配"

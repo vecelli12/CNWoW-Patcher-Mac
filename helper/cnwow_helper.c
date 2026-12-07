@@ -20,12 +20,11 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.0.0"
+#define HELPER_VER        "2.1.1"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
 #define CACHE_FILE        "/Library/Application Support/CN-WoW Patcher/offsets.tsv"
-#define PREFS_FILE        "/Library/Application Support/CN-WoW Patcher/prefs.ini"
 
 #define MAX_CLIENTS       8
 #define MAX_PROCS         16
@@ -37,6 +36,7 @@
 #define CLIENT_OUTBUF_CAP 32768
 #define PIN_WINDOW_MS              3500
 #define PATCH_GUARD_MS             120000
+#define RETAIL_TARGET_EXP          11       /* 12.0 Midnight (expansion index 11) */
 #define RETAIL_ACTIVE_S            120
 #define RETAIL_EXPECTED_PARSED     2        /* Retail 12.1.7+ allocates 2 parsed runtime copies (1 raw + 2 parsed = 3) */
 #define RETAIL_FAST_WINDOW_MS      10000ULL /* Unpatched critical window: 150ms cadence */
@@ -81,8 +81,7 @@ typedef struct {
     bool non_cn_skipped;        /* portal != CN: non-CN servers are uncensored & unblocked natively */
     bool region_unknown;        /* Config.wtf missing/unreadable or no valid portal: fail-closed skip */
     bool unsupported_flavor_skipped; /* flavor not in supported allowlist (Retail / Forever only) */
-    /* Retail locale patching (CN servers only, regardless of client language) */
-    int target_exp;
+    /* Retail locale patching (CN servers only, fixed target 12.0 Midnight) */
     uint64_t launch_ms;
     uint64_t last_retail_scan_ms;
     uint64_t last_retail_scan_end_ms;
@@ -94,7 +93,6 @@ typedef struct {
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
     bool retail_gave_up;
-    bool retail_logged_easter;
 } tracked_proc_t;
 
 static volatile sig_atomic_t g_running = 1;
@@ -123,11 +121,6 @@ static bool g_bnet_running = false;
 static bool g_uncensor_enabled = true;
 static bool g_fast_gear = false;
 static time_t g_wake_until = 0;
-
-static bool g_chaos_on = false;
-static int g_chaos_fixed = 0;   /* 0 = random, 1..12 = fixed version */
-static bool g_prefs_loaded = false;
-static int g_last_exp = 11;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -336,11 +329,10 @@ static void build_state_line_locked(char *buf, size_t cap) {
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
 
     snprintf(buf, cap,
-             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\tfstate=%s\trstate=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\trpatch=%d\n",
+             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\tfstate=%s\trstate=%s\tenabled=%d\tgear=%s\trpatch=%d\n",
              sip_ok, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
              forever_b.present ? 1 : 0, retail_b.present ? 1 : 0, active_proc_count,
              uncensor_state, forever_state, retail_state,
-             g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed,
              g_uncensor_enabled ? 1 : 0, g_fast_gear ? "fast" : "idle", rpatch);
 }
 
@@ -475,44 +467,6 @@ static void load_offsets_from_file_locked(const char *path) {
     fclose(fp);
 }
 
-/* ---- Persisted daemon preferences (chaos mode survives reboot without launching GUI) ---- */
-static bool save_prefs_to_path_locked(const char *dir, const char *path) {
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "chaos=%d\nfixed=%d\n",
-                     g_chaos_on ? 1 : 0, g_chaos_fixed);
-    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
-    return atomic_write_file(dir, path, buf, (size_t)n);
-}
-
-static bool load_prefs_from_path_locked(const char *path) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (geteuid() == 0 && st.st_uid != 0)) {
-        close(fd);
-        return false;
-    }
-    FILE *fp = fdopen(fd, "r");
-    if (!fp) {
-        close(fd);
-        return false;
-    }
-    bool got_any = false;
-    char line[128];
-    while (fgets(line, sizeof(line), fp)) {
-        int v = 0;
-        if (sscanf(line, "chaos=%d", &v) == 1) {
-            g_chaos_on = (v != 0);
-            got_any = true;
-        } else if (sscanf(line, "fixed=%d", &v) == 1) {
-            g_chaos_fixed = (v >= 0 && v <= 12) ? v : 0;
-            got_any = true;
-        }
-    }
-    fclose(fp);
-    return got_any;
-}
-
 static void load_offsets(void) {
     bool save_ok = true;
     pthread_mutex_lock(&g_lock);
@@ -523,8 +477,6 @@ static void load_offsets(void) {
 
     load_offsets_from_file_locked(CACHE_FILE);
     save_ok = save_offsets_locked();
-    /* Only system-wide daemon shares PREFS_FILE; on-demand mode stays isolated to the caller's UserDefaults */
-    g_prefs_loaded = g_daemon_mode ? load_prefs_from_path_locked(PREFS_FILE) : false;
     pthread_mutex_unlock(&g_lock);
 
     if (!save_ok) {
@@ -540,12 +492,6 @@ static cnwow_region_t classify_region(const char *exec_path, char *out_portal, s
     }
     if (out_portal && cap > 0) snprintf(out_portal, cap, "%s", portal);
     return (strcasecmp(portal, "CN") == 0) ? REGION_CN : REGION_NON_CN;
-}
-
-static int pick_target_expansion_locked(void) {
-    if (!g_chaos_on) return 11;
-    if (g_chaos_fixed >= 1 && g_chaos_fixed <= 12) return g_chaos_fixed - 1;
-    return (int)(arc4random_uniform(12));
 }
 
 /* ---- Per-PID Anti-Censorship Worker Thread ---- */
@@ -781,7 +727,6 @@ static void *watch_thread(void *arg) {
         tp->region_unknown = (boot_reg[i] == REGION_UNKNOWN);
         tp->need_restart   = (boot_reg[i] == REGION_CN);
         if (tp->need_restart) boot_need_restart_cnt++;
-        tp->target_exp = pick_target_expansion_locked();
         uint64_t age_ms = (boot_procs[i].start_time_us > 0 && boot_us > boot_procs[i].start_time_us)
                               ? ((boot_us - boot_procs[i].start_time_us) / 1000ULL)
                               : 0;
@@ -920,12 +865,10 @@ static void *watch_thread(void *arg) {
             }
             tp->non_cn_skipped = (gates[k].region == REGION_NON_CN);
             tp->region_unknown = (gates[k].region == REGION_UNKNOWN);
-            tp->target_exp = pick_target_expansion_locked();
             tp->launch_ms = now_ms;
             tp->last_retail_scan_ms = 0;
-            if (tp->flavor == CNWOW_FLAVOR_RETAIL && gates[k].region == REGION_CN) {
-                g_last_exp = tp->target_exp;
-                if (g_uncensor_enabled) wake_retail = true;
+            if (tp->flavor == CNWOW_FLAVOR_RETAIL && gates[k].region == REGION_CN && g_uncensor_enabled) {
+                wake_retail = true;
             }
             changed = true;
 
@@ -1078,11 +1021,9 @@ static retail_evt_t retail_apply_scan_result(
     retail_plan_t plan,
     const cnwow_retail_scan_t *stats,
     uint64_t done_ms,
-    bool *out_broadcast,
-    bool *out_easter
+    bool *out_broadcast
 ) {
     if (out_broadcast) *out_broadcast = false;
-    if (out_easter) *out_easter = false;
     if (!p || !stats) return RETAIL_EVT_NONE;
 
     p->last_retail_scan_end_ms = done_ms;
@@ -1131,17 +1072,10 @@ static retail_evt_t retail_apply_scan_result(
         if (stats->parsed_matched > p->retail_parsed_peak) {
             p->retail_parsed_peak = stats->parsed_matched;
         }
-        if (p->target_exp == 6) {
-            /* Target is 7.0 Legion: no modification needed, stop immediately */
-            p->retail_done = true;
-        } else if (p->retail_parsed_peak >= RETAIL_EXPECTED_PARSED) {
+        if (p->retail_parsed_peak >= RETAIL_EXPECTED_PARSED) {
             p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
         }
         if (!was_patched) {
-            if (!p->retail_logged_easter) {
-                p->retail_logged_easter = true;
-                if (out_easter) *out_easter = true;
-            }
             if (out_broadcast) *out_broadcast = true;
             return RETAIL_EVT_FIRST_PARSED;
         }
@@ -1161,7 +1095,6 @@ static void *retail_thread(void *arg) {
     while (g_running) {
         pid_t todo_pid[MAX_PROCS];
         uint64_t todo_start[MAX_PROCS];
-        int todo_target[MAX_PROCS];
         retail_plan_t todo_plan[MAX_PROCS];
         int ntodo = 0;
 
@@ -1207,7 +1140,6 @@ static void *retail_thread(void *arg) {
                     g_procs[i].last_retail_scan_ms = now_ms;
                     todo_pid[ntodo] = g_procs[i].pid;
                     todo_start[ntodo] = g_procs[i].start_time_us;
-                    todo_target[ntodo] = g_procs[i].target_exp;
                     todo_plan[ntodo] = plan;
                     ntodo++;
                 }
@@ -1242,16 +1174,16 @@ static void *retail_thread(void *arg) {
             }
         }
 
+        const int disp_ver = RETAIL_TARGET_EXP + 1;
         for (int i = 0; i < ntodo && g_running; i++) {
             uint64_t scan_t0 = helper_monotonic_ms();
             cnwow_retail_scan_t stats;
-            cnwow_patch_retail_locale(todo_pid[i], todo_target[i], &stats);
+            cnwow_patch_retail_locale(todo_pid[i], RETAIL_TARGET_EXP, &stats);
             uint64_t done_ms = helper_monotonic_ms();
             uint64_t scan_ms = (done_ms >= scan_t0) ? (done_ms - scan_t0) : 0;
 
             bool found = false;
             bool need_broadcast = false;
-            bool log_easter = false;
             bool is_done_now = false;
             int peak_now = 0;
             retail_evt_t evt = RETAIL_EVT_NONE;
@@ -1261,12 +1193,9 @@ static void *retail_thread(void *arg) {
                 if (g_procs[j].pid == todo_pid[i] && g_procs[j].start_time_us == todo_start[i]) {
                     found = true;
                     evt = retail_apply_scan_result(&g_procs[j], todo_plan[i], &stats, done_ms,
-                                                   &need_broadcast, &log_easter);
+                                                   &need_broadcast);
                     is_done_now = g_procs[j].retail_done;
                     peak_now = g_procs[j].retail_parsed_peak;
-                    if (evt == RETAIL_EVT_FIRST_PARSED) {
-                        g_last_exp = todo_target[i];
-                    }
                     break;
                 }
             }
@@ -1292,17 +1221,12 @@ static void *retail_thread(void *arg) {
                                      : (peak_now >= RETAIL_EXPECTED_PARSED ? "即将复核…" : "继续监听补充副本…");
                     if (stats.patched > 0) {
                         emit_log("正式服载入界面 (PID %d): 已修改 %d 处 → %d.0 (原始=%d, 运行时=%d, 单次扫描 %llums，%s)",
-                                 todo_pid[i], stats.patched, todo_target[i] + 1,
+                                 todo_pid[i], stats.patched, disp_ver,
                                  stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
                     } else {
                         emit_log("正式服载入界面 (PID %d): 已确认运行时表即为 %d.0 (原始=%d, 运行时=%d, 无需修改，耗时 %llums，%s)",
-                                 todo_pid[i], todo_target[i] + 1,
+                                 todo_pid[i], disp_ver,
                                  stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
-                    }
-                    if (log_easter) {
-                        if (todo_target[i] == 6) emit_log("你中奖了！扎昆守护着你！");
-                        else if (todo_target[i] == 2) emit_log("龙飞走了，堡垒化了…");
-                        else if (todo_target[i] == 1) emit_log("光源远征了…");
                     }
                     break;
                 }
@@ -1310,21 +1234,21 @@ static void *retail_thread(void *arg) {
                 case RETAIL_EVT_EXTRA_PARSED: {
                     const char *tail = (peak_now >= RETAIL_EXPECTED_PARSED) ? "即将复核…" : "继续监听补充副本…";
                     emit_log("正式服载入界面 (PID %d): 补充修改 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，%s)",
-                             todo_pid[i], stats.patched, todo_target[i] + 1,
+                             todo_pid[i], stats.patched, disp_ver,
                              stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
                     break;
                 }
 
                 case RETAIL_EVT_CONFIRM_REARMED:
                     emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，继续复核…)",
-                             todo_pid[i], stats.patched, todo_target[i] + 1,
+                             todo_pid[i], stats.patched, disp_ver,
                              stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
                     break;
 
                 case RETAIL_EVT_CONFIRM_DONE:
                     if (stats.patched > 0) {
                         emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
-                                 todo_pid[i], stats.patched, todo_target[i] + 1,
+                                 todo_pid[i], stats.patched, disp_ver,
                                  stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
                     } else {
                         emit_log("正式服载入界面 (PID %d): 复核稳定 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
@@ -1334,7 +1258,7 @@ static void *retail_thread(void *arg) {
 
                 case RETAIL_EVT_RAW_ONLY:
                     emit_log("正式服载入界面 (PID %d): 已修原始副本 %d 处 → %d.0 (耗时 %llums，等待运行时表…)",
-                             todo_pid[i], stats.patched, todo_target[i] + 1, (unsigned long long)scan_ms);
+                             todo_pid[i], stats.patched, disp_ver, (unsigned long long)scan_ms);
                     break;
 
                 case RETAIL_EVT_NONE:
@@ -1356,24 +1280,7 @@ static void *retail_thread(void *arg) {
 }
 
 static void handle_client_cmd(int fd, const char *line) {
-    if (strncmp(line, "MODE\t", 5) == 0) {
-        int ch = 0, fx = 0;
-        if (sscanf(line + 5, "%d\t%d", &ch, &fx) == 2) {
-            bool saved = true;
-            pthread_mutex_lock(&g_lock);
-            g_chaos_on = (ch != 0);
-            g_chaos_fixed = (fx >= 0 && fx <= 12) ? fx : 0;
-            if (g_daemon_mode) {
-                g_prefs_loaded = true;
-                saved = save_prefs_to_path_locked(CACHE_DIR, PREFS_FILE);
-            }
-            pthread_mutex_unlock(&g_lock);
-            if (!saved) {
-                emit_log("警告: 混乱模式偏好写盘失败 (%s)", PREFS_FILE);
-            }
-            broadcast_state();
-        }
-    } else if (strncmp(line, "ENABLED\t", 8) == 0) {
+    if (strncmp(line, "ENABLED\t", 8) == 0) {
         int en = 1;
         if (sscanf(line + 8, "%d", &en) == 1) {
             bool next = (en != 0);
@@ -1500,13 +1407,8 @@ int main(int argc, char **argv) {
     {
         pthread_mutex_lock(&g_lock);
         int noff = g_offset_count;
-        bool ch_on = g_chaos_on;
-        int ch_fx = g_chaos_fixed;
         pthread_mutex_unlock(&g_lock);
-        if (g_daemon_mode && ch_on) {
-            emit_log("核心服务 v%s 已启动 (免密常驻，已加载 %d 条版本偏移，已恢复混乱模式=%d)",
-                     HELPER_VER, noff, ch_fx);
-        } else if (g_daemon_mode) {
+        if (g_daemon_mode) {
             emit_log("核心服务 v%s 已启动 (免密常驻，已加载 %d 条版本偏移)",
                      HELPER_VER, noff);
         } else if (is_uid_isolated_mode()) {
@@ -1631,10 +1533,9 @@ int main(int argc, char **argv) {
                     bool accepted = false;
                     pthread_mutex_lock(&g_lock);
                     snprintf(ready, sizeof(ready),
-                             "READY\tpid=%d\tsip=%d\tdaemon=%d\tver=%s\tenabled=%d\tprefs=%d\tchaos=%d\tfixed=%d\n",
+                             "READY\tpid=%d\tsip=%d\tdaemon=%d\tver=%s\tenabled=%d\n",
                              (int)getpid(), sip_ok, g_daemon_mode ? 1 : 0, HELPER_VER,
-                             g_uncensor_enabled ? 1 : 0, g_prefs_loaded ? 1 : 0,
-                             g_chaos_on ? 1 : 0, g_chaos_fixed);
+                             g_uncensor_enabled ? 1 : 0);
                     if (g_client_count < MAX_CLIENTS) {
                         int nosig = 1;
                         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));

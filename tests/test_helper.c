@@ -204,22 +204,17 @@ static void test_state_matrix(void) {
         assert(strcmp(got_procs, "1") == 0);
     }
 
-    /* On-demand mode isolation: UID filter predicate & MODE does NOT persist to machine-wide prefs */
+    /* On-demand mode isolation: UID filter predicate */
     g_daemon_mode = true;
     g_allowed_uid = (uid_t)-1;
     assert(!is_uid_isolated_mode());
     g_daemon_mode = false;
     g_allowed_uid = 501;
     assert(is_uid_isolated_mode());
-    g_prefs_loaded = false;
-    g_chaos_on = false; g_chaos_fixed = 0;
-    handle_client_cmd(-1, "MODE\t1\t9");
-    assert(g_chaos_on == true && g_chaos_fixed == 9 && g_prefs_loaded == false);
     g_allowed_uid = (uid_t)-1;
-    g_chaos_on = false; g_chaos_fixed = 0;
 
     g_proc_count = 0;
-    printf("  [OK] 15 per-flavor, allowlist, on-demand isolation & aggregate state/rpatch matrices passed\n");
+    printf("  [OK] 15 per-flavor, allowlist, on-demand UID isolation & aggregate state/rpatch matrices passed\n");
 }
 
 static void test_socket_framing_and_outbuf(void) {
@@ -227,7 +222,7 @@ static void test_socket_framing_and_outbuf(void) {
     memset(&c, 0, sizeof(c));
     char lines[16][CLIENT_INBUF_CAP];
 
-    const char *stream = "MODE\t1\t7\r\nENABLED\t0\nPING";
+    const char *stream = "WAKE\r\nENABLED\t0\nPING";
     int total = 0;
     char got[8][64];
     for (size_t i = 0; i < strlen(stream); i++) {
@@ -241,7 +236,7 @@ static void test_socket_framing_and_outbuf(void) {
     assert(extract_client_lines(&c, "", 0, true, lines, 16, &eof_cons) == 1);
     snprintf(got[total++], sizeof(got[0]), "%s", lines[0]);
     assert(total == 3);
-    assert(strcmp(got[0], "MODE\t1\t7") == 0);
+    assert(strcmp(got[0], "WAKE") == 0);
     assert(strcmp(got[1], "ENABLED\t0") == 0);
     assert(strcmp(got[2], "PING") == 0);
 
@@ -311,19 +306,12 @@ static void test_socket_framing_and_outbuf(void) {
     printf("  [OK] socket framing, overlong drop, EOF flush & non-blocking outbuf (%zu bytes)\n", recvd);
 }
 
-static void test_cache_and_prefs(const char *tmpdir) {
-    char dir[512], cfile[560], pfile[560], cmd[640];
+static void test_offset_cache(const char *tmpdir) {
+    char dir[512], cfile[560], cmd[640];
     snprintf(dir, sizeof(dir), "%s/cache_t", tmpdir);
     snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", dir);
-    snprintf(pfile, sizeof(pfile), "%s/prefs.ini", dir);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     assert(system(cmd) == 0);
-
-    g_chaos_on = true; g_chaos_fixed = 7;
-    assert(save_prefs_to_path_locked(dir, pfile));
-    g_chaos_on = false; g_chaos_fixed = 0;
-    assert(load_prefs_from_path_locked(pfile));
-    assert(g_chaos_on == true && g_chaos_fixed == 7);
 
     g_offset_count = 0;
     bool ev = false;
@@ -346,7 +334,7 @@ static void test_cache_and_prefs(const char *tmpdir) {
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     assert(system(cmd) == 0);
-    printf("  [OK] atomic prefs & offset cache + 64-entry capacity eviction\n");
+    printf("  [OK] atomic offset cache + 64-entry capacity eviction\n");
 }
 
 static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) {
@@ -463,10 +451,9 @@ static void test_retail_state_machine(void) {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
         p.launch_ms = 1000;
 
-        bool urgent = false, bcast = false, easter = false;
+        bool urgent = false, bcast = false;
         assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_SCAN_INITIAL && urgent);
         p.last_retail_scan_ms = 1000;
 
@@ -476,12 +463,12 @@ static void test_retail_state_machine(void) {
 
         /* Raw copy only at t=4000 (age=3.0s) */
         cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast, &easter) == RETAIL_EVT_RAW_ONLY);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_RAW_ONLY);
         assert(!p.retail_patched && !p.retail_done && p.retail_raw_seen && !bcast);
 
         /* 1st parsed copy at t=4200 (age=3.2s): MUST NOT stop or jump straight to 1.2s blind sleep */
         st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4200, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4200, &bcast) == RETAIL_EVT_FIRST_PARSED);
         assert(p.retail_patched && !p.retail_done && p.retail_parsed_peak == 1 && bcast);
 
         /* Post-scan 250ms breather respected */
@@ -492,14 +479,14 @@ static void test_retail_state_machine(void) {
 
         /* No new copy yet -> silent (no log spam), keeps listening */
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4650, &bcast, &easter) == RETAIL_EVT_NONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4650, &bcast) == RETAIL_EVT_NONE);
         assert(!p.retail_done && !bcast);
 
-        /* Late cold-boot 2nd parsed copy arrives at t=9000 (4.8s after 1st parsed — old code missed this!) */
+        /* Late cold-boot 2nd parsed copy arrives at t=9000 (4.8s after 1st parsed) */
         urgent = false;
         assert(retail_plan_next(&p, 8800, &urgent) == RETAIL_PLAN_SCAN_INITIAL && urgent);
         st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 9000, &bcast, &easter) == RETAIL_EVT_EXTRA_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 9000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
         assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 9000 + RETAIL_CONFIRM_DELAY_MS);
 
         /* Confirm wait -> confirm run -> clean completion */
@@ -508,7 +495,7 @@ static void test_retail_state_machine(void) {
         urgent = false;
         assert(retail_plan_next(&p, 10500, &urgent) == RETAIL_PLAN_SCAN_CONFIRM && urgent);
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 10700, &bcast, &easter) == RETAIL_EVT_CONFIRM_DONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 10700, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_done);
 
         urgent = false;
@@ -520,22 +507,21 @@ static void test_retail_state_machine(void) {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
         p.launch_ms = 1000;
 
-        bool bcast = false, easter = false;
+        bool bcast = false;
         cnwow_retail_scan_t st = { .patched = 3, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
         assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 5000);
 
         /* Confirm catches 1 extra change -> re-arms another confirm pass instead of stopping */
         st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 5200, &bcast, &easter) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
         assert(!p.retail_done && p.parsed_confirm_at_ms == 6700);
 
         /* 2nd confirm sees 0 changes -> permanently stops */
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast, &easter) == RETAIL_EVT_CONFIRM_DONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_done);
     }
 
@@ -544,12 +530,11 @@ static void test_retail_state_machine(void) {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
         p.launch_ms = 1000;
 
-        bool urgent = false, bcast = false, easter = false;
+        bool urgent = false, bcast = false;
         cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 0, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
         assert(p.retail_first_parsed_ms == 3000 && p.retail_parsed_peak == 1);
 
         /* At since_first=12.5s (15500ms), last_end=15000 -> idle=500ms < 1000ms -> low-power wait */
@@ -563,72 +548,55 @@ static void test_retail_state_machine(void) {
         assert(retail_plan_next(&p, 28000, &urgent) == RETAIL_PLAN_DONE_SINGLE);
     }
 
-    /* 4. Target 7.0 Legion (target_exp == 6): stops immediately on first parsed match + triggers easter egg */
+    /* 4. 2nd parsed copy arrives already matching 12.0 (patched=0, parsed=2): arms confirm without 25s wait */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 6;
         p.launch_ms = 1000;
 
-        bool bcast = false, easter = false;
-        cnwow_retail_scan_t st = { .patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_patched && p.retail_done && easter && bcast);
-    }
-
-    /* 5. 2nd parsed copy arrives already matching target (patched=0, parsed=2): arms confirm without 25s wait */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
-        p.launch_ms = 1000;
-
-        bool bcast = false, easter = false;
+        bool bcast = false;
         cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast, &easter) == RETAIL_EVT_NONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_NONE);
         assert(p.retail_parsed_peak == 2 && p.parsed_confirm_at_ms == 5500);
     }
 
-    /* 6. Write failure deduplication, recovery & confirm failure */
+    /* 5. Write failure deduplication, recovery & confirm failure */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
         p.launch_ms = 1000;
 
-        bool bcast = false, easter = false;
+        bool bcast = false;
         cnwow_retail_scan_t wf = { .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2000, &bcast, &easter) == RETAIL_EVT_WRITE_FAILED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
         assert(p.retail_write_failed && !p.retail_patched && bcast);
         /* Repeat failure does not flood log */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2200, &bcast, &easter) == RETAIL_EVT_NONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2200, &bcast) == RETAIL_EVT_NONE);
         assert(!bcast);
         /* Subsequent clean patch clears write_failed and advances to peak=2 */
         cnwow_retail_scan_t ok = { .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &ok, 2500, &bcast, &easter) == RETAIL_EVT_FIRST_PARSED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &ok, 2500, &bcast) == RETAIL_EVT_FIRST_PARSED);
         assert(!p.retail_write_failed && p.retail_patched && p.retail_parsed_peak == 2 && bcast);
         /* Confirm write failure stops scanning and flags retail_write_failed */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &wf, 4100, &bcast, &easter) == RETAIL_EVT_WRITE_FAILED);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &wf, 4100, &bcast) == RETAIL_EVT_WRITE_FAILED);
         assert(p.retail_write_failed && p.retail_done && bcast);
     }
 
-    /* 7. 2-min give-up when no parsed copy ever appears */
+    /* 6. 2-min give-up when no parsed copy ever appears */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.target_exp = 11;
         p.launch_ms = 1000;
         bool urgent = false;
         assert(retail_plan_next(&p, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent) == RETAIL_PLAN_GIVE_UP);
     }
 
-    printf("  [OK] retail cold-start / warm-start / single-copy / 7.0 / write-fail / give-up state machine\n");
+    printf("  [OK] retail cold-start / warm-start / single-copy / write-fail / give-up state machine\n");
 }
 
 int main(int argc, char **argv) {
@@ -657,7 +625,7 @@ int main(int argc, char **argv) {
     test_state_matrix();
     test_retail_state_machine();
     test_socket_framing_and_outbuf();
-    test_cache_and_prefs(argv[1]);
+    test_offset_cache(argv[1]);
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");
     return 0;

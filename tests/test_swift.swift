@@ -11,35 +11,27 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
     }
 }
 
-func testReadyAndPreferenceReconciliation() {
+func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Unified READY carries chaos & fixed -> zero READY/STATE window where chaos resets to false
+    // 1. Slim v2.1.1 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\tchaos=1\tfixed=7",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.1.1\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.0.0", "handshake metadata")
-    check(st.prefsLoaded && st.chaosOn && st.chaosFixed == 7, "READY must carry persisted chaos/fixed")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.1.1" && !st.isDaemonOutdated, "current v2.1.1 metadata")
 
-    let r1 = ChaosPreferenceSync.reconcileOnHandshake(localOn: true, localFixed: 7, state: st)
-    check(r1.on == true && r1.fixed == 7 && r1.pushToHelper == false, "daemon prefs win when prefsLoaded=true")
-
-    // Even if local UserDefaults differed, helper prefs.ini is authoritative when prefsLoaded=true
-    let r2 = ChaosPreferenceSync.reconcileOnHandshake(localOn: false, localFixed: 0, state: st)
-    check(r2.on == true && r2.fixed == 7 && r2.pushToHelper == false, "adopt daemon prefs.ini")
-
-    // When helper has no prefs.ini yet (prefs=0) and local has chaos enabled -> push local to helper
-    var stFresh = HelperState()
+    // 2. Connecting to an older v2.0.0 daemon carrying legacy prefs/chaos/fixed fields must gracefully ignore them
+    //    and mark isDaemonOutdated=true for 1-click upgrade
+    var stOld = HelperState()
     _ = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=0\tchaos=0\tfixed=0",
-        into: &stFresh
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\tchaos=1\tfixed=7",
+        into: &stOld
     )
-    let r3 = ChaosPreferenceSync.reconcileOnHandshake(localOn: true, localFixed: 3, state: stFresh)
-    check(r3.on == true && r3.fixed == 3 && r3.pushToHelper == true, "migrate local UserDefaults when prefs=0")
+    check(stOld.phase == .ready && stOld.helperVersion == "2.0.0" && stOld.isDaemonOutdated, "old v2.0.0 daemon detected as outdated")
 
-    print("  [OK] READY key-value parsing & ChaosPreferenceSync reconciliation")
+    print("  [OK] READY key-value parsing & backward-compatible outdated daemon detection")
 }
 
 func testStatusFormatterMatrix() {
@@ -136,8 +128,6 @@ func testStatusFormatterMatrix() {
 
     // Single Retail verified + rpatch=1 (12.0) -> green
     st.retailPatchState = 1
-    st.expValue = 11
-    st.chaosOn = false
     let dROk = StatusFormatter.format(st)
     check(dROk.tone == .green && dROk.trayMode == .active && dROk.text.contains("12.0"), "retail 12.0 green")
 
@@ -419,8 +409,8 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\t",
-                "chaos=1\tfixed=5\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\texp=11\tchaos=1\tfixed=5\tenabled=1\tgear=fast\trpatch=0\n",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.1.1\t",
+                "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
             for ch in chunks {
@@ -433,7 +423,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.chaosOn && st.chaosFixed == 5 { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.1.1" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -452,7 +442,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with chaos=1 fixed=5")
+    check(sawReady, "fragmented READY parsed with ver=2.1.1")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
@@ -466,7 +456,7 @@ func testHelperClientSecurityAndEofFraming() {
 struct SwiftTestRunner {
     static func main() {
         print("=== Running Swift Unit Tests ===")
-        testReadyAndPreferenceReconciliation()
+        testReadyAndUpgradeDetection()
         testStatusFormatterMatrix()
         testClientDisambiguation()
         testDaemonScriptsSyntaxAndLockInvariant()
