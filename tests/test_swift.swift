@@ -13,14 +13,14 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.1.1 READY parses cleanly
+    // 1. Slim v2.1.2 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.1.1\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.1.2\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.1.1" && !st.isDaemonOutdated, "current v2.1.1 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.1.2" && !st.isDaemonOutdated, "current v2.1.2 metadata")
 
     // 2. Connecting to an older v2.0.0 daemon carrying legacy prefs/chaos/fixed fields must gracefully ignore them
     //    and mark isDaemonOutdated=true for 1-click upgrade
@@ -202,6 +202,8 @@ func testTransactionalUpgradeAndRollback() {
     let stateFile = root + "/service.state"
     let bootoutLog = root + "/bootout.log"
     let failNewFlag = root + "/fail_new_bootstrap"
+    let failRbBinFlag = root + "/fail_rb_bin"
+    let failRbPlistFlag = root + "/fail_rb_plist"
 
     try! fm.createDirectory(atPath: mockBin, withIntermediateDirectories: true)
     try! fm.createDirectory(atPath: dstDir, withIntermediateDirectories: true)
@@ -212,12 +214,22 @@ func testTransactionalUpgradeAndRollback() {
         chmod(path, 0o755)
     }
 
-    // Mock privileged/system tools (keep real shasum, base64, awk, cp, mv!)
+    // Mock privileged/system tools (keep real shasum, base64, awk, cp!)
     writeExec("chown", "#!/bin/sh\nexit 0\n")
     writeExec("codesign", "#!/bin/sh\nexit 0\n")
     writeExec("pgrep", "#!/bin/sh\nexit 1\n")
     writeExec("pkill", "#!/bin/sh\nexit 0\n")
     writeExec("plutil", "#!/bin/sh\ngrep -q '<plist' \"$2\"\n")
+    writeExec("mv", """
+    #!/bin/sh
+    if [ -f "\(failRbBinFlag)" ] && [ "$2" = "\(dstBin).bak" ]; then
+      exit 1
+    fi
+    if [ -f "\(failRbPlistFlag)" ] && [ "$2" = "\(dstPlist).bak" ]; then
+      exit 1
+    fi
+    exec /bin/mv "$@"
+    """)
     writeExec("launchctl", """
     #!/bin/sh
     sub="$1"
@@ -316,6 +328,33 @@ func testTransactionalUpgradeAndRollback() {
     check(!fm.fileExists(atPath: maintLock), "Case 6 maintLock released")
     check(err3.contains("已自动回滚并恢复旧版服务"), "Case 6 rollback message: \(err3)")
 
+    // Case 6b: Partial rollback — bootstrap fails AND restoring old binary fails -> MUST NOT bootstrap hybrid or claim full recovery!
+    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+    try! "1".write(toFile: failRbBinFlag, atomically: true, encoding: .utf8)
+    let (rc6b, err6b) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    try? fm.removeItem(atPath: failRbBinFlag)
+    check(rc6b != 0, "Case 6b partial rollback (bin fail) must exit non-zero")
+    check(!fm.fileExists(atPath: stateFile), "Case 6b MUST NOT bootstrap mismatched NEW bin + OLD plist")
+    check((try? String(contentsOfFile: dstPlist)) == newPlistContent, "Case 6b stopped before overwriting plist on bin restore failure")
+    check(err6b.contains("未能完整还原") && !err6b.contains("已自动回滚并恢复旧版服务") && !err6b.contains("已还原旧版文件"),
+          "Case 6b honest partial-rollback error: \(err6b)")
+    check(!fm.fileExists(atPath: maintLock), "Case 6b maintLock released")
+
+    // Case 6c: Partial rollback — bootstrap fails, bin restores OK, restoring old plist fails -> MUST NOT bootstrap hybrid!
+    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+    try! "1".write(toFile: failRbPlistFlag, atomically: true, encoding: .utf8)
+    let (rc6c, err6c) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    try? fm.removeItem(atPath: failRbPlistFlag)
+    check(rc6c != 0, "Case 6c partial rollback (plist fail) must exit non-zero")
+    check(!fm.fileExists(atPath: stateFile), "Case 6c MUST NOT bootstrap mismatched OLD bin + NEW plist")
+    check(err6c.contains("未能完整还原") && !err6c.contains("已自动回滚并恢复旧版服务"),
+          "Case 6c honest partial-rollback error: \(err6c)")
+    check(!fm.fileExists(atPath: maintLock), "Case 6c maintLock released")
+
     // Case 7: Fresh install (no old files) bootstrap failure -> cleans up half-installed files
     try? fm.removeItem(atPath: dstBin)
     try? fm.removeItem(atPath: dstPlist)
@@ -409,7 +448,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.1.1\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.1.2\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -423,7 +462,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.1.1" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.1.2" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -442,7 +481,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.1.1")
+    check(sawReady, "fragmented READY parsed with ver=2.1.2")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")

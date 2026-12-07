@@ -126,16 +126,22 @@ enum DaemonManager {
         rollback_and_fail() { \
             rm -f \(qStagedBin) \(qStagedPlist); \
             if [ "$had_old" -eq 1 ]; then \
-                mv -f \(qBakBin) \(qDstBin) 2>/dev/null || true; \
-                mv -f \(qBakPlist) \(qPlist) 2>/dev/null || true; \
-                if launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
-                    echo "新版后台启动失败，已自动回滚并恢复旧版服务" >&2; \
+                if [ -f \(qBakBin) ] && [ -f \(qBakPlist) ] && mv -f \(qBakBin) \(qDstBin) 2>/dev/null && mv -f \(qBakPlist) \(qPlist) 2>/dev/null; then \
+                    if launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
+                        echo "新版后台启动失败，已自动回滚并恢复旧版服务" >&2; \
+                    else \
+                        echo "新版后台启动失败，已还原旧版文件但未能自动拉起旧服务" >&2; \
+                    fi; \
                 else \
-                    echo "新版后台启动失败，已还原旧版文件但未能自动拉起旧服务" >&2; \
+                    echo "新版后台启动失败，且旧版文件未能完整还原，请点击「重装免密服务」或卸载后重装" >&2; \
                 fi; \
             else \
                 rm -f \(qDstBin) \(qPlist); \
-                echo "后台服务启动失败，已清理未完成的安装文件" >&2; \
+                if [ -e \(qDstBin) ] || [ -e \(qPlist) ]; then \
+                    echo "后台服务启动失败，且部分安装文件未能清理，请手动检查或点击卸载" >&2; \
+                else \
+                    echo "后台服务启动失败，已清理未完成的安装文件" >&2; \
+                fi; \
             fi; \
             exit 1; \
         }; \
