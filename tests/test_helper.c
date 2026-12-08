@@ -356,6 +356,17 @@ static void test_offset_cache(const char *tmpdir) {
     printf("  [OK] atomic offset cache + 64-entry capacity eviction\n");
 }
 
+static void wait_lockfile_ready(const char *pid_path, pid_t child) {
+    struct stat st;
+    for (int i = 0; i < 300; i++) {
+        int wst = 0;
+        assert(waitpid(child, &wst, WNOHANG) == 0);
+        if (stat(pid_path, &st) == 0 && st.st_size > 0) return;
+        usleep(10000);
+    }
+    assert(!"timed out waiting for child helper to acquire lockfile");
+}
+
 static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) {
     assert(cnwow_is_helper_exe_path("/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"));
     assert(cnwow_is_helper_exe_path("/Applications/CN-WoW Patcher.app/Contents/Helpers/cnwow-helper"));
@@ -381,8 +392,12 @@ static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) 
         pid_t victim = fork();
         assert(victim >= 0);
         if (victim == 0) { execl("/bin/sleep", "sleep", "30", (char *)NULL); _exit(127); }
-        usleep(100000);
         uint64_t vst = 0;
+        char vexe[512] = {0};
+        for (int i = 0; i < 200; i++) {
+            if (cnwow_query_proc_info(victim, &vst, NULL, vexe, sizeof(vexe)) && strstr(vexe, "/sleep") != NULL) break;
+            usleep(10000);
+        }
         assert(cnwow_query_proc_info(victim, &vst, NULL, NULL, 0));
         assert(!cnwow_is_verified_helper_pid(victim, vst, my_uid));
 
@@ -436,7 +451,7 @@ static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) 
         pid_t child = fork();
         assert(child >= 0);
         if (child == 0) { execl(fake_helper_bin, "cnwow-helper", "--wrong-start", pid_path, (char *)NULL); _exit(127); }
-        usleep(150000);
+        wait_lockfile_ready(pid_path, child);
         assert(cnwow_acquire_instance_lock(pid_path, my_uid) < 0);
         int st = 0;
         assert(waitpid(child, &st, WNOHANG) == 0 && kill(child, 0) == 0);
@@ -449,7 +464,7 @@ static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) 
         pid_t child = fork();
         assert(child >= 0);
         if (child == 0) { execl(fake_helper_bin, "cnwow-helper", "--real-lock", pid_path, (char *)NULL); _exit(127); }
-        usleep(150000);
+        wait_lockfile_ready(pid_path, child);
         struct stat st_b, st_a;
         assert(stat(pid_path, &st_b) == 0);
         int fd = cnwow_acquire_instance_lock(pid_path, my_uid);
