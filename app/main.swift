@@ -100,6 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusMenuHideDockItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
     private var statusMenuUninstallItem: NSMenuItem!
+    private var statusMenuDiskPermItem: NSMenuItem!
     private var statusMenuQuitItem: NSMenuItem!
 
     private let dotSIP = StatusDotView()
@@ -119,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let swEnable = NSSwitch()
 
     private let lblHint = NSTextField(labelWithString: "")
+    private let btnDiskPerm = NSButton(title: "打开权限设置", target: nil, action: nil)
     private let btnLog = NSButton(title: "日志", target: nil, action: nil)
     private let btnDaemon = NSButton(title: "免密服务", target: nil, action: nil)
 
@@ -317,6 +319,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblHint.frame = NSRect(x: 26, y: 58, width: W - 52, height: 20)
         root.addSubview(lblHint)
 
+        btnDiskPerm.bezelStyle = .rounded
+        btnDiskPerm.controlSize = .small
+        btnDiskPerm.font = NSFont.systemFont(ofSize: 11.5)
+        btnDiskPerm.target = self
+        btnDiskPerm.action = #selector(onOpenFullDiskAccess)
+        btnDiskPerm.frame = NSRect(x: W - 122, y: 55, width: 98, height: 24)
+        btnDiskPerm.isHidden = true
+        root.addSubview(btnDiskPerm)
+
         let footerLbl = NSTextField(labelWithString: "纯内存生效 · 不修改暴雪客户端文件")
         footerLbl.font = NSFont.systemFont(ofSize: 12)
         footerLbl.textColor = .textMuted
@@ -386,6 +397,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusMenuUninstallItem.target = self
         statusMenuUninstallItem.isHidden = true
         menu.addItem(statusMenuUninstallItem)
+
+        statusMenuDiskPermItem = NSMenuItem(title: "打开完全磁盘访问权限设置…", action: #selector(onOpenFullDiskAccess), keyEquivalent: "")
+        statusMenuDiskPermItem.target = self
+        statusMenuDiskPermItem.isHidden = true
+        menu.addItem(statusMenuDiskPermItem)
 
         menu.addItem(.separator())
         statusMenuQuitItem = NSMenuItem(title: "彻底退出", action: #selector(onQuitApp), keyEquivalent: "q")
@@ -490,6 +506,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblBnet.stringValue = bnet ? "战网：运行中" : "战网：未运行"
 
         dotStatus.color = .dotOrange
+        btnDiskPerm.isHidden = true
+        statusMenuDiskPermItem?.isHidden = true
+        lblHint.frame = NSRect(x: 26, y: 58, width: (mainWindow.contentView?.bounds.width ?? 480) - 52, height: 20)
         lblHint.stringValue = bnet
             ? "授权启动或安装免密服务后，从战网启动游戏即可自动生效"
             : "启动后台服务后点击上方「打开战网」，从战网正常进入游戏"
@@ -556,7 +575,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
         lblBnet.stringValue = st.bnetRunning ? "战网：运行中" : "战网：未运行"
-        if !st.enabled {
+        let contentW = mainWindow.contentView?.bounds.width ?? 480
+        let showPermGuide = st.hasPermDenied
+        btnDiskPerm.isHidden = !showPermGuide
+        statusMenuDiskPermItem?.isHidden = !showPermGuide
+        lblHint.frame = NSRect(x: 26, y: 58, width: showPermGuide ? (contentW - 156) : (contentW - 52), height: 20)
+        if showPermGuide {
+            lblHint.stringValue = st.daemonMode
+                ? "请勾选 com.cnwow.patcher.helper 放行外置盘，再重启游戏"
+                : "请勾选 cnwow-helper（或安装免密服务）放行外置盘，再重启游戏"
+            lblHint.textColor = .dotOrange
+        } else if !st.enabled {
             lblHint.stringValue = "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效"
             lblHint.textColor = .textMuted
         } else if st.bnetRunning {
@@ -633,6 +662,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             btnDaemon.title = "安装免密服务"
             statusMenuDaemonItem?.title = "安装免密后台服务（下次免输密码）"
             statusMenuUninstallItem?.isHidden = true
+        }
+    }
+
+    @objc private func onOpenFullDiskAccess() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+            let helperName = latestState.daemonMode ? "com.cnwow.patcher.helper" : "cnwow-helper"
+            let helperPath = latestState.daemonMode ? kPrivilegedHelperPath : bundledHelperPath
+            appendLog("[提示] 已打开「完全磁盘访问权限」，请勾选 \(helperName)（如未出现，点 + 并按 Cmd+Shift+G 添加 \(helperPath)）")
         }
     }
 

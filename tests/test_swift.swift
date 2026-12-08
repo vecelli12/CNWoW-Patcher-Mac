@@ -13,22 +13,22 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.2.4 READY parses cleanly
+    // 1. Slim v2.2.5 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.4\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.5\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.2.4" && !st.isDaemonOutdated, "current v2.2.4 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.2.5" && !st.isDaemonOutdated, "current v2.2.5 metadata")
 
-    // 2. Connecting to an older v2.2.3, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
-    var stPrev223 = HelperState()
+    // 2. Connecting to an older v2.2.4, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev224 = HelperState()
     _ = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.3\tenabled=1",
-        into: &stPrev223
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.4\tenabled=1",
+        into: &stPrev224
     )
-    check(stPrev223.phase == .ready && stPrev223.helperVersion == "2.2.3" && stPrev223.isDaemonOutdated, "old v2.2.3 daemon detected as outdated")
+    check(stPrev224.phase == .ready && stPrev224.helperVersion == "2.2.4" && stPrev224.isDaemonOutdated, "old v2.2.4 daemon detected as outdated")
 
     var stPrev = HelperState()
     _ = HelperClient.parseProtocolLine(
@@ -118,11 +118,26 @@ func testStatusFormatterMatrix() {
     check(dMix2.tone == .green && dMix2.trayMode == .active, "dual mix active+non_cn green")
     check(dMix2.text == "无限服：已验证 · 正式服：外服跳过", "got: \(dMix2.text)")
 
+    // Dual-box: Forever active + Retail perm_denied -> orange exact split + hasPermDenied=true
+    st.uncensorState = "perm_denied"
+    st.retailState = "perm_denied"
+    let dMixPerm = StatusFormatter.format(st)
+    check(st.hasPermDenied && dMixPerm.tone == .orange && dMixPerm.text == "无限服：已验证 · 正式服：磁盘权限受限", "got: \(dMixPerm.text)")
+
+    // Single Forever perm_denied -> orange explicit Full Disk Access hint
+    var stPerm = st
+    stPerm.hasForever = true
+    stPerm.hasRetail = false
+    stPerm.foreverState = "perm_denied"
+    stPerm.retailState = "idle"
+    let dPerm = StatusFormatter.format(stPerm)
+    check(stPerm.hasPermDenied && dPerm.tone == .orange && dPerm.text.contains("完全磁盘访问权限"), "single perm_denied: \(dPerm.text)")
+
     // Dual-box: Forever active + Retail region_unknown -> orange exact split
     st.uncensorState = "region_unknown"
     st.retailState = "region_unknown"
     let dMix3 = StatusFormatter.format(st)
-    check(dMix3.tone == .orange && dMix3.text == "无限服：已验证 · 正式服：区服未知", "got: \(dMix3.text)")
+    check(!st.hasPermDenied && dMix3.tone == .orange && dMix3.text == "无限服：已验证 · 正式服：区服未知", "got: \(dMix3.text)")
 
     // Dual-box: Forever active + Retail failed -> red exact split
     st.uncensorState = "failed"
@@ -317,13 +332,14 @@ func testTransactionalUpgradeAndRollback() {
     check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 1 old bin preserved")
     check((try? String(contentsOfFile: stateFile)) == oldPlistContent, "Case 1 old service still running")
     check(!fm.fileExists(atPath: maintLock), "Case 1 maintLock released via trap")
-    check(err1.contains("原服务未受影响"), "Case 1 clear stderr: \(err1)")
+    check(err1.contains("原服务未受影响") && err1.contains("应用程序"), "Case 1 clear stderr: \(err1)")
 
-    // Case 2: Tampered helper binary (SHA-256 mismatch) -> aborts BEFORE bootout!
+    // Case 2: Tampered helper binary (SHA-256 mismatch) -> aborts BEFORE bootout with --deep guidance!
     try! "TAMPERED_BIN".write(toFile: srcBin, atomically: true, encoding: .utf8)
     try? fm.removeItem(atPath: bootoutLog)
-    let (rcTamper, _) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    let (rcTamper, errTamper) = runShellWithMockPath(sGood, mockBinDir: mockBin)
     check(rcTamper != 0, "Case 2 tampered helper must exit non-zero")
+    check(errTamper.contains("SHA-256") && errTamper.contains("--deep") && errTamper.contains("原服务未受影响"), "Case 2 clear SHA-256 stderr: \(errTamper)")
     check(!fm.fileExists(atPath: bootoutLog), "Case 2 MUST NOT stop old service when SHA-256 mismatches")
     check(!fm.fileExists(atPath: dstBin + ".new"), "Case 2 staged tampered .new cleaned")
     check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 2 old bin untouched")
@@ -430,6 +446,9 @@ func testDaemonScriptsSyntaxAndLockInvariant() {
     check(!inst.contains("cnwow-patcher.pid"), "install must NEVER touch /var/run/cnwow-patcher.pid")
     check(!inst.contains("/tmp/fake.plist"), "install must not stage plist in /tmp")
     check(!uninst.contains("/tmp/cnwow-patcher"), "zero legacy /tmp references in uninstall")
+    check(inst.contains("pkill -9 -u 0 -x com.cnwow.patcher.helper"), "install stop snippet has SIGKILL fallback for legacy helpers")
+    let plistXML = DaemonManager.makeLaunchDaemonPlistXML()
+    check(plistXML.contains("AssociatedBundleIdentifiers") && plistXML.contains("com.cnwow.patcher.mac"), "LaunchDaemon plist declares AssociatedBundleIdentifiers")
 
     for (name, script) in [("uninstall", uninst), ("install", inst)] {
         let p = Process()
@@ -487,7 +506,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.2.4\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.2.5\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -501,7 +520,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.2.4" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.2.5" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -520,7 +539,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.2.4")
+    check(sawReady, "fragmented READY parsed with ver=2.2.5")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")

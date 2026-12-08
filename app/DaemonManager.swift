@@ -14,7 +14,7 @@ enum DaemonManager {
         return """
         launchctl bootout \(qLabel) 2>/dev/null || true; \
         i=0; \
-        while [ $i -lt 20 ]; do \
+        while [ $i -lt 30 ]; do \
             if ! launchctl print \(qLabel) >/dev/null 2>&1 \
                 && ! pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
                 && ! pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then break; fi; \
@@ -22,6 +22,10 @@ enum DaemonManager {
                 launchctl bootout \(qLabel) 2>/dev/null || true; \
                 pkill -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
                 pkill -u 0 -x cnwow-helper 2>/dev/null || true; \
+            elif [ $i -eq 12 ]; then \
+                launchctl bootout \(qLabel) 2>/dev/null || true; \
+                pkill -9 -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
+                pkill -9 -u 0 -x cnwow-helper 2>/dev/null || true; \
             fi; \
             sleep 0.1; \
             i=$((i + 1)); \
@@ -102,9 +106,24 @@ enum DaemonManager {
         mkdir -p \(qDstDir); \
         rm -f \(qStagedBin) \(qStagedPlist); \
         cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist); }; \
-        if ! (cp \(qSrcBin) \(qStagedBin) && chown root:wheel \(qStagedBin) && chmod 755 \(qStagedBin) && [ -n \(qSha) ] && [ "$(shasum -a 256 \(qStagedBin) | awk '{print $1}')" = \(qSha) ] && codesign --verify --strict \(qStagedBin) >/dev/null 2>&1 && printf '%s' \(qPlistB64) | base64 -d > \(qStagedPlist) && chown root:wheel \(qStagedPlist) && chmod 644 \(qStagedPlist) && plutil -lint \(qStagedPlist) >/dev/null 2>&1); then \
+        if ! (cp \(qSrcBin) \(qStagedBin) && chown root:wheel \(qStagedBin) && chmod 755 \(qStagedBin)); then \
             cleanup_staged; \
-            echo "新版后台文件准备或来源校验失败，已中止（原服务未受影响）" >&2; \
+            echo "复制新版后台组件失败（请先将 CN-WoW Patcher.app 拖入「应用程序」文件夹，勿在下载/桌面目录直接运行；原服务未受影响）" >&2; \
+            exit 1; \
+        fi; \
+        if [ -z \(qSha) ] || [ "$(shasum -a 256 \(qStagedBin) | awk '{print $1}')" != \(qSha) ]; then \
+            cleanup_staged; \
+            echo "后台组件 SHA-256 校验不匹配（若曾执行过带 --deep 的 codesign 放行命令，请重新解压覆盖 .app 后仅运行不带 --deep 的放行命令；原服务未受影响）" >&2; \
+            exit 1; \
+        fi; \
+        if ! codesign --verify --strict \(qStagedBin) >/dev/null 2>&1; then \
+            cleanup_staged; \
+            echo "后台组件代码签名校验失败，请重新下载官方安装包（原服务未受影响）" >&2; \
+            exit 1; \
+        fi; \
+        if ! (printf '%s' \(qPlistB64) | base64 -d > \(qStagedPlist) && chown root:wheel \(qStagedPlist) && chmod 644 \(qStagedPlist) && plutil -lint \(qStagedPlist) >/dev/null 2>&1); then \
+            cleanup_staged; \
+            echo "后台服务配置生成校验失败，已中止（原服务未受影响）" >&2; \
             exit 1; \
         fi; \
         had_old=0; \
@@ -171,6 +190,10 @@ enum DaemonManager {
             <true/>
             <key>ProcessType</key>
             <string>Interactive</string>
+            <key>AssociatedBundleIdentifiers</key>
+            <array>
+                <string>com.cnwow.patcher.mac</string>
+            </array>
         </dict>
         </plist>
         """
@@ -213,8 +236,11 @@ enum DaemonManager {
         let qSha    = shellSingleQuote(expectedSHA256)
         let qErrLog = shellSingleQuote(errLogPath)
         let cmd = """
-        if [ -z \(qSha) ] || [ "$(shasum -a 256 \(qBin) | awk '{print $1}')" != \(qSha) ] || ! codesign --verify --strict \(qBin) >/dev/null 2>&1; then \
-            echo "核心服务组件摘要或签名校验失败，已拒绝启动" >&2; exit 1; \
+        if [ -z \(qSha) ] || [ "$(shasum -a 256 \(qBin) | awk '{print $1}')" != \(qSha) ]; then \
+            echo "核心服务组件 SHA-256 校验不匹配（若曾执行过带 --deep 的 codesign 命令，请重新解压覆盖 .app 后运行不带 --deep 的放行命令）" >&2; exit 1; \
+        fi; \
+        if ! codesign --verify --strict \(qBin) >/dev/null 2>&1; then \
+            echo "核心服务组件签名校验失败，已拒绝启动" >&2; exit 1; \
         fi; \
         \(qBin) --uid \(uid) --parent-pid \(pid) >\(qErrLog) 2>&1 &
         """

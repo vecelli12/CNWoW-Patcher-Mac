@@ -20,7 +20,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.2.4"
+#define HELPER_VER        "2.2.5"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -48,9 +48,10 @@
 #define RETAIL_CONFIRM_DELAY_MS    1500ULL  /* Post-full-match confirmation delay */
 
 typedef enum {
-    REGION_UNKNOWN = 0,
-    REGION_CN      = 1,
-    REGION_NON_CN  = 2,
+    REGION_UNKNOWN     = 0,
+    REGION_CN          = 1,
+    REGION_NON_CN      = 2,
+    REGION_PERM_DENIED = 3,
 } cnwow_region_t;
 
 typedef struct {
@@ -82,7 +83,8 @@ typedef struct {
     bool need_restart;
     bool paused_launch;         /* launched while anti-censorship was paused */
     bool non_cn_skipped;        /* portal != CN: non-CN servers are uncensored & unblocked natively */
-    bool region_unknown;        /* Config.wtf missing/unreadable or no valid portal: fail-closed skip */
+    bool region_unknown;        /* Config.wtf missing or no valid portal: fail-closed skip */
+    bool region_perm_denied;    /* Config.wtf unreadable due to EPERM/EACCES (macOS TCC on external/protected dir) */
     bool unsupported_flavor_skipped; /* flavor not in supported allowlist (Retail / Forever only) */
     /* Retail locale patching (CN servers only, fixed target 12.0 Midnight) */
     uint64_t launch_ms;
@@ -256,6 +258,7 @@ typedef struct {
     bool any_failed;
     bool any_paused;
     bool any_non_cn;
+    bool any_perm_denied;
     bool any_region_unknown;
 } state_bucket_t;
 
@@ -271,6 +274,7 @@ static void accumulate_proc_state(state_bucket_t *b, const tracked_proc_t *p) {
     if (p->unsupported_flavor_skipped) return;
     b->present = true;
     if (p->non_cn_skipped) b->any_non_cn = true;
+    else if (p->region_perm_denied) b->any_perm_denied = true;
     else if (p->region_unknown) b->any_region_unknown = true;
     else if (p->paused_launch) b->any_paused = true;
     else if (p->calibrating) b->any_calibrating = true;
@@ -296,6 +300,7 @@ static const char *resolve_bucket_state(const state_bucket_t *b, bool is_global)
     if (b->any_failed) return "failed";
     if (b->any_need_restart) return "need_restart";
     if (b->any_locked) return "locked";
+    if (b->any_perm_denied) return "perm_denied";
     if (b->any_region_unknown) return "region_unknown";
     if (b->any_verified && b->any_paused) return "partial";
     if (b->any_verified) return "active";
@@ -322,7 +327,8 @@ static void build_state_line_locked(char *buf, size_t cap) {
             accumulate_proc_state(&forever_b, &g_procs[i]);
         } else if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL) {
             accumulate_proc_state(&retail_b, &g_procs[i]);
-            if (!g_procs[i].non_cn_skipped && !g_procs[i].region_unknown && !g_procs[i].paused_launch) {
+            if (!g_procs[i].non_cn_skipped && !g_procs[i].region_perm_denied &&
+                !g_procs[i].region_unknown && !g_procs[i].paused_launch) {
                 if (g_procs[i].retail_patched) any_retail_patched = true;
                 if (g_procs[i].retail_gave_up) any_retail_gave_up = true;
                 if (g_procs[i].retail_write_failed) any_retail_write_failed = true;
@@ -503,11 +509,56 @@ static void load_offsets(void) {
 static cnwow_region_t classify_region(const char *exec_path, char *out_portal, size_t cap) {
     if (out_portal && cap > 0) out_portal[0] = '\0';
     char portal[64] = {0};
-    if (!cnwow_read_wtf_value(exec_path, "portal", portal, sizeof(portal)) || portal[0] == '\0') {
+    cnwow_wtf_status_t st = cnwow_read_wtf_value_ex(exec_path, "portal", portal, sizeof(portal));
+    if (st == CNWOW_WTF_PERM_DENIED) {
+        return REGION_PERM_DENIED;
+    }
+    if (st != CNWOW_WTF_OK || portal[0] == '\0') {
         return REGION_UNKNOWN;
     }
     if (out_portal && cap > 0) snprintf(out_portal, cap, "%s", portal);
     return (strcasecmp(portal, "CN") == 0) ? REGION_CN : REGION_NON_CN;
+}
+
+static void emit_perm_denied_log(pid_t pid, cnwow_flavor_t flavor) {
+    if (g_daemon_mode) {
+        emit_log("PID %d [%s]: 读取 Config.wtf 被 macOS 权限拦截（外置硬盘或受保护目录），请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 com.cnwow.patcher.helper 后重启游戏",
+                 pid, cnwow_flavor_name(flavor));
+    } else {
+        emit_log("PID %d [%s]: 读取 Config.wtf 被 macOS 权限拦截（外置硬盘或受保护目录），请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中放行 cnwow-helper（或安装免密服务后勾选 com.cnwow.patcher.helper）并重启游戏",
+                 pid, cnwow_flavor_name(flavor));
+    }
+}
+
+static bool inspect_wow_binary_with_fallback(
+    pid_t pid,
+    const char *path,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    if (cnwow_inspect_binary_ex(path, scan_strings, out, err, errcap)) {
+        return true;
+    }
+    /* Fallback: if disk fopen() failed (e.g., EPERM on external SSD / protected folder),
+     * read the arm64 Mach-O header & __cstring directly from the running process's memory. */
+    mach_port_t task = MACH_PORT_NULL;
+    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        return false;
+    }
+    uint64_t base = 0;
+    char method[32] = {0};
+    for (int i = 0; i < 300 && helper_is_running(); i++) {
+        if (cnwow_get_main_base(task, &base, method, sizeof(method)) && base != 0) break;
+        usleep(10000);
+    }
+    bool ok = false;
+    if (base != 0) {
+        ok = cnwow_inspect_binary_from_task(task, base, path, scan_strings, out, err, errcap);
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return ok;
 }
 
 /* ---- Per-PID Anti-Censorship Worker Thread ---- */
@@ -574,8 +625,8 @@ static void *uncensor_worker(void *arg) {
 
     cnwow_binary_info_t bin;
     char err[256] = {0};
-    /* Fast header-only parse first (skips 4MB __cstring read on cached launches) */
-    if (!cnwow_inspect_binary_ex(path, false, &bin, err, sizeof(err))) {
+    /* Fast header-only parse first (skips 4MB __cstring read on cached launches; falls back to VM on EPERM) */
+    if (!inspect_wow_binary_with_fallback(pid, path, false, &bin, err, sizeof(err))) {
         emit_log("PID %d 二进制解析失败: %s", pid, err);
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
@@ -596,7 +647,10 @@ static void *uncensor_worker(void *arg) {
 
     if (!cached) {
         /* Full parse including __cstring scan for overrideArchive calibration */
-        cnwow_inspect_binary_ex(path, true, &bin, err, sizeof(err));
+        cnwow_binary_info_t full_bin;
+        if (inspect_wow_binary_with_fallback(pid, path, true, &full_bin, err, sizeof(err))) {
+            bin = full_bin;
+        }
 
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
@@ -740,6 +794,7 @@ static void *watch_thread(void *arg) {
         tp->pin_started = true;
         tp->pin_done = false;
         tp->non_cn_skipped = (boot_reg[i] == REGION_NON_CN);
+        tp->region_perm_denied = (boot_reg[i] == REGION_PERM_DENIED);
         tp->region_unknown = (boot_reg[i] == REGION_UNKNOWN);
         tp->need_restart   = (boot_reg[i] == REGION_CN);
         if (tp->need_restart) boot_need_restart_cnt++;
@@ -758,6 +813,8 @@ static void *watch_thread(void *arg) {
         if (!boot_supported[i]) {
             emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
                      boot_procs[i].pid, cnwow_flavor_name(boot_procs[i].flavor));
+        } else if (boot_reg[i] == REGION_PERM_DENIED) {
+            emit_perm_denied_log(boot_procs[i].pid, boot_procs[i].flavor);
         }
     }
     if (boot_need_restart_cnt > 0) {
@@ -880,6 +937,7 @@ static void *watch_thread(void *arg) {
                 continue;
             }
             tp->non_cn_skipped = (gates[k].region == REGION_NON_CN);
+            tp->region_perm_denied = (gates[k].region == REGION_PERM_DENIED);
             tp->region_unknown = (gates[k].region == REGION_UNKNOWN);
             tp->launch_ms = now_ms;
             tp->last_retail_scan_ms = 0;
@@ -932,6 +990,8 @@ static void *watch_thread(void *arg) {
             } else if (gates[k].region == REGION_NON_CN) {
                 emit_log("PID %d [%s]: 区域为 %s（非国服），已全部跳过",
                          cur[i].pid, cnwow_flavor_name(cur[i].flavor), gates[k].portal);
+            } else if (gates[k].region == REGION_PERM_DENIED) {
+                emit_perm_denied_log(cur[i].pid, cur[i].flavor);
             } else if (gates[k].region == REGION_UNKNOWN) {
                 emit_log("PID %d [%s]: 未检测到 Config.wtf 区服配置，已安全跳过（登录一次国服后重启游戏生效）",
                          cur[i].pid, cnwow_flavor_name(cur[i].flavor));
@@ -1199,6 +1259,7 @@ static void *retail_thread(void *arg) {
                 if (g_procs[i].flavor != CNWOW_FLAVOR_RETAIL ||
                     g_procs[i].paused_launch ||
                     g_procs[i].non_cn_skipped ||
+                    g_procs[i].region_perm_denied ||
                     g_procs[i].region_unknown ||
                     g_procs[i].retail_done ||
                     g_procs[i].retail_gave_up) {

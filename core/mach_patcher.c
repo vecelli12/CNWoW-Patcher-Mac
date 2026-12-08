@@ -70,12 +70,12 @@ cnwow_flavor_t cnwow_flavor_from_path(const char *path) {
         dir_start--;
     }
     size_t dlen = (size_t)(dir_end - dir_start);
-    if (dlen == 9  && memcmp(dir_start, "_forever_", 9) == 0)        return CNWOW_FLAVOR_FOREVER;
-    if (dlen == 8  && memcmp(dir_start, "_retail_", 8) == 0)         return CNWOW_FLAVOR_RETAIL;
-    if (dlen == 13 && memcmp(dir_start, "_classic_era_", 13) == 0)   return CNWOW_FLAVOR_CLASSIC_ERA;
-    if (dlen == 15 && memcmp(dir_start, "_classic_titan_", 15) == 0) return CNWOW_FLAVOR_CLASSIC_TITAN;
-    if (dlen == 13 && memcmp(dir_start, "_anniversary_", 13) == 0)   return CNWOW_FLAVOR_ANNIVERSARY;
-    if (dlen == 9  && memcmp(dir_start, "_classic_", 9) == 0)        return CNWOW_FLAVOR_CLASSIC;
+    if (dlen == 9  && strncasecmp(dir_start, "_forever_", 9) == 0)        return CNWOW_FLAVOR_FOREVER;
+    if (dlen == 8  && strncasecmp(dir_start, "_retail_", 8) == 0)         return CNWOW_FLAVOR_RETAIL;
+    if (dlen == 13 && strncasecmp(dir_start, "_classic_era_", 13) == 0)   return CNWOW_FLAVOR_CLASSIC_ERA;
+    if (dlen == 15 && strncasecmp(dir_start, "_classic_titan_", 15) == 0) return CNWOW_FLAVOR_CLASSIC_TITAN;
+    if (dlen == 13 && strncasecmp(dir_start, "_anniversary_", 13) == 0)   return CNWOW_FLAVOR_ANNIVERSARY;
+    if (dlen == 9  && strncasecmp(dir_start, "_classic_", 9) == 0)        return CNWOW_FLAVOR_CLASSIC;
     return CNWOW_FLAVOR_OTHER;
 }
 
@@ -92,21 +92,24 @@ const char *cnwow_flavor_name(cnwow_flavor_t flavor) {
     }
 }
 
-bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap) {
-    if (!exec_path || !key || !key[0] || !out || cap == 0) return false;
+cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap) {
+    if (!exec_path || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
     out[0] = '\0';
 
     const char *app_marker = strstr(exec_path, "/World of Warcraft.app/");
-    if (!app_marker || app_marker == exec_path) return false;
+    if (!app_marker || app_marker == exec_path) return CNWOW_WTF_NOT_FOUND;
 
     size_t dir_len = (size_t)(app_marker - exec_path);
     char wtf_path[4096];
-    if (dir_len + 16 >= sizeof(wtf_path)) return false;
+    if (dir_len + 16 >= sizeof(wtf_path)) return CNWOW_WTF_NOT_FOUND;
     memcpy(wtf_path, exec_path, dir_len);
     snprintf(wtf_path + dir_len, sizeof(wtf_path) - dir_len, "/WTF/Config.wtf");
 
+    errno = 0;
     FILE *fp = fopen(wtf_path, "r");
-    if (!fp) return false;
+    if (!fp) {
+        return (errno == EPERM || errno == EACCES) ? CNWOW_WTF_PERM_DENIED : CNWOW_WTF_NOT_FOUND;
+    }
 
     size_t key_len = strlen(key);
     char line[512];
@@ -160,7 +163,11 @@ bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, siz
     }
 
     fclose(fp);
-    return found;
+    return found ? CNWOW_WTF_OK : CNWOW_WTF_NOT_FOUND;
+}
+
+bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap) {
+    return cnwow_read_wtf_value_ex(exec_path, key, out, cap) == CNWOW_WTF_OK;
 }
 
 static pthread_mutex_t g_kproc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -286,6 +293,102 @@ static bool find_bytes(const uint8_t *hay, size_t hay_len, const uint8_t *needle
     return false;
 }
 
+typedef struct {
+    uint64_t cstring_fileoff;
+    uint64_t cstring_vmaddr;
+    uint64_t cstring_size;
+} macho_cstring_info_t;
+
+static bool parse_macho_load_commands(
+    const struct mach_header_64 *mh,
+    const uint8_t *cmds,
+    cnwow_binary_info_t *out,
+    macho_cstring_info_t *cs_out,
+    char *errbuf,
+    size_t errcap
+) {
+    memset(cs_out, 0, sizeof(*cs_out));
+    bool have_text = false;
+    bool have_data = false;
+    uint64_t text_sect_vmaddr = 0;
+    uint64_t data_vmaddr = 0, data_vmsize = 0;
+    uint64_t dconst_vmaddr = 0, dconst_vmsize = 0;
+
+    size_t pos = 0;
+    for (uint32_t i = 0; i < mh->ncmds && pos + sizeof(struct load_command) <= mh->sizeofcmds; i++) {
+        const struct load_command *lc = (const struct load_command *)(cmds + pos);
+        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > mh->sizeofcmds) break;
+
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *uc = (const struct uuid_command *)lc;
+            const uint8_t *u = uc->uuid;
+            snprintf(out->uuid_str, sizeof(out->uuid_str),
+                     "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                     u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        } else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                out->text_vmaddr = seg->vmaddr;
+                out->text_vmsize = seg->vmsize;
+                have_text = true;
+                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+                uint32_t max_sects = (uint32_t)((lc->cmdsize - sizeof(*seg)) / sizeof(*sects));
+                uint32_t nsects = seg->nsects < max_sects ? seg->nsects : max_sects;
+                for (uint32_t s = 0; s < nsects; s++) {
+                    if (strncmp(sects[s].sectname, "__text", 16) == 0) {
+                        text_sect_vmaddr = sects[s].addr;
+                        out->text_sect_size = sects[s].size;
+                    } else if (strncmp(sects[s].sectname, "__cstring", 16) == 0) {
+                        cs_out->cstring_vmaddr = sects[s].addr;
+                        cs_out->cstring_fileoff = sects[s].offset;
+                        cs_out->cstring_size = sects[s].size;
+                    }
+                }
+            } else if (strncmp(seg->segname, "__DATA", 16) == 0) {
+                data_vmaddr = seg->vmaddr;
+                data_vmsize = seg->vmsize;
+                have_data = true;
+            } else if (strncmp(seg->segname, "__DATA_CONST", 16) == 0) {
+                dconst_vmaddr = seg->vmaddr;
+                dconst_vmsize = seg->vmsize;
+            }
+        }
+        pos += lc->cmdsize;
+    }
+
+    if (!have_text || !have_data || out->text_sect_size == 0 ||
+        text_sect_vmaddr < out->text_vmaddr || data_vmaddr < out->text_vmaddr) {
+        if (errbuf) snprintf(errbuf, errcap, "缺少 __TEXT / __text / __DATA 段信息");
+        return false;
+    }
+
+    out->text_sect_rva  = text_sect_vmaddr - out->text_vmaddr;
+    out->data_rva_start = data_vmaddr - out->text_vmaddr;
+    out->data_rva_end   = out->data_rva_start + data_vmsize;
+    if (dconst_vmsize > 0 && dconst_vmaddr >= out->text_vmaddr) {
+        out->data_const_start = dconst_vmaddr - out->text_vmaddr;
+        out->data_const_end   = out->data_const_start + dconst_vmsize;
+    }
+    return true;
+}
+
+static void find_override_archive_in_cstring(
+    const uint8_t *cbuf,
+    size_t cstring_size,
+    uint64_t cstring_rva,
+    cnwow_binary_info_t *out
+) {
+    const char full_sig[] = "overrideArchive\0Whether or not the client loads alternate data";
+    const char short_sig[] = "overrideArchive";
+    size_t match_off = 0;
+    if (find_bytes(cbuf, cstring_size, (const uint8_t *)full_sig, sizeof(full_sig) - 1, &match_off) ||
+        find_bytes(cbuf, cstring_size, (const uint8_t *)short_sig, sizeof(short_sig), &match_off)) {
+        out->override_str_rva = cstring_rva + match_off;
+        out->has_override_str = true;
+    }
+}
+
 bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_binary_info_t *out, char *errbuf, size_t errcap) {
     memset(out, 0, sizeof(*out));
     if (errbuf && errcap > 0) errbuf[0] = '\0';
@@ -379,7 +482,8 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
     }
 
     struct mach_header_64 mh;
-    if (fread(&mh, sizeof(mh), 1, fp) != 1 || mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64) {
+    if (fread(&mh, sizeof(mh), 1, fp) != 1 || mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 ||
+        mh.sizeofcmds == 0 || mh.sizeofcmds > 1024u * 1024u) {
         if (errbuf) snprintf(errbuf, errcap, "arm64 Mach-O Header 校验失败");
         fclose(fp);
         return false;
@@ -397,87 +501,23 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
         return false;
     }
 
-    bool have_text = false;
-    bool have_data = false;
-    uint64_t cstring_fileoff = 0;
-    uint64_t cstring_size = 0;
-    uint64_t cstring_vmaddr = 0;
-    uint64_t text_sect_vmaddr = 0;
-    uint64_t data_vmaddr = 0, data_vmsize = 0;
-    uint64_t dconst_vmaddr = 0, dconst_vmsize = 0;
-
-    size_t pos = 0;
-    for (uint32_t i = 0; i < mh.ncmds && pos + sizeof(struct load_command) <= mh.sizeofcmds; i++) {
-        const struct load_command *lc = (const struct load_command *)(cmds + pos);
-        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > mh.sizeofcmds) break;
-
-        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
-            const struct uuid_command *uc = (const struct uuid_command *)lc;
-            const uint8_t *u = uc->uuid;
-            snprintf(out->uuid_str, sizeof(out->uuid_str),
-                     "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-                     u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
-        } else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (strncmp(seg->segname, "__TEXT", 16) == 0) {
-                out->text_vmaddr = seg->vmaddr;
-                out->text_vmsize = seg->vmsize;
-                have_text = true;
-                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
-                uint32_t max_sects = (uint32_t)((lc->cmdsize - sizeof(*seg)) / sizeof(*sects));
-                uint32_t nsects = seg->nsects < max_sects ? seg->nsects : max_sects;
-                for (uint32_t s = 0; s < nsects; s++) {
-                    if (strncmp(sects[s].sectname, "__text", 16) == 0) {
-                        text_sect_vmaddr = sects[s].addr;
-                        out->text_sect_size = sects[s].size;
-                    } else if (strncmp(sects[s].sectname, "__cstring", 16) == 0) {
-                        cstring_vmaddr = sects[s].addr;
-                        cstring_fileoff = sects[s].offset;
-                        cstring_size = sects[s].size;
-                    }
-                }
-            } else if (strncmp(seg->segname, "__DATA", 16) == 0) {
-                data_vmaddr = seg->vmaddr;
-                data_vmsize = seg->vmsize;
-                have_data = true;
-            } else if (strncmp(seg->segname, "__DATA_CONST", 16) == 0) {
-                dconst_vmaddr = seg->vmaddr;
-                dconst_vmsize = seg->vmsize;
-            }
-        }
-        pos += lc->cmdsize;
-    }
+    macho_cstring_info_t cs;
+    bool parsed = parse_macho_load_commands(&mh, cmds, out, &cs, errbuf, errcap);
     free(cmds);
-
-    if (!have_text || !have_data || out->text_sect_size == 0) {
-        if (errbuf) snprintf(errbuf, errcap, "缺少 __TEXT / __text / __DATA 段信息");
+    if (!parsed) {
         fclose(fp);
         return false;
     }
 
-    out->text_sect_rva = text_sect_vmaddr - out->text_vmaddr;
-    out->data_rva_start = data_vmaddr - out->text_vmaddr;
-    out->data_rva_end   = out->data_rva_start + data_vmsize;
-    if (dconst_vmsize > 0) {
-        out->data_const_start = dconst_vmaddr - out->text_vmaddr;
-        out->data_const_end   = out->data_const_start + dconst_vmsize;
-    }
-
     /* Search __TEXT,__cstring for overrideArchive only when requested (skipped on cached launches) */
-    if (scan_strings && cstring_size > 0 && cstring_fileoff + cstring_size <= slice_size) {
-        uint8_t *cbuf = (uint8_t *)malloc((size_t)cstring_size);
+    if (scan_strings && cs.cstring_size > 0 && cs.cstring_size <= 32ULL * 1024ULL * 1024ULL &&
+        cs.cstring_vmaddr >= out->text_vmaddr && cs.cstring_fileoff + cs.cstring_size <= slice_size) {
+        uint8_t *cbuf = (uint8_t *)malloc((size_t)cs.cstring_size);
         if (cbuf) {
-            if (fseeko(fp, (off_t)(slice_off + cstring_fileoff), SEEK_SET) == 0 &&
-                fread(cbuf, 1, (size_t)cstring_size, fp) == (size_t)cstring_size) {
-                const char full_sig[] = "overrideArchive\0Whether or not the client loads alternate data";
-                const char short_sig[] = "overrideArchive";
-                size_t match_off = 0;
-                if (find_bytes(cbuf, (size_t)cstring_size, (const uint8_t *)full_sig, sizeof(full_sig) - 1, &match_off) ||
-                    find_bytes(cbuf, (size_t)cstring_size, (const uint8_t *)short_sig, sizeof(short_sig), &match_off)) {
-                    out->override_str_rva = (cstring_vmaddr - out->text_vmaddr) + match_off;
-                    out->has_override_str = true;
-                }
+            if (fseeko(fp, (off_t)(slice_off + cs.cstring_fileoff), SEEK_SET) == 0 &&
+                fread(cbuf, 1, (size_t)cs.cstring_size, fp) == (size_t)cs.cstring_size) {
+                find_override_archive_in_cstring(cbuf, (size_t)cs.cstring_size,
+                                                 cs.cstring_vmaddr - out->text_vmaddr, out);
             }
             free(cbuf);
         }
@@ -491,6 +531,65 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
 
 bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap) {
     return cnwow_inspect_binary_ex(binary_path, true, out, errbuf, errcap);
+}
+
+bool cnwow_inspect_binary_from_task(
+    mach_port_t task,
+    uint64_t base,
+    const char *path_hint,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *errbuf,
+    size_t errcap
+) {
+    memset(out, 0, sizeof(*out));
+    if (errbuf && errcap > 0) errbuf[0] = '\0';
+    if (task == MACH_PORT_NULL || base == 0) {
+        if (errbuf) snprintf(errbuf, errcap, "无效的目标任务或镜像基址");
+        return false;
+    }
+
+    struct mach_header_64 mh;
+    if (!cnwow_vm_read(task, base, &mh, sizeof(mh)) ||
+        mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 ||
+        mh.sizeofcmds == 0 || mh.sizeofcmds > 1024u * 1024u) {
+        if (errbuf) snprintf(errbuf, errcap, "内存 arm64 Mach-O Header 校验失败");
+        return false;
+    }
+
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
+    if (!cmds) {
+        if (errbuf) snprintf(errbuf, errcap, "内存不足");
+        return false;
+    }
+    if (!cnwow_vm_read(task, base + sizeof(mh), cmds, mh.sizeofcmds)) {
+        free(cmds);
+        if (errbuf) snprintf(errbuf, errcap, "从进程内存读取 Load Commands 失败");
+        return false;
+    }
+
+    macho_cstring_info_t cs;
+    bool parsed = parse_macho_load_commands(&mh, cmds, out, &cs, errbuf, errcap);
+    free(cmds);
+    if (!parsed) return false;
+
+    if (scan_strings && cs.cstring_size > 0 && cs.cstring_size <= 32ULL * 1024ULL * 1024ULL &&
+        cs.cstring_vmaddr >= out->text_vmaddr) {
+        uint64_t cs_rva = cs.cstring_vmaddr - out->text_vmaddr;
+        if (cs_rva <= out->text_vmsize && cs.cstring_size <= out->text_vmsize - cs_rva) {
+            uint8_t *cbuf = (uint8_t *)malloc((size_t)cs.cstring_size);
+            if (cbuf) {
+                if (cnwow_vm_read(task, base + cs_rva, cbuf, (size_t)cs.cstring_size)) {
+                    find_override_archive_in_cstring(cbuf, (size_t)cs.cstring_size, cs_rva, out);
+                }
+                free(cbuf);
+            }
+        }
+    }
+
+    if (path_hint) snprintf(out->binary_path, sizeof(out->binary_path), "%s", path_hint);
+    out->valid = true;
+    return true;
 }
 
 kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task) {

@@ -88,9 +88,18 @@ static void test_region_fail_closed(const char *tmpdir) {
     fclose(f);
     assert(classify_region(app_exec, portal, sizeof(portal)) == REGION_UNKNOWN);
 
+    if (geteuid() != 0) {
+        f = fopen(wtf_file, "w"); assert(f);
+        fprintf(f, "SET portal \"CN\"\n");
+        fclose(f);
+        assert(chmod(wtf_file, 0000) == 0);
+        assert(classify_region(app_exec, portal, sizeof(portal)) == REGION_PERM_DENIED);
+        assert(chmod(wtf_file, 0644) == 0);
+    }
+
     snprintf(cmd, sizeof(cmd), "rm -rf '%s/wow_reg'", tmpdir);
     assert(system(cmd) == 0);
-    printf("  [OK] Fail-Closed region classification (missing/empty/unterminated/US/CN)\n");
+    printf("  [OK] Fail-Closed region classification (missing/empty/unterminated/perm_denied/US/CN)\n");
 }
 
 static void test_state_matrix(void) {
@@ -119,6 +128,11 @@ static void test_state_matrix(void) {
     g_procs[0].region_unknown = true;
     assert_states("region_unknown", "region_unknown", "idle", "0", "forever region_unknown");
 
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+    g_procs[0].region_perm_denied = true;
+    assert_states("perm_denied", "perm_denied", "idle", "0", "forever perm_denied");
+
     /* Dual: Retail need_restart + Forever active */
     memset(g_procs, 0, sizeof(g_procs));
     g_proc_count = 2;
@@ -126,6 +140,11 @@ static void test_state_matrix(void) {
     g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
     g_procs[1].pin_done = true; g_procs[1].pin_ok = true; g_procs[1].cvar_val_after = 0;
     assert_states("need_restart", "active", "need_restart", "0", "dual retail need_restart + forever active");
+
+    /* Dual: Forever active + Retail perm_denied (perm_denied must surface over active) */
+    memset(&g_procs[0], 0, sizeof(g_procs[0]));
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL; g_procs[0].region_perm_denied = true;
+    assert_states("perm_denied", "active", "perm_denied", "0", "dual forever active + retail perm_denied");
 
     /* Dual: Forever active + Retail region_unknown */
     memset(&g_procs[0], 0, sizeof(g_procs[0]));

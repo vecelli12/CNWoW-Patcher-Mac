@@ -148,18 +148,57 @@ int main(int argc, char **argv) {
     (void)argc;
     int fails = 0;
 
-    /* ---- Test 1: cnwow_inspect_binary_ex fast vs full on self + local WoW binaries if present ---- */
+    /* ---- Test 1: cnwow_inspect_binary_ex fast vs full + in-memory task fallback ---- */
     {
-        cnwow_binary_info_t self_fast;
+        cnwow_binary_info_t self_fast, self_full, self_mem;
         char err[256] = {0};
-        if (!cnwow_inspect_binary_ex(argv[0], false, &self_fast, err, sizeof(err)) || !self_fast.valid) {
+        uint64_t self_base = 0;
+        char m[32] = {0};
+        if (!cnwow_inspect_binary_ex(argv[0], false, &self_fast, err, sizeof(err)) || !self_fast.valid ||
+            !cnwow_inspect_binary_ex(argv[0], true, &self_full, err, sizeof(err)) || !self_full.valid) {
             printf("  FAIL Test 1 self Mach-O inspect: %s\n", err);
             fails++;
+        } else if (!cnwow_get_main_base(mach_task_self(), &self_base, m, sizeof(m)) ||
+                   !cnwow_inspect_binary_from_task(mach_task_self(), self_base, argv[0], true, &self_mem, err, sizeof(err)) ||
+                   !self_mem.valid) {
+            printf("  FAIL Test 1.mem in-memory Mach-O inspect: %s\n", err);
+            fails++;
         } else {
-            printf("[Test 1.self] UUID=%s __DATA=[0x%llX..0x%llX)\n",
+            printf("[Test 1.self] UUID=%s __DATA=[0x%llX..0x%llX) mem_str_rva=0x%llX\n",
                    self_fast.uuid_str,
                    (unsigned long long)self_fast.data_rva_start,
-                   (unsigned long long)self_fast.data_rva_end);
+                   (unsigned long long)self_fast.data_rva_end,
+                   (unsigned long long)self_mem.override_str_rva);
+            if (strcmp(self_full.uuid_str, self_mem.uuid_str) != 0 ||
+                self_full.text_vmaddr != self_mem.text_vmaddr ||
+                self_full.text_vmsize != self_mem.text_vmsize ||
+                self_full.text_sect_rva != self_mem.text_sect_rva ||
+                self_full.text_sect_size != self_mem.text_sect_size ||
+                self_full.data_rva_start != self_mem.data_rva_start ||
+                self_full.data_rva_end != self_mem.data_rva_end ||
+                self_full.data_const_start != self_mem.data_const_start ||
+                self_full.data_const_end != self_mem.data_const_end ||
+                self_full.has_override_str != self_mem.has_override_str ||
+                self_full.override_str_rva != self_mem.override_str_rva) {
+                printf("  FAIL Test 1.mem disk vs in-memory Mach-O mismatch!\n");
+                fails++;
+            }
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+            if (!self_mem.has_override_str || self_mem.override_str_rva == 0) {
+                printf("  FAIL Test 1.mem expected non-zero override_str_rva\n");
+                fails++;
+            }
+#endif
+#endif
+#endif
+            /* Invalid task/base must fail cleanly */
+            cnwow_binary_info_t bad_mem;
+            if (cnwow_inspect_binary_from_task(mach_task_self(), 0, NULL, false, &bad_mem, err, sizeof(err))) {
+                printf("  FAIL Test 1.mem base=0 unexpectedly succeeded\n");
+                fails++;
+            }
         }
 
         const char *bins[2] = {
@@ -228,20 +267,43 @@ int main(int argc, char **argv) {
             const char *unclosed = "SET portal \"CN\"\nSET portal \"US\n";
             fwrite(unclosed, 1, strlen(unclosed), fp);
             fclose(fp);
-            if (cnwow_read_wtf_value(fake_exec, "portal", portal, sizeof(portal)) || portal[0] != '\0') {
+            if (cnwow_read_wtf_value_ex(fake_exec, "portal", portal, sizeof(portal)) != CNWOW_WTF_NOT_FOUND ||
+                portal[0] != '\0') {
                 printf("  FAIL Test 2 unterminated quoted portal did not fail closed\n");
                 fails++;
             }
+
+            /* Permission denied (EACCES/EPERM) MUST return CNWOW_WTF_PERM_DENIED instead of NOT_FOUND */
+            if (geteuid() != 0) {
+                chmod(wtffile, 0000);
+                cnwow_wtf_status_t pst = cnwow_read_wtf_value_ex(fake_exec, "portal", portal, sizeof(portal));
+                chmod(wtffile, 0644);
+                if (pst != CNWOW_WTF_PERM_DENIED) {
+                    printf("  FAIL Test 2 chmod 0000 expected PERM_DENIED(2), got %d\n", (int)pst);
+                    fails++;
+                }
+            }
         }
         unlink(wtffile);
+        /* Missing file MUST return CNWOW_WTF_NOT_FOUND */
+        {
+            char dummy[16] = {0};
+            if (cnwow_read_wtf_value_ex(fake_exec, "portal", dummy, sizeof(dummy)) != CNWOW_WTF_NOT_FOUND) {
+                printf("  FAIL Test 2 missing Config.wtf expected NOT_FOUND\n");
+                fails++;
+            }
+        }
         rmdir(wtfdir);
         rmdir(tmpdir);
 
-        /* Direct parent flavor classification (ancestor _retail_ must NOT spoof _classic_) */
+        /* Direct parent flavor classification (ancestor _retail_ must NOT spoof _classic_; APFS case-insensitive) */
         if (cnwow_flavor_from_path("/Volumes/_retail_/WoW/_classic_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_CLASSIC ||
             cnwow_flavor_from_path("/Volumes/_classic_/WoW/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_FOREVER ||
-            cnwow_flavor_from_path("/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_RETAIL) {
-            printf("  FAIL Test 2 direct-parent flavor check failed\n");
+            cnwow_flavor_from_path("/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_RETAIL ||
+            cnwow_flavor_from_path("/Volumes/SSD/WoW/_RETAIL_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_RETAIL ||
+            cnwow_flavor_from_path("/Volumes/SSD/WoW/_Forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_FOREVER ||
+            cnwow_flavor_from_path("/Volumes/SSD/WoW/_CLASSIC_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_CLASSIC) {
+            printf("  FAIL Test 2 direct-parent / case-insensitive flavor check failed\n");
             fails++;
         }
     }
@@ -634,7 +696,7 @@ int main(int argc, char **argv) {
 
                 /* 5b: Pointer-based name ("overrideArchive" via const char *) + (0.0f, 1) -> verified & zeroed */
                 {
-                    static const char kOvName[] = "overrideArchive";
+                    const char *kOvName = "overrideArchive";
                     memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
                     g_fake_cvar.name_ptr = (uint64_t)(uintptr_t)kOvName;
                     atomic_store(&g_fake_default_byte, 0);

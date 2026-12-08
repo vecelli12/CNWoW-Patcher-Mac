@@ -74,12 +74,29 @@ bool cnwow_is_bnet_running(void);
 cnwow_flavor_t cnwow_flavor_from_path(const char *path);
 const char *cnwow_flavor_name(cnwow_flavor_t flavor);
 
+typedef enum {
+    CNWOW_WTF_OK          = 0, /* key found with valid non-empty value */
+    CNWOW_WTF_NOT_FOUND   = 1, /* file missing, key missing, or malformed/empty last value */
+    CNWOW_WTF_PERM_DENIED = 2, /* fopen() failed with EPERM/EACCES (macOS TCC blocked external/protected dir) */
+} cnwow_wtf_status_t;
+
 /* Read a "SET <key> \"<val>\"" entry from <flavor_dir>/WTF/Config.wtf (last occurrence wins). */
+cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap);
 bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap);
 
 /* Static Mach-O arm64 slice inspection (read-only, works before SIP change) */
 bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_binary_info_t *out, char *errbuf, size_t errcap);
 bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap);
+/* Live in-memory Mach-O arm64 inspection fallback via task_for_pid (zero disk I/O, immune to TCC EPERM) */
+bool cnwow_inspect_binary_from_task(
+    mach_port_t task,
+    uint64_t base,
+    const char *path_hint,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *errbuf,
+    size_t errcap
+);
 
 /* Mach task attachment & ASLR __TEXT base address resolution */
 kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task);

@@ -1,8 +1,8 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.2.4"
-let kExpectedHelperVer    = "2.2.4"
+let kAppVersion           = "v2.2.5"
+let kExpectedHelperVer    = "2.2.5"
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
@@ -53,6 +53,10 @@ struct HelperState: Equatable {
     var isConnected: Bool { phase == .ready }
     var isDaemonOutdated: Bool {
         phase == .ready && daemonMode && helperVersion != kExpectedHelperVer
+    }
+    var hasPermDenied: Bool {
+        phase == .ready && gameRunning &&
+        (uncensorState == "perm_denied" || foreverState == "perm_denied" || retailState == "perm_denied")
     }
 }
 
@@ -114,6 +118,7 @@ enum StatusFormatter {
                 case "active":         return isRetail ? "已生效(\(retailCompact))" : "已验证"
                 case "locked":         return "已锁定(未验证)"
                 case "partial":        return "部分生效"
+                case "perm_denied":    return "磁盘权限受限"
                 case "region_unknown": return "区服未知"
                 case "pinning":        return "锁定中…"
                 case "calibrating":    return "校准中…"
@@ -157,6 +162,9 @@ enum StatusFormatter {
         case "failed":
             let text = "反和谐未命中，请重启游戏重试（查看日志）"
             return DisplayStatus(text: text, tone: .red, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        case "perm_denied":
+            let text = "外置盘/目录被系统拦截（需开启完全磁盘访问权限）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         case "region_unknown":
             let text = "未检测到区服配置，已安全跳过（登录国服后重启生效）"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")

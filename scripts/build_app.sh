@@ -4,7 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-2.2.4}"
+APP_VER="${APP_VER:-2.2.5}"
+APP_BUILD="${APP_BUILD:-2205}"
 MIN_MACOS="14.0"
 
 mkdir -p "$BUILD"
@@ -14,7 +15,26 @@ clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror 
     "$ROOT/core/mach_patcher.c" "$ROOT/cli/cnwow_probe.c" \
     -o "$BUILD/cnwow-probe"
 
+# Embed minimal Info.plist in cnwow-helper so macOS tccd/launchd can construct helperInfoDict cleanly
+cat > "$BUILD/helper-Info.plist" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.cnwow.patcher.helper</string>
+    <key>CFBundleName</key>
+    <string>CN-WoW Patcher Helper</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VER}</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_BUILD}</string>
+</dict>
+</plist>
+EOF
+
 clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror -pthread \
+    -sectcreate __TEXT __info_plist "$BUILD/helper-Info.plist" \
     "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/helper/cnwow_helper.c" \
     -o "$BUILD/cnwow-helper"
 
@@ -90,7 +110,7 @@ cat > "$APP/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${APP_VER}</string>
     <key>CFBundleVersion</key>
-    <string>2204</string>
+    <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
