@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-2.2.5}"
-APP_BUILD="${APP_BUILD:-2205}"
+APP_VER="${APP_VER:-2.3.0}"
+APP_BUILD="${APP_BUILD:-2300}"
 MIN_MACOS="14.0"
 
 mkdir -p "$BUILD"
@@ -135,6 +135,19 @@ if [ "$BUNDLED_SHA256" != "$HELPER_SHA256" ]; then
     exit 1
 fi
 echo "  [OK] helper sha256=${HELPER_SHA256}"
+
+APP_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")"
+HLP_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$BUILD/helper-Info.plist")"
+GUI_APP_VER="$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_HLP_VER="$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+C_HLP_VER="$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/helper/cnwow_helper.c")"
+if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || \
+   [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || \
+   [ "$APP_PLIST_VER" != "$C_HLP_VER" ]; then
+    echo "ERROR: version mismatch: app_plist=${APP_PLIST_VER} helper_plist=${HLP_PLIST_VER} gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER} c_helper=${C_HLP_VER}" >&2
+    exit 1
+fi
+echo "  [OK] versions aligned=${APP_PLIST_VER}"
 
 for bin in "$APP/Contents/MacOS/CN-WoW Patcher" "$APP/Contents/Helpers/cnwow-helper" "$BUILD/cnwow-probe"; do
     minos="$(otool -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos / && !m{m=$2} END{print m}')"

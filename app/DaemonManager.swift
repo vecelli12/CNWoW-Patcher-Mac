@@ -58,7 +58,9 @@ enum DaemonManager {
         if ! mkdir \(qLock) 2>/dev/null; then \
             echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
         fi; \
-        trap \(qTrapCmd) EXIT INT TERM; \
+        trap \(qTrapCmd) EXIT; \
+        trap 'exit 130' INT; \
+        trap 'exit 143' TERM; \
         \(stop); \
         rm -f \(qPlist) \(qDstBin) \(qSock); \
         if [ -e \(qPlist) ] || [ -e \(qDstBin) ] || [ -e \(qSock) ]; then \
@@ -96,13 +98,15 @@ enum DaemonManager {
         let qStagedPlist = shellSingleQuote(dstPlist + ".new")
         let qBakPlist    = shellSingleQuote(dstPlist + ".bak")
         let qLock        = shellSingleQuote(maintLock)
-        let qTrapCmd     = shellSingleQuote("rm -rf \(qLock)")
+        let qTrapCmd     = shellSingleQuote("rm -f \(qStagedBin) \(qStagedPlist); rm -rf \(qLock)")
         return """
         set -e; \
         if ! mkdir \(qLock) 2>/dev/null; then \
             echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
         fi; \
-        trap \(qTrapCmd) EXIT INT TERM; \
+        trap \(qTrapCmd) EXIT; \
+        trap 'exit 130' INT; \
+        trap 'exit 143' TERM; \
         mkdir -p \(qDstDir); \
         rm -f \(qStagedBin) \(qStagedPlist); \
         cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist); }; \
@@ -126,16 +130,26 @@ enum DaemonManager {
             echo "后台服务配置生成校验失败，已中止（原服务未受影响）" >&2; \
             exit 1; \
         fi; \
-        had_old=0; \
+        had_old_bin=0; \
+        had_old_plist=0; \
         rm -f \(qBakBin) \(qBakPlist); \
-        if [ -f \(qDstBin) ] && [ -f \(qPlist) ]; then \
-            if ! (cp -p \(qDstBin) \(qBakBin) && cp -p \(qPlist) \(qBakPlist)); then \
+        if [ -f \(qDstBin) ]; then \
+            if ! cp -p \(qDstBin) \(qBakBin); then \
                 rm -f \(qBakBin) \(qBakPlist); \
                 cleanup_staged; \
-                echo "备份旧版后台文件失败，已中止（原服务未受影响）" >&2; \
+                echo "备份旧版后台组件失败，已中止（原服务未受影响）" >&2; \
                 exit 1; \
             fi; \
-            had_old=1; \
+            had_old_bin=1; \
+        fi; \
+        if [ -f \(qPlist) ]; then \
+            if ! cp -p \(qPlist) \(qBakPlist); then \
+                rm -f \(qBakBin) \(qBakPlist); \
+                cleanup_staged; \
+                echo "备份旧版后台配置失败，已中止（原服务未受影响）" >&2; \
+                exit 1; \
+            fi; \
+            had_old_plist=1; \
         fi; \
         if ! (\(stop)); then \
             rm -f \(qBakBin) \(qBakPlist); \
@@ -144,7 +158,7 @@ enum DaemonManager {
         fi; \
         rollback_and_fail() { \
             rm -f \(qStagedBin) \(qStagedPlist); \
-            if [ "$had_old" -eq 1 ]; then \
+            if [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
                 if [ -f \(qBakBin) ] && [ -f \(qBakPlist) ] && mv -f \(qBakBin) \(qDstBin) 2>/dev/null && mv -f \(qBakPlist) \(qPlist) 2>/dev/null; then \
                     if launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
                         echo "新版后台启动失败，已自动回滚并恢复旧版服务" >&2; \
@@ -152,7 +166,16 @@ enum DaemonManager {
                         echo "新版后台启动失败，已还原旧版文件但未能自动拉起旧服务" >&2; \
                     fi; \
                 else \
-                    echo "新版后台启动失败，且旧版文件未能完整还原，请点击「重装免密服务」或卸载后重装" >&2; \
+                    echo "新版后台启动失败，且旧版文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
+                fi; \
+            elif [ "$had_old_bin" -eq 1 ] || [ "$had_old_plist" -eq 1 ]; then \
+                rb_ok=1; \
+                if [ "$had_old_bin" -eq 1 ]; then mv -f \(qBakBin) \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$had_old_plist" -eq 1 ]; then mv -f \(qBakPlist) \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$rb_ok" -eq 1 ]; then \
+                    echo "新版后台启动失败，已还原原有残余后台文件（原服务不完整，请点击「重装后台服务」或卸载后重装）" >&2; \
+                else \
+                    echo "新版后台启动失败，且原有残余后台文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
                 fi; \
             else \
                 rm -f \(qDstBin) \(qPlist); \
@@ -210,93 +233,13 @@ enum DaemonManager {
             p.standardError = errPipe
             do {
                 try p.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
-                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                let err = String(data: errData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 DispatchQueue.main.async { completion(p.terminationStatus == 0, err) }
             } catch {
                 DispatchQueue.main.async { completion(false, error.localizedDescription) }
-            }
-        }
-    }
-
-    /// Launch on-demand helper verifying SHA-256 + codesign before executing as root, capturing startup stderr cleanly.
-    static func launchOnDemandHelper(
-        bin: String,
-        expectedSHA256: String = kExpectedHelperSHA256,
-        connectFn: @escaping () -> Bool,
-        onAuthorizedAndConnected: @escaping () -> Void,
-        onFailure: @escaping (String, Bool) -> Void
-    ) {
-        let uid = getuid()
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let errLogPath = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("cnwow-ondemand-\(UUID().uuidString).log")
-        let qBin    = shellSingleQuote(bin)
-        let qSha    = shellSingleQuote(expectedSHA256)
-        let qErrLog = shellSingleQuote(errLogPath)
-        let cmd = """
-        if [ -z \(qSha) ] || [ "$(shasum -a 256 \(qBin) | awk '{print $1}')" != \(qSha) ]; then \
-            echo "核心服务组件 SHA-256 校验不匹配（若曾执行过带 --deep 的 codesign 命令，请重新解压覆盖 .app 后运行不带 --deep 的放行命令）" >&2; exit 1; \
-        fi; \
-        if ! codesign --verify --strict \(qBin) >/dev/null 2>&1; then \
-            echo "核心服务组件签名校验失败，已拒绝启动" >&2; exit 1; \
-        fi; \
-        \(qBin) --uid \(uid) --parent-pid \(pid) >\(qErrLog) 2>&1 &
-        """
-        let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with administrator privileges"
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-            } catch {
-                try? FileManager.default.removeItem(atPath: errLogPath)
-                DispatchQueue.main.async { onFailure("拉起授权失败: \(error.localizedDescription)", false) }
-                return
-            }
-
-            if proc.terminationStatus != 0 {
-                let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                try? FileManager.default.removeItem(atPath: errLogPath)
-                let isVerifyFail = msg.contains("校验失败")
-                DispatchQueue.main.async {
-                    onFailure(isVerifyFail ? msg : "未完成管理员授权: \(msg)", !isVerifyFail)
-                }
-                return
-            }
-
-            var connected = false
-            for _ in 0..<30 {
-                if connectFn() {
-                    connected = true
-                    break
-                }
-                usleep(100_000)
-            }
-            var helperErr = ""
-            if !connected, let data = FileManager.default.contents(atPath: errLogPath),
-               let txt = String(data: data, encoding: .utf8) {
-                helperErr = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if helperErr.count > 400 { helperErr = String(helperErr.prefix(400)) + "…" }
-            }
-            try? FileManager.default.removeItem(atPath: errLogPath)
-
-            DispatchQueue.main.async {
-                if connected {
-                    onAuthorizedAndConnected()
-                } else if !helperErr.isEmpty {
-                    onFailure("核心服务启动失败: \(helperErr)", false)
-                } else {
-                    onFailure("核心服务启动超时（未产生错误输出），请检查 SIP 与权限设置", false)
-                }
             }
         }
     }

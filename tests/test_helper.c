@@ -170,18 +170,47 @@ static void test_state_matrix(void) {
     g_procs[1].paused_launch = true;
     assert_states("partial", "partial", "idle", "0", "2x forever active + paused -> partial");
 
-    /* Same-flavor dual Retail: rpatch=4 (partial) and rpatch=3 (write_failed) */
+    /* Same-flavor dual Retail: 1 patched + 1 still scanning MUST report rpatch=4 (partial #12) */
     memset(g_procs, 0, sizeof(g_procs));
     g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
     g_procs[0].pin_done = true; g_procs[0].pin_ok = true; g_procs[0].cvar_val_after = 0;
     g_procs[0].retail_patched = true;
     g_procs[1].flavor = CNWOW_FLAVOR_RETAIL;
     g_procs[1].pin_done = true; g_procs[1].pin_ok = true; g_procs[1].cvar_val_after = 0;
+    assert_states("active", "idle", "active", "4", "2x retail 1 patched + 1 scanning -> partial");
+
     g_procs[1].retail_gave_up = true;
     assert_states("active", "idle", "active", "4", "2x retail rpatch partial");
 
     g_procs[1].retail_write_failed = true;
     assert_states("active", "idle", "active", "3", "2x retail rpatch write_failed");
+
+    /* Same-flavor dual Retail: 1 patched + 1 need_restart or calibrating MUST NOT degrade rpatch to 4 */
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[0].pin_done = true; g_procs[0].pin_ok = true; g_procs[0].cvar_val_after = 0;
+    g_procs[0].retail_patched = true;
+    g_procs[1].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[1].need_restart = true;
+    assert_states("need_restart", "idle", "need_restart", "1", "2x retail 1 patched + 1 need_restart -> rpatch=1");
+
+    g_procs[1].need_restart = false;
+    g_procs[1].calibrating = true;
+    assert_states("calibrating", "idle", "calibrating", "1", "2x retail 1 patched + 1 calibrating -> rpatch=1");
+
+    /* Same-flavor dual Retail: need_restart + perm_denied MUST still report perm=1 (#12) */
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL; g_procs[0].need_restart = true;
+    g_procs[1].flavor = CNWOW_FLAVOR_RETAIL; g_procs[1].region_perm_denied = true;
+    assert_states("need_restart", "idle", "need_restart", "0", "2x retail need_restart + perm_denied");
+    {
+        char buf[512], got_perm[16];
+        pthread_mutex_lock(&g_lock);
+        build_state_line_locked(buf, sizeof(buf));
+        pthread_mutex_unlock(&g_lock);
+        extract_field(buf, "perm", got_perm, sizeof(got_perm));
+        assert(strcmp(got_perm, "1") == 0);
+    }
 
     /* Flavor allowlist: ONLY Retail & Forever are supported */
     assert(is_supported_flavor(CNWOW_FLAVOR_RETAIL));
@@ -223,17 +252,8 @@ static void test_state_matrix(void) {
         assert(strcmp(got_procs, "1") == 0);
     }
 
-    /* On-demand mode isolation: UID filter predicate */
-    g_daemon_mode = true;
-    g_allowed_uid = (uid_t)-1;
-    assert(!is_uid_isolated_mode());
-    g_daemon_mode = false;
-    g_allowed_uid = 501;
-    assert(is_uid_isolated_mode());
-    g_allowed_uid = (uid_t)-1;
-
     g_proc_count = 0;
-    printf("  [OK] 15 per-flavor, allowlist, on-demand UID isolation & aggregate state/rpatch matrices passed\n");
+    printf("  [OK] 17 per-flavor, allowlist & aggregate state/rpatch matrices passed\n");
 }
 
 static void test_socket_framing_and_outbuf(void) {
@@ -322,6 +342,18 @@ static void test_socket_framing_and_outbuf(void) {
     }
     assert(c.outlen == 0 && !c.dead && recvd == queued);
     close(sv[0]); close(sv[1]);
+    /* Exact command matching (#24) & LaunchDaemon-only invariant: QUIT is ignored, trailing garbage rejected */
+    __atomic_store_n(&g_running, 1, __ATOMIC_RELAXED);
+    g_uncensor_enabled = true;
+    handle_client_cmd(-1, "QUIT");
+    handle_client_cmd(-1, "QUIT_EXTRA");
+    assert(helper_is_running());
+    handle_client_cmd(-1, "ENABLED\t0_extra");
+    assert(g_uncensor_enabled);
+    handle_client_cmd(-1, "ENABLED\t0");
+    assert(!g_uncensor_enabled);
+    g_uncensor_enabled = true;
+
     printf("  [OK] socket framing, overlong drop, EOF flush & non-blocking outbuf (%zu bytes)\n", recvd);
 }
 
@@ -350,6 +382,22 @@ static void test_offset_cache(const char *tmpdir) {
 
     assert(save_offsets_to_path_locked(dir, cfile));
     assert(!save_offsets_to_path_locked("/nonexistent_cnwow_dir/sub", "/nonexistent_cnwow_dir/sub/x"));
+
+    /* Legacy 2-column disk cache MUST NOT overwrite built-in verified entries or clear cvar_ptr_rva (#05) */
+    {
+        FILE *lf = fopen(cfile, "w");
+        assert(lf);
+        fprintf(lf, "BUILTIN-FOREVER\t0xDEAD\n");
+        fprintf(lf, "BUILTIN-RETAIL\t0xBEEF\t0x0\n");
+        fprintf(lf, "DYN-NEWEST\t0x9999\n");
+        fclose(lf);
+        load_offsets_from_file_locked(cfile);
+        assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
+        assert(lookup_offset_locked("BUILTIN-RETAIL", &rva, &cptr) && rva == 0x2000 && cptr == 0x2008);
+        /* Dynamic entry with existing non-zero cvar_ptr_rva also preserves it on 2-column reload */
+        assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
+        assert(!add_offset_locked("", 0x1000, 0x1008, NULL));
+    }
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     assert(system(cmd) == 0);
@@ -553,10 +601,36 @@ static void test_retail_state_machine(void) {
         assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
         assert(!p.retail_done && p.parsed_confirm_at_ms == 6700);
 
-        /* 2nd confirm sees 0 changes -> permanently stops */
+        /* 2nd confirm sees 0 hits (e.g. read failure) -> MUST NOT report CONFIRM_DONE (#07) */
+        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_done && p.parsed_confirm_at_ms == 8400);
+
+        /* Valid 3rd confirm sees parsed=2, patched=0 -> cleanly finishes with CONFIRM_DONE */
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 8600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_done);
+
+        /* Zero-hit confirm past completion deadline -> stops with CONFIRM_UNVERIFIED (not CONFIRM_DONE) */
+        tracked_proc_t p_unv;
+        memset(&p_unv, 0, sizeof(p_unv));
+        p_unv.flavor = CNWOW_FLAVOR_RETAIL;
+        p_unv.launch_ms = 1000;
+        st = (cnwow_retail_scan_t){ .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
+        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
+        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
+        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_CONFIRM, &st,
+                                        3500 + RETAIL_COMPLETION_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(p_unv.retail_done);
+
+        /* Raw-only match with write failure MUST NOT set retail_raw_ok (#14) */
+        tracked_proc_t p_rawf;
+        memset(&p_rawf, 0, sizeof(p_rawf));
+        p_rawf.flavor = CNWOW_FLAVOR_RETAIL;
+        p_rawf.launch_ms = 1000;
+        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 0, .write_failed = 1 };
+        (void)retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 2000, &bcast);
+        assert(p_rawf.retail_raw_seen && !p_rawf.retail_raw_ok);
     }
 
     /* 3. Single-copy build fallback: drops to low-power 1s cadence after 12s, stops cleanly at 25s */

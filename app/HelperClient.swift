@@ -6,7 +6,10 @@ enum HelperProtocolEvent: Equatable {
 }
 
 final class HelperClient {
+    private static let maxBufferBytes = 64 * 1024
+
     private var fd: Int32 = -1
+    private var connectGen: UInt64 = 0
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "com.cnwow.patcher.ipc")
@@ -68,7 +71,7 @@ final class HelperClient {
     }
 
     private func connectLocked(path: String, requireRootPeer: Bool) -> Bool {
-        disconnectLocked(sendQuit: false)
+        disconnectLocked()
         let s = connectToPath(path, requireRootPeer: requireRootPeer)
         guard s >= 0 else { return false }
 
@@ -78,6 +81,8 @@ final class HelperClient {
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(s, F_SETFL, O_NONBLOCK)
         fd = s
+        connectGen &+= 1
+        let expectedGen = connectGen
         buffer.removeAll(keepingCapacity: true)
         state = HelperState()
         state.phase = .handshaking
@@ -96,9 +101,8 @@ final class HelperClient {
         DispatchQueue.main.async { [weak self] in self?.onState?(st) }
 
         // Drop stalled peers that accept a connection but never complete READY handshake
-        let expectedFd = s
         queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            guard let self = self, self.fd == expectedFd, self.state.phase != .ready else { return }
+            guard let self = self, self.connectGen == expectedGen, self.state.phase != .ready else { return }
             self.handleDrop()
         }
         return true
@@ -139,14 +143,12 @@ final class HelperClient {
         }
     }
 
-    func disconnect(sendQuit: Bool) {
-        queue.sync { disconnectLocked(sendQuit: sendQuit) }
+    func disconnect() {
+        queue.sync { disconnectLocked() }
     }
 
-    private func disconnectLocked(sendQuit: Bool) {
-        if sendQuit && fd >= 0 {
-            _ = writeAllLocked("QUIT\n")
-        }
+    private func disconnectLocked() {
+        connectGen &+= 1
         if let src = readSource {
             readSource = nil
             fd = -1
@@ -185,6 +187,15 @@ final class HelperClient {
             let n = Darwin.recv(fd, &tmp, tmp.count, 0)
             if n > 0 {
                 buffer.append(contentsOf: tmp[0..<n])
+                if buffer.count > Self.maxBufferBytes {
+                    // Drain any complete lines first; if still over cap (unterminated runaway frame), drop peer
+                    drainBufferLines(flushTrailing: false)
+                    if buffer.count > Self.maxBufferBytes {
+                        buffer.removeAll(keepingCapacity: false)
+                        dropped = true
+                        break
+                    }
+                }
             } else if n == 0 {
                 dropped = true
                 break
@@ -254,6 +265,7 @@ final class HelperClient {
         if tag == "STATE" {
             state.foreverState = ""
             state.retailState = ""
+            state.anyPermDenied = false
             for kv in parts.dropFirst() {
                 let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
                 guard pair.count == 2 else { continue }
@@ -270,6 +282,7 @@ final class HelperClient {
                 case "enabled":  state.enabled = (pair[1] == "1")
                 case "gear":     state.fastGear = (pair[1] == "fast")
                 case "rpatch":   state.retailPatchState = Int(pair[1]) ?? 0
+                case "perm":     state.anyPermDenied = (pair[1] == "1")
                 default: break
                 }
             }

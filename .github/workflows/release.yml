@@ -26,6 +26,27 @@ jobs:
         run: |
           make app
 
+      - name: Verify version consistency across tag, bundle, GUI & helper
+        run: |
+          APP_PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "build/CN-WoW Patcher.app/Contents/Info.plist")
+          HLP_PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "build/helper-Info.plist")
+          GUI_APP_VER=$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' app/StatusFormatter.swift)
+          GUI_HLP_VER=$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/StatusFormatter.swift)
+          C_HLP_VER=$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' helper/cnwow_helper.c)
+          echo "Versions: app_plist=${APP_PLIST_VER} helper_plist=${HLP_PLIST_VER} gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER} c_helper=${C_HLP_VER}"
+          if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || [ "$APP_PLIST_VER" != "$C_HLP_VER" ]; then
+            echo "ERROR: Version mismatch between build artifacts and source constants!" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$APP_PLIST_VER" != "$TAG_VER" ]; then
+              echo "ERROR: Git tag v${TAG_VER} does not match built version ${APP_PLIST_VER}!" >&2
+              exit 1
+            fi
+          fi
+          echo "[OK] All version strings match: ${APP_PLIST_VER}"
+
       - name: Package & Checksums
         id: pkg
         run: |
@@ -55,7 +76,7 @@ jobs:
             - **ZIP SHA256**: `${{ steps.pkg.outputs.zip_sha }}`
             - **cnwow-helper SHA256**: `${{ steps.pkg.outputs.helper_sha }}`
 
-            > 首次下载解压后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`），若提示“已损坏/无法验证开发者”请对 `.app` 执行 `xattr -cr` 后再打开。
+            > 首次下载解压并拖入「应用程序」文件夹后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`）；若提示“已损坏/无法验证开发者”，请执行 `xattr -cr "/Applications/CN-WoW Patcher.app"` 与 `codesign --force --sign - "/Applications/CN-WoW Patcher.app"`（**切勿添加 `--deep`**）后再打开。
           generate_release_notes: true
           files: |
             build/CN-WoW-Patcher-Mac-*-arm64.zip

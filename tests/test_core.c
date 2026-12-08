@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <mach/mach.h>
+#include <mach-o/loader.h>
 
 static double now_ms(void) {
     struct timespec ts;
@@ -30,6 +31,15 @@ static size_t get_rss_kb(void) {
 static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void write_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t read_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+
+static __attribute__((noinline)) void setup_raw_cde(uint8_t *p, uint32_t cur_val) {
+    write_u32(p + 0,  6u);
+    write_u32(p + 4,  cur_val);
+    write_u32(p + 8,  9u);
+    write_u32(p + 12, 1u);
+    write_u32(p + 16, 16u);
+    write_u32(p + 20, 1u);
+}
 
 static __attribute__((noinline)) void fill_empty_buckets(uint8_t *p, int cap) {
     for (int s = 0; s < cap; s++) {
@@ -148,56 +158,81 @@ int main(int argc, char **argv) {
     (void)argc;
     int fails = 0;
 
-    /* ---- Test 1: cnwow_inspect_binary_ex fast vs full + in-memory task fallback ---- */
+    /* ---- Test 1: cnwow_inspect_binary_ex fast + malformed Mach-O rejection + local WoW binaries ---- */
     {
-        cnwow_binary_info_t self_fast, self_full, self_mem;
+        cnwow_binary_info_t self_fast;
         char err[256] = {0};
-        uint64_t self_base = 0;
-        char m[32] = {0};
-        if (!cnwow_inspect_binary_ex(argv[0], false, &self_fast, err, sizeof(err)) || !self_fast.valid ||
-            !cnwow_inspect_binary_ex(argv[0], true, &self_full, err, sizeof(err)) || !self_full.valid) {
+        if (!cnwow_inspect_binary_ex(argv[0], false, &self_fast, err, sizeof(err)) || !self_fast.valid) {
             printf("  FAIL Test 1 self Mach-O inspect: %s\n", err);
             fails++;
-        } else if (!cnwow_get_main_base(mach_task_self(), &self_base, m, sizeof(m)) ||
-                   !cnwow_inspect_binary_from_task(mach_task_self(), self_base, argv[0], true, &self_mem, err, sizeof(err)) ||
-                   !self_mem.valid) {
-            printf("  FAIL Test 1.mem in-memory Mach-O inspect: %s\n", err);
-            fails++;
         } else {
-            printf("[Test 1.self] UUID=%s __DATA=[0x%llX..0x%llX) mem_str_rva=0x%llX\n",
+            printf("[Test 1.self] UUID=%s __DATA=[0x%llX..0x%llX)\n",
                    self_fast.uuid_str,
                    (unsigned long long)self_fast.data_rva_start,
-                   (unsigned long long)self_fast.data_rva_end,
-                   (unsigned long long)self_mem.override_str_rva);
-            if (strcmp(self_full.uuid_str, self_mem.uuid_str) != 0 ||
-                self_full.text_vmaddr != self_mem.text_vmaddr ||
-                self_full.text_vmsize != self_mem.text_vmsize ||
-                self_full.text_sect_rva != self_mem.text_sect_rva ||
-                self_full.text_sect_size != self_mem.text_sect_size ||
-                self_full.data_rva_start != self_mem.data_rva_start ||
-                self_full.data_rva_end != self_mem.data_rva_end ||
-                self_full.data_const_start != self_mem.data_const_start ||
-                self_full.data_const_end != self_mem.data_const_end ||
-                self_full.has_override_str != self_mem.has_override_str ||
-                self_full.override_str_rva != self_mem.override_str_rva) {
-                printf("  FAIL Test 1.mem disk vs in-memory Mach-O mismatch!\n");
-                fails++;
-            }
-#if !defined(__SANITIZE_ADDRESS__)
-#if defined(__has_feature)
-#if !__has_feature(address_sanitizer)
-            if (!self_mem.has_override_str || self_mem.override_str_rva == 0) {
-                printf("  FAIL Test 1.mem expected non-zero override_str_rva\n");
-                fails++;
-            }
-#endif
-#endif
-#endif
+                   (unsigned long long)self_fast.data_rva_end);
             /* Invalid task/base must fail cleanly */
             cnwow_binary_info_t bad_mem;
             if (cnwow_inspect_binary_from_task(mach_task_self(), 0, NULL, false, &bad_mem, err, sizeof(err))) {
                 printf("  FAIL Test 1.mem base=0 unexpectedly succeeded\n");
                 fails++;
+            }
+
+            /* Truncated / missing-UUID Mach-O MUST fail closed (#16) */
+            {
+                char bad_macho[160];
+                snprintf(bad_macho, sizeof(bad_macho), "/tmp/cnwow-bad-macho-%d", (int)getpid());
+                FILE *bf = fopen(bad_macho, "wb");
+                if (bf) {
+                    struct {
+                        struct mach_header_64 mh;
+                        struct segment_command_64 text_seg;
+                        struct section_64 text_sect;
+                        struct segment_command_64 data_seg;
+                        struct load_command bad_lc;
+                    } fake;
+                    memset(&fake, 0, sizeof(fake));
+                    fake.mh.magic = MH_MAGIC_64;
+                    fake.mh.cputype = CPU_TYPE_ARM64;
+                    fake.mh.ncmds = 3;
+                    fake.mh.sizeofcmds = sizeof(fake.text_seg) + sizeof(fake.text_sect) +
+                                         sizeof(fake.data_seg) + sizeof(fake.bad_lc);
+                    fake.text_seg.cmd = LC_SEGMENT_64;
+                    fake.text_seg.cmdsize = sizeof(fake.text_seg) + sizeof(fake.text_sect);
+                    strcpy(fake.text_seg.segname, "__TEXT");
+                    fake.text_seg.vmaddr = 0x100000000ULL;
+                    fake.text_seg.vmsize = 0x4000ULL;
+                    fake.text_seg.nsects = 1;
+                    strcpy(fake.text_sect.sectname, "__text");
+                    fake.text_sect.addr = 0x100000400ULL;
+                    fake.text_sect.size = 0x100ULL;
+                    fake.data_seg.cmd = LC_SEGMENT_64;
+                    fake.data_seg.cmdsize = sizeof(fake.data_seg);
+                    strcpy(fake.data_seg.segname, "__DATA");
+                    fake.data_seg.vmaddr = 0x100004000ULL;
+                    fake.data_seg.vmsize = 0x4000ULL;
+                    fake.bad_lc.cmd = 0x99;
+                    fake.bad_lc.cmdsize = 0x1000; /* overflows sizeofcmds */
+                    fwrite(&fake, 1, sizeof(fake), bf);
+                    fclose(bf);
+                    cnwow_binary_info_t bad_info;
+                    if (cnwow_inspect_binary_ex(bad_macho, false, &bad_info, err, sizeof(err))) {
+                        printf("  FAIL Test 1.bad truncated load command unexpectedly succeeded\n");
+                        fails++;
+                    }
+                    /* Valid cmdsizes but missing LC_UUID must also fail */
+                    fake.mh.ncmds = 2;
+                    fake.mh.sizeofcmds = sizeof(fake.text_seg) + sizeof(fake.text_sect) + sizeof(fake.data_seg);
+                    bf = fopen(bad_macho, "wb");
+                    if (bf) {
+                        fwrite(&fake, 1, sizeof(fake.mh) + fake.mh.sizeofcmds, bf);
+                        fclose(bf);
+                        if (cnwow_inspect_binary_ex(bad_macho, false, &bad_info, err, sizeof(err))) {
+                            printf("  FAIL Test 1.bad missing LC_UUID unexpectedly succeeded\n");
+                            fails++;
+                        }
+                    }
+                    unlink(bad_macho);
+                }
             }
         }
 
@@ -296,6 +331,39 @@ int main(int argc, char **argv) {
         rmdir(wtfdir);
         rmdir(tmpdir);
 
+        /* Ancestor directory literally named "World of Warcraft.app" MUST use the LAST marker for both flavor & Config.wtf (#20) */
+        {
+            char rootd[160], decoy_app[200], retail_d[240], rwtf_d[260], rwtf_f[280], nested_exec[360];
+            snprintf(rootd, sizeof(rootd), "/tmp/cnwow-nest-%d", (int)getpid());
+            snprintf(decoy_app, sizeof(decoy_app), "%s/World of Warcraft.app", rootd);
+            snprintf(retail_d, sizeof(retail_d), "%s/_retail_", decoy_app);
+            snprintf(rwtf_d, sizeof(rwtf_d), "%s/WTF", retail_d);
+            snprintf(rwtf_f, sizeof(rwtf_f), "%s/Config.wtf", rwtf_d);
+            snprintf(nested_exec, sizeof(nested_exec), "%s/World of Warcraft.app/Contents/MacOS/World of Warcraft", retail_d);
+            mkdir(rootd, 0755);
+            mkdir(decoy_app, 0755);
+            mkdir(retail_d, 0755);
+            mkdir(rwtf_d, 0755);
+            FILE *nf = fopen(rwtf_f, "wb");
+            if (nf) {
+                const char *cn = "SET portal \"CN\"\n";
+                fwrite(cn, 1, strlen(cn), nf);
+                fclose(nf);
+            }
+            char np[32] = {0};
+            if (cnwow_flavor_from_path(nested_exec) != CNWOW_FLAVOR_RETAIL ||
+                cnwow_read_wtf_value_ex(nested_exec, "portal", np, sizeof(np)) != CNWOW_WTF_OK ||
+                strcmp(np, "CN") != 0) {
+                printf("  FAIL Test 2 nested World of Warcraft.app path mismatch (portal=%s)\n", np);
+                fails++;
+            }
+            unlink(rwtf_f);
+            rmdir(rwtf_d);
+            rmdir(retail_d);
+            rmdir(decoy_app);
+            rmdir(rootd);
+        }
+
         /* Direct parent flavor classification (ancestor _retail_ must NOT spoof _classic_; APFS case-insensitive) */
         if (cnwow_flavor_from_path("/Volumes/_retail_/WoW/_classic_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_CLASSIC ||
             cnwow_flavor_from_path("/Volumes/_classic_/WoW/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft") != CNWOW_FLAVOR_FOREVER ||
@@ -354,12 +422,8 @@ int main(int argc, char **argv) {
         if (region == MAP_FAILED) { perror("mmap"); return 1; }
         memset(region, 0xAA, REG_SZ);
 
-        const uint8_t raw_cde[24] = {
-            0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
-            0x10,0,0,0, 0x01,0,0,0
-        };
         size_t off_p2 = (2 * 1024 * 1024) - 4;
-        memcpy(region + off_p2, raw_cde, 24);
+        setup_raw_cde(region + off_p2, 6u);
 
         cnwow_retail_scan_t st;
         cnwow_patch_retail_locale(getpid(), 11, &st);
@@ -383,8 +447,7 @@ int main(int argc, char **argv) {
 
         /* Out-of-range (cur > 11) raw & parsed decoys MUST be rejected (neither counted nor modified) */
         size_t off_bad_raw = 0x1400;
-        memcpy(region + off_bad_raw, raw_cde, 24);
-        write_u32(region + off_bad_raw + 4, 12u);
+        setup_raw_cde(region + off_bad_raw, 12u);
 
         size_t off_bad_parsed = 0x1800;
         write_u32(region + off_bad_parsed - 0x40, 6);
@@ -461,7 +524,7 @@ int main(int argc, char **argv) {
             memset(big, 0x11, BIG_SZ);
             for (int align = 0; align < 16; align++) {
                 size_t base_off = (size_t)(align + 1) * 4096 + (size_t)align;
-                memcpy(big + base_off, raw_cde, 24);
+                setup_raw_cde(big + base_off, 6u);
             }
             double t0 = now_ms();
             cnwow_patch_retail_locale(getpid(), 11, &st);
@@ -484,8 +547,8 @@ int main(int argc, char **argv) {
 
         const size_t t2_a = 8 * 1024 * 1024;
         const size_t t2_b = 9 * 1024 * 1024;
-        memcpy(near_reg + t2_a, raw_cde, 24);
-        memcpy(near_reg + t2_b, raw_cde, 24);
+        setup_raw_cde(near_reg + t2_a, 6u);
+        setup_raw_cde(near_reg + t2_b, 6u);
 
         cnwow_patch_retail_locale(getpid(), 11, &st);
         uint64_t exp_a = (uint64_t)(uintptr_t)(near_reg + t2_a + 4);
@@ -877,6 +940,60 @@ int main(int argc, char **argv) {
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0) {
             printf("  FAIL Test 6!\n");
             fails++;
+        }
+    }
+
+    /* ---- Test 7: Full self Mach-O disk vs in-memory parity + ADRP UBSan scan (run AFTER Test 4
+     *      so reading argv[0]'s __TEXT,__const via stdio cannot leave RAW_CDE bytes in freed heap!) ---- */
+    {
+        uint64_t sb = 0;
+        char m[32] = {0}, err[128] = {0};
+        cnwow_binary_info_t self_full, self_mem;
+        if (!cnwow_inspect_binary_ex(argv[0], true, &self_full, err, sizeof(err)) || !self_full.valid ||
+            !cnwow_get_main_base(mach_task_self(), &sb, m, sizeof(m)) ||
+            !cnwow_inspect_binary_from_task(mach_task_self(), sb, argv[0], true, &self_mem, err, sizeof(err)) ||
+            !self_mem.valid) {
+            printf("  FAIL Test 7 disk/mem self Mach-O inspect: %s\n", err);
+            fails++;
+        } else {
+            if (strcmp(self_full.uuid_str, self_mem.uuid_str) != 0 ||
+                self_full.text_vmaddr != self_mem.text_vmaddr ||
+                self_full.text_vmsize != self_mem.text_vmsize ||
+                self_full.text_sect_rva != self_mem.text_sect_rva ||
+                self_full.text_sect_size != self_mem.text_sect_size ||
+                self_full.data_rva_start != self_mem.data_rva_start ||
+                self_full.data_rva_end != self_mem.data_rva_end ||
+                self_full.data_const_start != self_mem.data_const_start ||
+                self_full.data_const_end != self_mem.data_const_end ||
+                self_full.has_override_str != self_mem.has_override_str ||
+                self_full.override_str_rva != self_mem.override_str_rva) {
+                printf("  FAIL Test 7 disk vs in-memory Mach-O mismatch!\n");
+                fails++;
+            }
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+            if (!self_mem.has_override_str || self_mem.override_str_rva == 0) {
+                printf("  FAIL Test 7 expected non-zero override_str_rva\n");
+                fails++;
+            }
+#endif
+#endif
+#endif
+            cnwow_str_ref_t refs[4];
+            uint32_t rets = 0;
+            cnwow_binary_info_t scan_bi = self_mem;
+            if (!scan_bi.has_override_str) {
+                scan_bi.has_override_str = true;
+                scan_bi.override_str_rva = scan_bi.text_sect_rva;
+            }
+            int nr = cnwow_find_override_archive_refs(mach_task_self(), sb, &scan_bi, refs, 4, &rets);
+            printf("[Test 7 Mem+ADRP] mem_str_rva=0x%llX rets=%u refs=%d\n",
+                   (unsigned long long)self_mem.override_str_rva, rets, nr);
+            if (rets == 0) {
+                printf("  FAIL Test 7 expected non-zero RET instructions in self __TEXT\n");
+                fails++;
+            }
         }
     }
 

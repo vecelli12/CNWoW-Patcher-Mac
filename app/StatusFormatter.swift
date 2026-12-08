@@ -1,8 +1,8 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.2.5"
-let kExpectedHelperVer    = "2.2.5"
+let kAppVersion           = "v2.3.0"
+let kExpectedHelperVer    = "2.3.0"
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
@@ -49,14 +49,15 @@ struct HelperState: Equatable {
     var enabled = true
     var fastGear = false
     var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial
+    var anyPermDenied = false  // true if any running proc hit EPERM/EACCES even when another proc outranks it
 
     var isConnected: Bool { phase == .ready }
     var isDaemonOutdated: Bool {
-        phase == .ready && daemonMode && helperVersion != kExpectedHelperVer
+        phase == .ready && (!daemonMode || helperVersion != kExpectedHelperVer)
     }
     var hasPermDenied: Bool {
         phase == .ready && gameRunning &&
-        (uncensorState == "perm_denied" || foreverState == "perm_denied" || retailState == "perm_denied")
+        (anyPermDenied || uncensorState == "perm_denied" || foreverState == "perm_denied" || retailState == "perm_denied")
     }
 }
 
@@ -71,11 +72,11 @@ struct DisplayStatus: Equatable {
 enum StatusFormatter {
     static func format(_ st: HelperState) -> DisplayStatus {
         if st.phase == .handshaking {
-            let text = "正在与核心服务握手验证…"
+            let text = "正在与后台服务握手验证…"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · 握手中…")
         }
         if st.phase != .ready {
-            let text = "核心服务未连接，请点击「安装免密服务」或「授权启动」"
+            let text = "后台服务未连接，请点击右下角「安装后台服务」"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         }
         if !st.sipOK {
@@ -136,8 +137,10 @@ enum StatusFormatter {
                 tone = .red
                 tray = .ready
             } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
-                tone = .green
-                tray = .active
+                let retailDone = (rState != "active" || st.retailPatchState == 1)
+                let retailProblem = (rState == "active" && (st.retailPatchState == 2 || st.retailPatchState == 4))
+                tone = retailProblem ? .orange : .green
+                tray = retailDone ? .active : .ready
             } else {
                 tone = .orange
                 tray = .ready
@@ -176,9 +179,10 @@ enum StatusFormatter {
             return DisplayStatus(text: text, tone: .green, trayMode: .active, menuTitle: "CN-WoW Patcher · \(text)")
         case "active", "locked":
             let isVerified = (effState == "active")
-            let retailWriteErr = (st.hasRetail && st.retailPatchState == 3)
-            let allVerified = isVerified && !retailWriteErr
-            let tone: StatusTone = retailWriteErr ? .orange : (isVerified ? .green : .orange)
+            let retailComplete = !st.hasRetail || st.retailPatchState == 1
+            let retailProblem = st.hasRetail && (st.retailPatchState == 2 || st.retailPatchState == 3 || st.retailPatchState == 4)
+            let allVerified = isVerified && retailComplete
+            let tone: StatusTone = (isVerified && !retailProblem) ? .green : .orange
             let tray: TrayMode = allVerified ? .active : .ready
             let text: String
             if isVerified {

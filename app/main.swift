@@ -102,12 +102,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusMenuUninstallItem: NSMenuItem!
     private var statusMenuDiskPermItem: NSMenuItem!
     private var statusMenuQuitItem: NSMenuItem!
+    private var appMenuQuitItem: NSMenuItem?
 
     private let dotSIP = StatusDotView()
     private let lblSIP = NSTextField(labelWithString: "SIP：检测中…")
     private let dotHelper = StatusDotView()
-    private let lblHelper = NSTextField(labelWithString: "核心服务：未连接")
-    private let btnAuth = NSButton(title: "授权启动", target: nil, action: nil)
+    private let lblHelper = NSTextField(labelWithString: "后台服务：未连接")
 
     private let dotBnet = StatusDotView()
     private let lblBnet = NSTextField(labelWithString: "战网：检测中…")
@@ -115,25 +115,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let btnStart = PrimaryButton(frame: .zero)
 
     private let dotStatus = StatusDotView()
-    private let lblStatus = NSTextField(labelWithString: "等待核心服务启动…")
+    private let lblStatus = NSTextField(labelWithString: "等待后台服务启动…")
     private let lblSwitch = NSTextField(labelWithString: "反和谐")
     private let swEnable = NSSwitch()
 
     private let lblHint = NSTextField(labelWithString: "")
     private let btnDiskPerm = NSButton(title: "打开权限设置", target: nil, action: nil)
     private let btnLog = NSButton(title: "日志", target: nil, action: nil)
-    private let btnDaemon = NSButton(title: "免密服务", target: nil, action: nil)
+    private let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
 
     private let client = HelperClient()
     private var latestState = HelperState()
     private var logLines: [String] = []
     private var pendingDaemonVerify = false
+    private var daemonVerifyGen: UInt64 = 0
+    private var pendingOpenBattleNet = false
     private var daemonHandshakeTimedOut = false
     private var daemonOpInProgress = false
     private var cachedLocalSIP: Bool? = nil
     private var probingLocalSIP = false
     private var uncensorEnabled = true
-    private var launchingHelper = false
     private var pollTimer: Timer?
 
     private var bundledHelperPath: String {
@@ -153,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         applyDockPolicy()
+        buildMainMenu()
         buildMainWindow()
         buildStatusItem()
 
@@ -160,22 +162,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
             self?.latestState.phase = .disconnected
-            self?.appendLog("[系统] 与核心服务断开连接")
+            if self?.daemonOpInProgress != true {
+                self?.pendingOpenBattleNet = false
+            }
+            self?.appendLog("[系统] 与后台服务断开连接")
             self?.refreshLocalIndicators()
         }
 
         probeLocalSIPOnce()
         refreshLocalIndicators()
-        // Never auto-prompt admin password on first launch; connect silently if helper is already running
-        connectOrStartHelper(interactive: false)
+        // Never auto-prompt admin password on first launch; connect silently if LaunchDaemon is already running
+        if client.connect() {
+            appendLog("[系统] 正在与后台服务握手…")
+        }
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.client.isConnected {
                 self.client.sendCommand("PING")
-            } else if !self.client.isSocketOpen {
+            } else if !self.client.isSocketOpen && !self.daemonOpInProgress {
                 if self.client.connect() {
-                    self.appendLog("[系统] 已重新连接到核心服务")
+                    self.appendLog("[系统] 已重新连接到后台服务")
                 } else {
                     self.refreshLocalIndicators()
                 }
@@ -203,6 +210,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: - Build UI
+    private func buildMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "CN-WoW Patcher")
+        appMenu.addItem(withTitle: "隐藏 CN-WoW Patcher", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuQuitItem = quitItem
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     private func buildMainWindow() {
         let W: CGFloat = 576
         let H: CGFloat = 388
@@ -224,7 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.layer?.backgroundColor = NSColor.bgDark.cgColor
         mainWindow.contentView = root
 
-        let topLbl = NSTextField(labelWithString: "保持本程序或免密服务运行，从战网正常启动游戏即可自动生效")
+        let topLbl = NSTextField(labelWithString: "安装后台服务后开机静默待命，从战网正常启动游戏即可自动生效")
         topLbl.font = NSFont.systemFont(ofSize: 13)
         topLbl.textColor = .textMuted
         topLbl.alignment = .center
@@ -249,16 +281,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dotHelper.frame = NSRect(x: 236, y: 56, width: 12, height: 12)
         lblHelper.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         lblHelper.textColor = .textLight
-        lblHelper.frame = NSRect(x: 254, y: 53, width: 180, height: 18)
+        lblHelper.frame = NSRect(x: 254, y: 53, width: card.bounds.width - 266, height: 18)
         card.addSubview(dotHelper)
         card.addSubview(lblHelper)
-
-        btnAuth.bezelStyle = .rounded
-        btnAuth.controlSize = .small
-        btnAuth.target = self
-        btnAuth.action = #selector(onAuthClicked)
-        btnAuth.frame = NSRect(x: card.bounds.width - 88, y: 50, width: 76, height: 24)
-        card.addSubview(btnAuth)
 
         let div = NSView(frame: NSRect(x: 14, y: 43, width: card.bounds.width - 28, height: 1))
         div.wantsLayer = true
@@ -389,11 +414,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusMenuHideDockItem.state = hideDockIcon ? .on : .off
         menu.addItem(statusMenuHideDockItem)
 
-        statusMenuDaemonItem = NSMenuItem(title: "安装免密后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
+        statusMenuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
         statusMenuDaemonItem.target = self
         menu.addItem(statusMenuDaemonItem)
 
-        statusMenuUninstallItem = NSMenuItem(title: "卸载免密后台服务", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
+        statusMenuUninstallItem = NSMenuItem(title: "卸载后台服务", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
         statusMenuUninstallItem.target = self
         statusMenuUninstallItem.isHidden = true
         menu.addItem(statusMenuUninstallItem)
@@ -404,7 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(statusMenuDiskPermItem)
 
         menu.addItem(.separator())
-        statusMenuQuitItem = NSMenuItem(title: "彻底退出", action: #selector(onQuitApp), keyEquivalent: "q")
+        statusMenuQuitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
         statusMenuQuitItem.target = self
         menu.addItem(statusMenuQuitItem)
 
@@ -450,8 +475,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var ok = false
             do {
                 try p.run()
-                p.waitUntilExit()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
                 let text = String(data: data, encoding: .utf8) ?? ""
                 ok = text.contains("Debugging Restrictions: disabled") || text.contains("status: disabled")
             } catch {
@@ -475,46 +500,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - State & Indicators Rendering
     private func refreshLocalIndicators() {
         if client.isSocketOpen { return }
+        let statusText: String
+        var statusTone: StatusTone = .orange
         if let sipOK = cachedLocalSIP {
             dotSIP.color = sipOK ? .dotGreen : .dotRed
             lblSIP.stringValue = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
             if !sipOK {
-                lblStatus.stringValue = "请先在恢复模式执行 csrutil enable --without debug"
+                statusText = "请先在恢复模式执行 csrutil enable --without debug"
+                statusTone = .red
+            } else if daemonOpInProgress {
+                statusText = "正在维护后台服务，请稍候…"
+            } else if pendingDaemonVerify {
+                statusText = "正在连接并校验后台服务，请稍候…"
             } else if daemonHandshakeTimedOut && DaemonManager.isLaunchDaemonInstalled {
-                lblStatus.stringValue = "后台服务已注册但未就绪，请点击「重装免密服务」或从菜单栏卸载"
+                statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
             } else if DaemonManager.isLaunchDaemonInstalled {
-                lblStatus.stringValue = "检测到旧版或未运行的后台服务，请点击「重装免密服务」"
+                statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
             } else {
-                lblStatus.stringValue = "请点击「安装免密服务」或右上角「授权启动」"
+                statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
             }
         } else {
             dotSIP.color = .dotGray
             lblSIP.stringValue = "SIP：检测中…"
-            lblStatus.stringValue = "正在检测系统环境…"
+            if daemonOpInProgress {
+                statusText = "正在维护后台服务，请稍候…"
+            } else if pendingDaemonVerify {
+                statusText = "正在连接并校验后台服务，请稍候…"
+            } else {
+                statusText = "正在检测系统环境…"
+            }
             probeLocalSIPOnce()
         }
 
+        lblStatus.stringValue = statusText
+        lblStatus.toolTip = statusText
+        dotStatus.color = .forTone(statusTone)
+
         dotHelper.color = .dotOrange
-        lblHelper.stringValue = "核心服务：未连接"
-        btnAuth.isHidden = false
+        if daemonOpInProgress {
+            lblHelper.stringValue = "后台服务：维护中…"
+        } else if pendingDaemonVerify {
+            lblHelper.stringValue = "后台服务：等待握手…"
+        } else {
+            lblHelper.stringValue = "后台服务：未连接"
+        }
         swEnable.isEnabled = false
         statusMenuEnableItem?.isEnabled = false
-        statusMenuQuitItem?.title = "彻底退出"
+        statusMenuQuitItem?.title = "退出界面"
+        appMenuQuitItem?.title = "退出界面"
 
         let bnet = isBattleNetRunningLocally()
         dotBnet.color = bnet ? .dotGreen : .dotGray
         lblBnet.stringValue = bnet ? "战网：运行中" : "战网：未运行"
 
-        dotStatus.color = .dotOrange
         btnDiskPerm.isHidden = true
         statusMenuDiskPermItem?.isHidden = true
         lblHint.frame = NSRect(x: 26, y: 58, width: (mainWindow.contentView?.bounds.width ?? 480) - 52, height: 20)
         lblHint.stringValue = bnet
-            ? "授权启动或安装免密服务后，从战网启动游戏即可自动生效"
-            : "启动后台服务后点击上方「打开战网」，从战网正常进入游戏"
+            ? "安装后台服务后，从战网启动游戏即可自动生效"
+            : "安装后台服务后点击上方「打开战网」，从战网正常进入游戏"
         lblHint.textColor = bnet ? .hintGold : .textMuted
-        statusItem.button?.image = makeTrayImage(mode: .ready)
-        statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
+        statusItem.button?.image = makeTrayImage(mode: .paused)
+        if daemonOpInProgress {
+            statusMenuInfoItem.title = "CN-WoW Patcher · 维护中…"
+        } else if pendingDaemonVerify {
+            statusMenuInfoItem.title = "CN-WoW Patcher · 等待握手…"
+        } else {
+            statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
+        }
         updateDaemonButtonTitle()
     }
 
@@ -522,13 +575,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         latestState = st
         swEnable.isEnabled = st.isConnected
         statusMenuEnableItem?.isEnabled = st.isConnected
-        statusMenuQuitItem?.title = (st.isConnected && st.daemonMode) ? "关闭界面（后台继续运行）" : "彻底退出"
+        let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : "退出界面"
+        statusMenuQuitItem?.title = quitTitle
+        appMenuQuitItem?.title = quitTitle
 
         if st.phase == .handshaking {
             let disp = StatusFormatter.format(st)
             dotHelper.color = .dotOrange
-            lblHelper.stringValue = "核心服务：握手中…"
-            btnAuth.isHidden = true
+            lblHelper.stringValue = "后台服务：握手中…"
             dotStatus.color = .forTone(disp.tone)
             lblStatus.stringValue = disp.text
             lblStatus.toolTip = disp.text
@@ -542,11 +596,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             daemonHandshakeTimedOut = false
             if pendingDaemonVerify && st.daemonMode {
                 pendingDaemonVerify = false
+                daemonVerifyGen &+= 1
                 if st.helperVersion == kExpectedHelperVer {
-                    appendLog("[系统] 免密后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
+                    appendLog("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
                 } else {
                     let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
                     appendLog("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
+                }
+            }
+            if pendingOpenBattleNet {
+                pendingOpenBattleNet = false
+                if st.sipOK {
+                    client.sendCommand("WAKE")
+                    launchBattleNetNow()
                 }
             }
         }
@@ -562,16 +624,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         dotHelper.color = st.isConnected ? (st.isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
         if !st.isConnected {
-            lblHelper.stringValue = "核心服务：未连接"
+            lblHelper.stringValue = "后台服务：未连接"
         } else if st.isDaemonOutdated {
             let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
-            lblHelper.stringValue = "后台服务待更新 (\(verLabel))"
-        } else if st.daemonMode {
-            lblHelper.stringValue = st.fastGear ? "后台常驻 · 待命" : "后台常驻 · 省电"
+            lblHelper.stringValue = st.daemonMode ? "后台服务待更新 (\(verLabel))" : "检测到旧按需服务，请安装常驻"
         } else {
-            lblHelper.stringValue = "核心服务：运行中"
+            lblHelper.stringValue = st.fastGear ? "后台常驻 · 待命" : "后台常驻 · 省电"
         }
-        btnAuth.isHidden = st.isConnected
 
         dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
         lblBnet.stringValue = st.bnetRunning ? "战网：运行中" : "战网：未运行"
@@ -581,9 +640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusMenuDiskPermItem?.isHidden = !showPermGuide
         lblHint.frame = NSRect(x: 26, y: 58, width: showPermGuide ? (contentW - 156) : (contentW - 52), height: 20)
         if showPermGuide {
-            lblHint.stringValue = st.daemonMode
-                ? "请勾选 com.cnwow.patcher.helper 放行外置盘，再重启游戏"
-                : "请勾选 cnwow-helper（或安装免密服务）放行外置盘，再重启游戏"
+            lblHint.stringValue = "请勾选 \(kLaunchDaemonLabel) 放行外置盘，再重启游戏"
             lblHint.textColor = .dotOrange
         } else if !st.enabled {
             lblHint.stringValue = "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效"
@@ -605,37 +662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateDaemonButtonTitle()
     }
 
-    // MARK: - Daemon & On-Demand Helper Actions
-    private func connectOrStartHelper(interactive: Bool) {
-        if client.connect() {
-            appendLog("[系统] 正在与核心服务握手…")
-            return
-        }
-        guard interactive, !launchingHelper else { return }
-        launchingHelper = true
-
-        let bin = bundledHelperPath
-        guard FileManager.default.isExecutableFile(atPath: bin) else {
-            launchingHelper = false
-            appendLog("[错误] 找不到核心组件: \(bin)")
-            return
-        }
-
-        DaemonManager.launchOnDemandHelper(
-            bin: bin,
-            connectFn: { [weak self] in self?.client.connect() == true },
-            onAuthorizedAndConnected: { [weak self] in
-                self?.launchingHelper = false
-                self?.appendLog("[系统] 按需核心服务已启动，正在握手确认…")
-            },
-            onFailure: { [weak self] msg, isAuthCancel in
-                self?.launchingHelper = false
-                self?.appendLog(isAuthCancel ? "[提示] \(msg)" : "[错误] \(msg)")
-                self?.refreshLocalIndicators()
-            }
-        )
-    }
-
+    // MARK: - LaunchDaemon Lifecycle Actions
     private func updateDaemonButtonTitle() {
         let installed = DaemonManager.isLaunchDaemonInstalled
         btnDaemon.isEnabled = !daemonOpInProgress
@@ -647,20 +674,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         if latestState.isDaemonOutdated {
-            btnDaemon.title = "更新后台服务"
-            statusMenuDaemonItem?.title = "更新免密后台服务到 \(kAppVersion)"
-            statusMenuUninstallItem?.isHidden = !installed
+            if installed {
+                btnDaemon.title = "更新后台服务"
+                statusMenuDaemonItem?.title = "更新后台服务到 \(kAppVersion)"
+                statusMenuUninstallItem?.isHidden = false
+            } else {
+                btnDaemon.title = "安装后台服务"
+                statusMenuDaemonItem?.title = "安装后台服务（一次授权，后续免密）"
+                statusMenuUninstallItem?.isHidden = true
+            }
         } else if installed && !latestState.isConnected {
-            btnDaemon.title = "重装免密服务"
-            statusMenuDaemonItem?.title = "重装免密后台服务 (\(kAppVersion))"
+            btnDaemon.title = "重装后台服务"
+            statusMenuDaemonItem?.title = "重装后台服务 (\(kAppVersion))"
             statusMenuUninstallItem?.isHidden = false
         } else if installed {
-            btnDaemon.title = "卸载免密服务"
-            statusMenuDaemonItem?.title = "卸载免密后台服务"
+            btnDaemon.title = "卸载后台服务"
+            statusMenuDaemonItem?.title = "卸载后台服务"
             statusMenuUninstallItem?.isHidden = true
         } else {
-            btnDaemon.title = "安装免密服务"
-            statusMenuDaemonItem?.title = "安装免密后台服务（下次免输密码）"
+            btnDaemon.title = "安装后台服务"
+            statusMenuDaemonItem?.title = "安装后台服务（一次授权，后续免密）"
             statusMenuUninstallItem?.isHidden = true
         }
     }
@@ -668,9 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func onOpenFullDiskAccess() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
-            let helperName = latestState.daemonMode ? "com.cnwow.patcher.helper" : "cnwow-helper"
-            let helperPath = latestState.daemonMode ? kPrivilegedHelperPath : bundledHelperPath
-            appendLog("[提示] 已打开「完全磁盘访问权限」，请勾选 \(helperName)（如未出现，点 + 并按 Cmd+Shift+G 添加 \(helperPath)）")
+            appendLog("[提示] 已打开「完全磁盘访问权限」，请勾选 \(kLaunchDaemonLabel)（如未出现，点 + 并按 Cmd+Shift+G 添加 \(kPrivilegedHelperPath)）")
         }
     }
 
@@ -684,8 +715,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         daemonOpInProgress = true
+        pendingDaemonVerify = false
+        pendingOpenBattleNet = false
+        daemonVerifyGen &+= 1
         daemonHandshakeTimedOut = false
         updateDaemonButtonTitle()
+        refreshLocalIndicators()
 
         let cmd = DaemonManager.makeUninstallScript()
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
@@ -693,8 +728,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.daemonOpInProgress = false
             if ok {
                 self.pendingDaemonVerify = false
-                self.appendLog("[系统] 已卸载免密后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
-                self.client.disconnect(sendQuit: false)
+                self.daemonVerifyGen &+= 1
+                self.appendLog("[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
+                self.client.disconnect()
                 self.updateDaemonButtonTitle()
                 self.refreshLocalIndicators()
             } else {
@@ -702,60 +738,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.appendLog("[错误] 卸载失败: \(err)")
                 }
                 self.updateDaemonButtonTitle()
+                self.refreshLocalIndicators()
             }
         }
     }
 
-    @objc private func onToggleDaemon() {
+    private func installOrUpdateDaemon(openBattleNetOnReady: Bool = false) {
         guard !daemonOpInProgress else {
             appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
             return
         }
-        if DaemonManager.isLaunchDaemonInstalled && latestState.isConnected && !latestState.isDaemonOutdated {
-            performUninstallDaemon()
-            return
-        }
-
         daemonOpInProgress = true
+        pendingDaemonVerify = false
+        pendingOpenBattleNet = openBattleNetOnReady
+        daemonVerifyGen &+= 1
         daemonHandshakeTimedOut = false
         updateDaemonButtonTitle()
+        refreshLocalIndicators()
 
         let cmd = DaemonManager.makeInstallScript(srcBin: bundledHelperPath)
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
             self.daemonOpInProgress = false
             if ok {
+                self.daemonVerifyGen &+= 1
+                let expectedGen = self.daemonVerifyGen
                 self.pendingDaemonVerify = true
                 self.appendLog("[系统] 后台文件已部署至 \(kPrivilegedHelperPath)，正在等待 v\(kExpectedHelperVer) 握手校验…")
                 self.updateDaemonButtonTitle()
+                self.refreshLocalIndicators()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    _ = self?.client.connect()
+                    guard let self = self, self.daemonVerifyGen == expectedGen, !self.client.isSocketOpen else { return }
+                    _ = self.client.connect()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-                    guard let self = self, self.pendingDaemonVerify else { return }
+                    guard let self = self, self.pendingDaemonVerify, self.daemonVerifyGen == expectedGen else { return }
                     self.pendingDaemonVerify = false
+                    self.pendingOpenBattleNet = false
                     self.daemonHandshakeTimedOut = true
-                    self.appendLog("[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装免密服务」或卸载")
+                    self.appendLog("[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载")
                     self.refreshLocalIndicators()
                 }
             } else {
+                self.pendingOpenBattleNet = false
                 if !err.isEmpty {
-                    self.appendLog("[错误] 安装或更新免密服务失败: \(err)")
+                    self.appendLog("[错误] 安装或更新后台服务失败: \(err)")
                 }
                 self.updateDaemonButtonTitle()
+                self.refreshLocalIndicators()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self = self, !self.client.isSocketOpen else { return }
+                    guard let self = self, !self.daemonOpInProgress, !self.client.isSocketOpen else { return }
                     _ = self.client.connect()
                 }
             }
         }
     }
 
-    // MARK: - User Actions
-    @objc private func onAuthClicked() {
-        connectOrStartHelper(interactive: true)
+    @objc private func onToggleDaemon() {
+        if DaemonManager.isLaunchDaemonInstalled && latestState.isConnected && !latestState.isDaemonOutdated {
+            performUninstallDaemon()
+            return
+        }
+        installOrUpdateDaemon()
     }
 
+    // MARK: - User Actions
     @objc private func onSwitchEnableChanged() {
         guard latestState.isConnected else {
             swEnable.state = uncensorEnabled ? .on : .off
@@ -787,15 +834,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func onOpenBattleNet() {
         if !client.isConnected {
             NSApp.activate(ignoringOtherApps: true)
+            if daemonOpInProgress || pendingDaemonVerify {
+                let alert = NSAlert()
+                alert.messageText = "后台服务正在部署中"
+                alert.informativeText = "后台服务维护操作尚未完成，请等待片刻亮绿灯后再进游戏；也可以先打开战网。"
+                alert.addButton(withTitle: "好，稍候再开")
+                alert.addButton(withTitle: "仍打开战网")
+                if alert.runModal() != .alertSecondButtonReturn {
+                    return
+                }
+                launchBattleNetNow()
+                return
+            }
+            let actionTitle = DaemonManager.isLaunchDaemonInstalled ? "重装后台服务" : "安装后台服务"
             let alert = NSAlert()
-            alert.messageText = "核心服务尚未启动"
-            alert.informativeText = "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「安装免密服务」或「立即授权」，也可以先打开战网更新客户端。"
-            alert.addButton(withTitle: "立即授权")
+            alert.messageText = "后台服务尚未运行"
+            alert.informativeText = "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。"
+            alert.addButton(withTitle: actionTitle)
             alert.addButton(withTitle: "仍打开战网")
             alert.addButton(withTitle: "取消")
             let resp = alert.runModal()
             if resp == .alertFirstButtonReturn {
-                connectOrStartHelper(interactive: true)
+                installOrUpdateDaemon(openBattleNetOnReady: true)
                 return
             } else if resp != .alertSecondButtonReturn {
                 return
@@ -804,6 +864,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             client.sendCommand("WAKE")
         }
 
+        launchBattleNetNow()
+    }
+
+    private func launchBattleNetNow() {
         BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in
             guard let self = self else { return }
             if let error = error {
@@ -864,6 +928,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let lw = logWindow {
             var pt = mainWindow.frame.origin
             pt.x += mainWindow.frame.width + 12
+            if let vis = (mainWindow.screen ?? NSScreen.main)?.visibleFrame {
+                if pt.x + lw.frame.width > vis.maxX {
+                    pt.x = mainWindow.frame.minX - lw.frame.width - 12
+                }
+                let maxX = max(vis.minX, vis.maxX - lw.frame.width)
+                let maxY = max(vis.minY, vis.maxY - lw.frame.height)
+                pt.x = min(max(pt.x, vis.minX), maxX)
+                pt.y = min(max(pt.y, vis.minY), maxY)
+            }
             lw.setFrameOrigin(pt)
             NSApp.activate(ignoringOtherApps: true)
             lw.makeKeyAndOrderFront(nil)
@@ -904,11 +977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func onQuitApp() {
-        if !latestState.daemonMode {
-            client.disconnect(sendQuit: true)
-        } else {
-            client.disconnect(sendQuit: false)
-        }
+        client.disconnect()
         NSApp.terminate(nil)
     }
 }

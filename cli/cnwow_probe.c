@@ -354,7 +354,7 @@ static int cmd_refdump(void) {
             if (pc <= ref || (win[i] & 0xfc000000u) != 0x94000000u) continue;
             int32_t imm26 = (int32_t)(win[i] & 0x03ffffffu);
             if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
-            uint64_t tgt = pc + (uint64_t)((int64_t)imm26 << 2);
+            uint64_t tgt = pc + ((uint64_t)(int64_t)imm26 << 2);
             printf("\n--- BL @0x%llX -> 0x%llX ---\n", (unsigned long long)pc, (unsigned long long)tgt);
             dump_insns(task, base, tgt, 48, 0);
             shown++;

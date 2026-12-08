@@ -50,18 +50,25 @@ static bool ends_with(const char *str, const char *suffix) {
     return strcmp(str + slen - suflen, suffix) == 0;
 }
 
-cnwow_flavor_t cnwow_flavor_from_path(const char *path) {
-    if (!path) return CNWOW_FLAVOR_UNKNOWN;
-    /* Inspect ONLY the direct parent directory of World of Warcraft.app so ancestor names
-     * like /Volumes/_retail_/WoW/_classic_/World of Warcraft.app cannot spoof flavor. */
+static const char *find_last_wow_app_marker(const char *path, bool require_trailing_slash) {
+    if (!path) return NULL;
     const char *needle = "/World of Warcraft.app";
+    size_t nlen = strlen(needle);
     const char *app_marker = NULL;
     for (const char *p = path; (p = strstr(p, needle)) != NULL; p++) {
-        char after = p[strlen(needle)];
-        if (after == '/' || after == '\0') {
+        char after = p[nlen];
+        if (after == '/' || (!require_trailing_slash && after == '\0')) {
             app_marker = p;
         }
     }
+    return app_marker;
+}
+
+cnwow_flavor_t cnwow_flavor_from_path(const char *path) {
+    if (!path) return CNWOW_FLAVOR_UNKNOWN;
+    /* Inspect ONLY the direct parent directory of the last World of Warcraft.app so ancestor names
+     * like /Volumes/_retail_/WoW/_classic_/World of Warcraft.app cannot spoof flavor. */
+    const char *app_marker = find_last_wow_app_marker(path, false);
     if (!app_marker || app_marker == path) return CNWOW_FLAVOR_OTHER;
 
     const char *dir_end = app_marker;
@@ -96,7 +103,7 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
     if (!exec_path || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
     out[0] = '\0';
 
-    const char *app_marker = strstr(exec_path, "/World of Warcraft.app/");
+    const char *app_marker = find_last_wow_app_marker(exec_path, true);
     if (!app_marker || app_marker == exec_path) return CNWOW_WTF_NOT_FOUND;
 
     size_t dir_len = (size_t)(app_marker - exec_path);
@@ -315,9 +322,16 @@ static bool parse_macho_load_commands(
     uint64_t dconst_vmaddr = 0, dconst_vmsize = 0;
 
     size_t pos = 0;
-    for (uint32_t i = 0; i < mh->ncmds && pos + sizeof(struct load_command) <= mh->sizeofcmds; i++) {
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (pos + sizeof(struct load_command) > mh->sizeofcmds) {
+            if (errbuf) snprintf(errbuf, errcap, "Mach-O Load Commands 截断");
+            return false;
+        }
         const struct load_command *lc = (const struct load_command *)(cmds + pos);
-        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > mh->sizeofcmds) break;
+        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > mh->sizeofcmds - pos) {
+            if (errbuf) snprintf(errbuf, errcap, "Mach-O Load Command 长度异常");
+            return false;
+        }
 
         if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
             const struct uuid_command *uc = (const struct uuid_command *)lc;
@@ -357,16 +371,23 @@ static bool parse_macho_load_commands(
         pos += lc->cmdsize;
     }
 
-    if (!have_text || !have_data || out->text_sect_size == 0 ||
+    if (!have_text || !have_data || out->text_sect_size == 0 || out->uuid_str[0] == '\0' ||
         text_sect_vmaddr < out->text_vmaddr || data_vmaddr < out->text_vmaddr) {
-        if (errbuf) snprintf(errbuf, errcap, "缺少 __TEXT / __text / __DATA 段信息");
+        if (errbuf) snprintf(errbuf, errcap, "缺少 __TEXT / __text / __DATA 段或 LC_UUID 信息");
+        return false;
+    }
+    uint64_t text_rva = text_sect_vmaddr - out->text_vmaddr;
+    if (text_rva > out->text_vmsize || out->text_sect_size > out->text_vmsize - text_rva ||
+        data_vmsize > UINT64_MAX - (data_vmaddr - out->text_vmaddr)) {
+        if (errbuf) snprintf(errbuf, errcap, "Mach-O 段地址边界异常");
         return false;
     }
 
-    out->text_sect_rva  = text_sect_vmaddr - out->text_vmaddr;
+    out->text_sect_rva  = text_rva;
     out->data_rva_start = data_vmaddr - out->text_vmaddr;
     out->data_rva_end   = out->data_rva_start + data_vmsize;
-    if (dconst_vmsize > 0 && dconst_vmaddr >= out->text_vmaddr) {
+    if (dconst_vmsize > 0 && dconst_vmaddr >= out->text_vmaddr &&
+        dconst_vmsize <= UINT64_MAX - (dconst_vmaddr - out->text_vmaddr)) {
         out->data_const_start = dconst_vmaddr - out->text_vmaddr;
         out->data_const_end   = out->data_const_start + dconst_vmsize;
     }
@@ -483,7 +504,8 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
 
     struct mach_header_64 mh;
     if (fread(&mh, sizeof(mh), 1, fp) != 1 || mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 ||
-        mh.sizeofcmds == 0 || mh.sizeofcmds > 1024u * 1024u) {
+        mh.sizeofcmds == 0 || mh.sizeofcmds > 1024u * 1024u ||
+        sizeof(mh) + (uint64_t)mh.sizeofcmds > slice_size) {
         if (errbuf) snprintf(errbuf, errcap, "arm64 Mach-O Header 校验失败");
         fclose(fp);
         return false;
@@ -511,15 +533,18 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
 
     /* Search __TEXT,__cstring for overrideArchive only when requested (skipped on cached launches) */
     if (scan_strings && cs.cstring_size > 0 && cs.cstring_size <= 32ULL * 1024ULL * 1024ULL &&
-        cs.cstring_vmaddr >= out->text_vmaddr && cs.cstring_fileoff + cs.cstring_size <= slice_size) {
-        uint8_t *cbuf = (uint8_t *)malloc((size_t)cs.cstring_size);
-        if (cbuf) {
-            if (fseeko(fp, (off_t)(slice_off + cs.cstring_fileoff), SEEK_SET) == 0 &&
-                fread(cbuf, 1, (size_t)cs.cstring_size, fp) == (size_t)cs.cstring_size) {
-                find_override_archive_in_cstring(cbuf, (size_t)cs.cstring_size,
-                                                 cs.cstring_vmaddr - out->text_vmaddr, out);
+        cs.cstring_vmaddr >= out->text_vmaddr &&
+        cs.cstring_fileoff <= slice_size && cs.cstring_size <= slice_size - cs.cstring_fileoff) {
+        uint64_t cs_rva = cs.cstring_vmaddr - out->text_vmaddr;
+        if (cs_rva <= out->text_vmsize && cs.cstring_size <= out->text_vmsize - cs_rva) {
+            uint8_t *cbuf = (uint8_t *)malloc((size_t)cs.cstring_size);
+            if (cbuf) {
+                if (fseeko(fp, (off_t)(slice_off + cs.cstring_fileoff), SEEK_SET) == 0 &&
+                    fread(cbuf, 1, (size_t)cs.cstring_size, fp) == (size_t)cs.cstring_size) {
+                    find_override_archive_in_cstring(cbuf, (size_t)cs.cstring_size, cs_rva, out);
+                }
+                free(cbuf);
             }
-            free(cbuf);
         }
     }
 
@@ -689,7 +714,7 @@ static bool decode_adrp(uint32_t insn, uint64_t pc_rva, int *out_rd, uint64_t *o
     uint32_t immhi = (insn >> 5) & 0x7ffffu;
     int32_t imm21 = (int32_t)((immhi << 2) | immlo);
     if (imm21 & 0x100000) imm21 |= (int32_t)0xffe00000u;
-    uint64_t page = (pc_rva & ~0xFFFULL) + (uint64_t)((int64_t)imm21 << 12);
+    uint64_t page = (pc_rva & ~0xFFFULL) + ((uint64_t)(int64_t)imm21 << 12);
     *out_rd = rd;
     *out_page_rva = page;
     return true;
@@ -1175,7 +1200,7 @@ bool cnwow_auto_calibrate(
                 int32_t imm26 = (int32_t)(insn & 0x03ffffffu);
                 if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
                 uint64_t pc = win_start + (uint64_t)i * 4;
-                ctor_rva = pc + (uint64_t)((int64_t)imm26 << 2);
+                ctor_rva = pc + ((uint64_t)(int64_t)imm26 << 2);
                 break;
             }
         }

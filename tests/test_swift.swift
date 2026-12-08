@@ -13,22 +13,22 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.2.5 READY parses cleanly
+    // 1. Slim v2.3.0 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.5\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.3.0\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.2.5" && !st.isDaemonOutdated, "current v2.2.5 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.3.0" && !st.isDaemonOutdated, "current v2.3.0 metadata")
 
-    // 2. Connecting to an older v2.2.4, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
-    var stPrev224 = HelperState()
+    // 2. Connecting to an older v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev225 = HelperState()
     _ = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.4\tenabled=1",
-        into: &stPrev224
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.5\tenabled=1",
+        into: &stPrev225
     )
-    check(stPrev224.phase == .ready && stPrev224.helperVersion == "2.2.4" && stPrev224.isDaemonOutdated, "old v2.2.4 daemon detected as outdated")
+    check(stPrev225.phase == .ready && stPrev225.helperVersion == "2.2.5" && stPrev225.isDaemonOutdated, "old v2.2.5 daemon detected as outdated")
 
     var stPrev = HelperState()
     _ = HelperClient.parseProtocolLine(
@@ -44,6 +44,14 @@ func testReadyAndUpgradeDetection() {
     )
     check(stOld.phase == .ready && stOld.helperVersion == "2.0.0" && stOld.isDaemonOutdated, "old v2.0.0 daemon detected as outdated")
 
+    // 3. Legacy on-demand helper (daemon=0) from prior versions must ALSO prompt installing permanent daemon
+    var stLegacyOnDemand = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=0\tver=2.2.5\tenabled=1",
+        into: &stLegacyOnDemand
+    )
+    check(stLegacyOnDemand.phase == .ready && !stLegacyOnDemand.daemonMode && stLegacyOnDemand.isDaemonOutdated, "legacy on-demand helper flagged for daemon install")
+
     print("  [OK] READY key-value parsing & backward-compatible outdated daemon detection")
 }
 
@@ -54,10 +62,10 @@ func testStatusFormatterMatrix() {
     let dHandshake = StatusFormatter.format(st)
     check(dHandshake.tone == .orange && dHandshake.text.contains("握手"), "handshaking tone/text")
 
-    // Disconnected
+    // Disconnected (single-mode LaunchDaemon guidance only, zero on-demand prompt)
     st.phase = .disconnected
     let dDisc = StatusFormatter.format(st)
-    check(dDisc.tone == .orange && dDisc.trayMode == .paused, "disconnected tone/tray")
+    check(dDisc.tone == .orange && dDisc.trayMode == .paused && dDisc.text.contains("安装后台服务") && !dDisc.text.contains("授权启动"), "disconnected tone/tray/text")
 
     // SIP blocked
     st.phase = .ready
@@ -145,21 +153,39 @@ func testStatusFormatterMatrix() {
     let dMix4 = StatusFormatter.format(st)
     check(dMix4.tone == .red && dMix4.text == "无限服：已验证 · 正式服：未命中", "got: \(dMix4.text)")
 
-    // Single Retail verified + write_failed (rpatch=3) -> NOT green
+    // Single Retail verified: verify all 5 retailPatchState values on BOTH main window & menu bar (#13)
     st.hasForever = false
     st.hasRetail = true
     st.uncensorState = "active"
     st.retailState = "active"
-    st.retailPatchState = 3
+
+    st.retailPatchState = 0 // scanning -> tray .ready (not full green), menuTitle shows scanning
+    let dRScan = StatusFormatter.format(st)
+    check(dRScan.tone == .green && dRScan.trayMode == .ready && dRScan.menuTitle.contains("扫描中"), "retail scanning menu: \(dRScan.menuTitle)")
+
+    st.retailPatchState = 2 // gave_up -> orange, tray .ready, menuTitle shows 未匹配
+    let dRMiss = StatusFormatter.format(st)
+    check(dRMiss.tone == .orange && dRMiss.trayMode == .ready && dRMiss.menuTitle.contains("未匹配"), "retail gave_up menu: \(dRMiss.menuTitle)")
+
+    st.retailPatchState = 3 // write_failed -> orange, tray .ready, menuTitle shows 写入失败
     let dRWf = StatusFormatter.format(st)
-    check(dRWf.tone == .orange && dRWf.trayMode == .ready && dRWf.text.contains("写入失败"), "retail write_failed")
+    check(dRWf.tone == .orange && dRWf.trayMode == .ready && dRWf.text.contains("写入失败") && dRWf.menuTitle.contains("写入失败"), "retail write_failed")
 
-    // Single Retail verified + rpatch=1 (12.0) -> green
-    st.retailPatchState = 1
+    st.retailPatchState = 4 // partial -> orange, tray .ready, menuTitle shows 部分
+    let dRPart = StatusFormatter.format(st)
+    check(dRPart.tone == .orange && dRPart.trayMode == .ready && dRPart.menuTitle.contains("部分"), "retail partial menu: \(dRPart.menuTitle)")
+
+    st.retailPatchState = 1 // 12.0 complete -> green + .active + active menuTitle
     let dROk = StatusFormatter.format(st)
-    check(dROk.tone == .green && dROk.trayMode == .active && dROk.text.contains("12.0"), "retail 12.0 green")
+    check(dROk.tone == .green && dROk.trayMode == .active && dROk.text.contains("12.0") && dROk.menuTitle == "已生效 · 反和谐运行中", "retail 12.0 green")
 
-    print("  [OK] 14 StatusFormatter single-box & dual-box state assertions passed")
+    // Same-flavor dual-box: need_restart outranks perm_denied in uncensor/rstate, but perm=1 keeps hasPermDenied=true (#12)
+    var stPermFlag = HelperState()
+    _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stPermFlag)
+    _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=2\tuncensor=need_restart\tfstate=idle\trstate=need_restart\tenabled=1\tgear=fast\trpatch=0\tperm=1", into: &stPermFlag)
+    check(stPermFlag.anyPermDenied && stPermFlag.hasPermDenied, "perm=1 preserves hasPermDenied even under need_restart")
+
+    print("  [OK] 19 StatusFormatter single-box, dual-box & menu-bar state assertions passed")
 }
 
 func testBattleNetLauncher() {
@@ -410,14 +436,75 @@ func testTransactionalUpgradeAndRollback() {
           "Case 6c honest partial-rollback error: \(err6c)")
     check(!fm.fileExists(atPath: maintLock), "Case 6c maintLock released")
 
-    // Case 7: Fresh install (no old files) bootstrap failure -> cleans up half-installed files
+    // Case 7a: Only old binary exists (no old plist) + bootstrap failure -> MUST preserve old binary (#03)
+    try! "ONLY_OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: dstPlist)
+    try? fm.removeItem(atPath: stateFile)
+    let (rc7a, err7a) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc7a != 0, "Case 7a partial-old-bin bootstrap fail must exit non-zero")
+    check((try? String(contentsOfFile: dstBin)) == "ONLY_OLD_BIN", "Case 7a MUST preserve surviving old binary")
+    check(!fm.fileExists(atPath: dstPlist), "Case 7a newly staged plist removed")
+    check(!fm.fileExists(atPath: maintLock) && err7a.contains("已还原原有残余后台文件"), "Case 7a lock cleaned & clear msg: \(err7a)")
+
+    // Case 7a-fail: Only old binary exists, bootstrap fails AND restoring old binary fails -> honest error!
+    try! "ONLY_OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: dstPlist)
+    try! "1".write(toFile: failRbBinFlag, atomically: true, encoding: .utf8)
+    let (rc7af, err7af) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    try? fm.removeItem(atPath: failRbBinFlag)
+    check(rc7af != 0, "Case 7a-fail must exit non-zero")
+    check(!fm.fileExists(atPath: dstPlist), "Case 7a-fail newly staged plist still cleaned")
+    check(!fm.fileExists(atPath: maintLock) && err7af.contains("未能完整还原") && !err7af.contains("已还原原有残余后台文件"),
+          "Case 7a-fail honest error: \(err7af)")
+
+    // Case 7b: Only old plist exists (no old binary) + bootstrap failure -> MUST preserve old plist (#03)
+    try? fm.removeItem(atPath: dstBin)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    let (rc7b, err7b) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rc7b != 0, "Case 7b partial-old-plist bootstrap fail must exit non-zero")
+    check((try? String(contentsOfFile: dstPlist)) == oldPlistContent, "Case 7b MUST preserve surviving old plist")
+    check(!fm.fileExists(atPath: dstBin), "Case 7b newly staged bin removed")
+    check(!fm.fileExists(atPath: maintLock) && err7b.contains("残余后台文件"), "Case 7b lock cleaned & clear msg: \(err7b)")
+
+    // Case 7c: Fresh install (no old files) bootstrap failure -> cleans up half-installed files
     try? fm.removeItem(atPath: dstBin)
     try? fm.removeItem(atPath: dstPlist)
     try? fm.removeItem(atPath: stateFile)
     let (rc4, _) = runShellWithMockPath(sGood, mockBinDir: mockBin)
-    check(rc4 != 0, "Case 7 fresh bootstrap failure must exit non-zero")
-    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist), "Case 7 half-installed files cleaned")
-    check(!fm.fileExists(atPath: maintLock), "Case 7 maintLock released")
+    check(rc4 != 0, "Case 7c fresh bootstrap failure must exit non-zero")
+    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist), "Case 7c half-installed files cleaned")
+    check(!fm.fileExists(atPath: maintLock), "Case 7c maintLock released")
+
+    // Case 7d: SIGTERM during install MUST abort immediately without replacing files AND clean lock/staged (#02)
+    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: failNewFlag)
+    let slowMockBin = "\(root)/slow_mock_bin"
+    try! fm.copyItem(atPath: mockBin, toPath: slowMockBin)
+    let slowMarker = "\(root)/in_codesign"
+    try! """
+    #!/bin/sh
+    touch "\(slowMarker)"
+    sleep 5
+    exit 0
+    """.write(toFile: "\(slowMockBin)/codesign", atomically: true, encoding: .utf8)
+    try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(slowMockBin)/codesign")
+    let termProc = Process()
+    termProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    termProc.arguments = ["-c", sGood]
+    var tenv = ProcessInfo.processInfo.environment
+    tenv["PATH"] = "\(slowMockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+    termProc.environment = tenv
+    try! termProc.run()
+    let termWaitEnd = Date().addingTimeInterval(2.0)
+    while !fm.fileExists(atPath: slowMarker) && Date() < termWaitEnd { usleep(10_000) }
+    check(fm.fileExists(atPath: slowMarker), "Case 7d reached codesign stage")
+    kill(termProc.processIdentifier, SIGTERM)
+    termProc.waitUntilExit()
+    check(termProc.terminationStatus != 0, "Case 7d SIGTERM must exit non-zero (got \(termProc.terminationStatus))")
+    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 7d SIGTERM must NOT overwrite old binary")
+    check(!fm.fileExists(atPath: maintLock), "Case 7d maintLock cleaned on SIGTERM")
+    check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 7d staged .new cleaned on SIGTERM")
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
     try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
@@ -446,6 +533,8 @@ func testDaemonScriptsSyntaxAndLockInvariant() {
     check(!inst.contains("cnwow-patcher.pid"), "install must NEVER touch /var/run/cnwow-patcher.pid")
     check(!inst.contains("/tmp/fake.plist"), "install must not stage plist in /tmp")
     check(!uninst.contains("/tmp/cnwow-patcher"), "zero legacy /tmp references in uninstall")
+    check(inst.contains("trap 'exit 143' TERM;"), "install traps TERM to exit immediately (#02)")
+    check(uninst.contains("trap 'exit 143' TERM;"), "uninstall traps TERM to exit immediately (#02)")
     check(inst.contains("pkill -9 -u 0 -x com.cnwow.patcher.helper"), "install stop snippet has SIGKILL fallback for legacy helpers")
     let plistXML = DaemonManager.makeLaunchDaemonPlistXML()
     check(plistXML.contains("AssociatedBundleIdentifiers") && plistXML.contains("com.cnwow.patcher.mac"), "LaunchDaemon plist declares AssociatedBundleIdentifiers")
@@ -506,8 +595,8 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.2.5\t",
-                "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\n",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.3.0\t",
+                "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
             for ch in chunks {
@@ -520,7 +609,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.2.5" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.3.0" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -539,10 +628,34 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.2.5")
+    check(sawReady, "fragmented READY parsed with ver=2.3.0")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
+
+    // 3. Runaway unterminated frame >64KB MUST drop connection instead of growing unbounded (#24)
+    var sawCapDrop = false
+    serverQueue.async {
+        let cfd = accept(srv, nil, nil)
+        if cfd >= 0 {
+            let chunk = [UInt8](repeating: 0x41, count: 8192)
+            for _ in 0..<12 {
+                let n = chunk.withUnsafeBytes { Darwin.send(cfd, $0.baseAddress!, chunk.count, 0) }
+                if n <= 0 { break }
+                usleep(5_000)
+            }
+            usleep(100_000)
+            close(cfd)
+        }
+    }
+    let c3 = HelperClient()
+    c3.onDisconnect = { sawCapDrop = true }
+    check(c3.connect(path: sockPath, requireRootPeer: false), "connect runaway server")
+    let capDeadline = Date().addingTimeInterval(2.0)
+    while !sawCapDrop && Date() < capDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    check(sawCapDrop, "HelperClient dropped runaway >64KB unterminated stream cleanly")
 
     close(srv)
     unlink(sockPath)

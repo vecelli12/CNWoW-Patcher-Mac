@@ -2,20 +2,25 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMP="$ROOT/build/test-run"
-rm -rf "$TMP"
-mkdir -p "$TMP"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/cnwow-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "=== [1/5] Core C tests (Release) ==="
+echo "=== [1/5] Core C tests (Release + ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
     "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core"
 "$TMP/test_core"
 
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_core.c" \
+    -o "$TMP/test_core_asan"
+"$TMP/test_core_asan"
+
 echo ""
-echo "=== [2/5] Retail write_failed unit test ==="
-clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+echo "=== [2/5] Retail write_failed unit test (ASan/UBSan) ==="
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror -Wno-unused-function \
     "$ROOT/tests/test_retail_wfail.c" \
     -o "$TMP/test_retail_wfail"
 "$TMP/test_retail_wfail"
@@ -29,7 +34,7 @@ cp "$TMP/test_helper_rel" "$TMP/cnwow-helper"
 chmod +x "$TMP/cnwow-helper"
 "$TMP/test_helper_rel" "$TMP" "$TMP/cnwow-helper"
 
-clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
     "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_asan"
