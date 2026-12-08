@@ -95,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var logTextView: NSTextView?
     private var statusItem: NSStatusItem!
     private var statusMenuInfoItem: NSMenuItem!
-    private var statusMenuLaunchItem: NSMenuItem!
+    private var statusMenuBnetItem: NSMenuItem!
     private var statusMenuEnableItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
@@ -110,7 +110,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private let dotBnet = StatusDotView()
     private let lblBnet = NSTextField(labelWithString: "战网：检测中…")
-    private let flavorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
 
     private let btnStart = PrimaryButton(frame: .zero)
 
@@ -125,8 +124,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private let client = HelperClient()
     private var latestState = HelperState()
-    private var wowInstalls: [WowInstall] = []
-    private var selectedInstallPath: String = ""
     private var logLines: [String] = []
     private var pendingDaemonVerify = false
     private var daemonHandshakeTimedOut = false
@@ -154,7 +151,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         applyDockPolicy()
-        wowInstalls = ClientDiscovery.detectInstalledClients()
         buildMainWindow()
         buildStatusItem()
 
@@ -226,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.layer?.backgroundColor = NSColor.bgDark.cgColor
         mainWindow.contentView = root
 
-        let topLbl = NSTextField(labelWithString: "保持本程序运行，从战网或点击下方按钮启动游戏")
+        let topLbl = NSTextField(labelWithString: "保持本程序或免密服务运行，从战网正常启动游戏即可自动生效")
         topLbl.font = NSFont.systemFont(ofSize: 13)
         topLbl.textColor = .textMuted
         topLbl.alignment = .center
@@ -274,23 +270,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         card.addSubview(dotBnet)
         card.addSubview(lblBnet)
 
-        let cliLbl = NSTextField(labelWithString: "客户端：")
-        cliLbl.font = NSFont.systemFont(ofSize: 13)
-        cliLbl.textColor = .textMuted
-        cliLbl.frame = NSRect(x: 236, y: 12, width: 54, height: 18)
-        card.addSubview(cliLbl)
+        let scopeLbl = NSTextField(labelWithString: "支持范围：国服正式服 / 无限服")
+        scopeLbl.font = NSFont.systemFont(ofSize: 13)
+        scopeLbl.textColor = .textMuted
+        scopeLbl.frame = NSRect(x: 236, y: 12, width: card.bounds.width - 248, height: 18)
+        card.addSubview(scopeLbl)
 
-        flavorPopup.frame = NSRect(x: 290, y: 8, width: card.bounds.width - 302, height: 25)
-        flavorPopup.controlSize = .small
-        flavorPopup.target = self
-        flavorPopup.action = #selector(onFlavorChanged)
-        populateFlavorPopup()
-        card.addSubview(flavorPopup)
-
-        btnStart.title = "▶   进入游戏"
+        btnStart.title = "打开战网"
         btnStart.frame = NSRect(x: 24, y: H - 210, width: W - 48, height: 54)
         btnStart.target = self
-        btnStart.action = #selector(onLaunchGame)
+        btnStart.action = #selector(onOpenBattleNet)
         root.addSubview(btnStart)
 
         let statusCard = NSView(frame: NSRect(x: 24, y: H - 282, width: W - 48, height: 56))
@@ -324,15 +313,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusCard.addSubview(swEnable)
 
         lblHint.font = NSFont.systemFont(ofSize: 12.5)
-        lblHint.textColor = .dotOrange
+        lblHint.textColor = .textMuted
         lblHint.frame = NSRect(x: 26, y: 58, width: W - 52, height: 20)
         root.addSubview(lblHint)
 
-        let scopeLbl = NSTextField(labelWithString: "仅支持国服正式服与无限服")
-        scopeLbl.font = NSFont.systemFont(ofSize: 12)
-        scopeLbl.textColor = .textMuted
-        scopeLbl.frame = NSRect(x: 26, y: 21, width: 220, height: 18)
-        root.addSubview(scopeLbl)
+        let footerLbl = NSTextField(labelWithString: "纯内存生效 · 不修改暴雪客户端文件")
+        footerLbl.font = NSFont.systemFont(ofSize: 12)
+        footerLbl.textColor = .textMuted
+        footerLbl.frame = NSRect(x: 26, y: 21, width: 250, height: 18)
+        root.addSubview(footerLbl)
 
         btnDaemon.bezelStyle = .rounded
         btnDaemon.target = self
@@ -365,9 +354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(statusMenuInfoItem)
         menu.addItem(.separator())
 
-        statusMenuLaunchItem = NSMenuItem(title: "▶ 进入游戏", action: #selector(onLaunchGame), keyEquivalent: "")
-        statusMenuLaunchItem.target = self
-        menu.addItem(statusMenuLaunchItem)
+        statusMenuBnetItem = NSMenuItem(title: "打开战网", action: #selector(onOpenBattleNet), keyEquivalent: "")
+        statusMenuBnetItem.target = self
+        menu.addItem(statusMenuBnetItem)
 
         statusMenuEnableItem = NSMenuItem(title: "启用反和谐", action: #selector(onMenuToggleEnable), keyEquivalent: "")
         statusMenuEnableItem.target = self
@@ -405,7 +394,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         statusItem.menu = menu
         updateDaemonButtonTitle()
-        updateLaunchMenuTitle()
     }
 
     private func makeTrayImage(mode: TrayMode) -> NSImage {
@@ -432,37 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return img
     }
 
-    // MARK: - Client Selector & Local Environment Probes
-    private func populateFlavorPopup() {
-        flavorPopup.removeAllItems()
-        if wowInstalls.isEmpty {
-            flavorPopup.addItem(withTitle: "未检测到客户端")
-            flavorPopup.isEnabled = false
-            selectedInstallPath = ""
-        } else {
-            for item in wowInstalls { flavorPopup.addItem(withTitle: item.label) }
-            flavorPopup.isEnabled = true
-            if !selectedInstallPath.isEmpty,
-               let idx = wowInstalls.firstIndex(where: { $0.appBundlePath == selectedInstallPath }) {
-                flavorPopup.selectItem(at: idx)
-            } else {
-                flavorPopup.selectItem(at: 0)
-                selectedInstallPath = wowInstalls[0].appBundlePath
-            }
-        }
-        updateLaunchMenuTitle()
-    }
-
-    private func updateLaunchMenuTitle() {
-        guard let item = statusMenuLaunchItem else { return }
-        if wowInstalls.isEmpty {
-            item.title = "▶ 进入游戏（未检测到客户端）"
-        } else {
-            let idx = max(0, min(flavorPopup.indexOfSelectedItem, wowInstalls.count - 1))
-            item.title = "▶ 进入游戏（\(wowInstalls[idx].label)）"
-        }
-    }
-
+    // MARK: - Local Environment Probes
     private func probeLocalSIPOnce() {
         guard cachedLocalSIP == nil, !probingLocalSIP else { return }
         probingLocalSIP = true
@@ -495,9 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func isBattleNetRunningLocally() -> Bool {
-        NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier == "net.battle.app" || $0.localizedName == "Battle.net"
-        }
+        BattleNetLauncher.runningApplication() != nil
     }
 
     // MARK: - State & Indicators Rendering
@@ -534,8 +490,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lblBnet.stringValue = bnet ? "战网：运行中" : "战网：未运行"
 
         dotStatus.color = .dotOrange
-        lblHint.stringValue = bnet ? "多开/重开自动独立处理" : "⚠ 战网未运行，仅可查看登录界面"
-        lblHint.textColor = bnet ? .hintGold : .dotOrange
+        lblHint.stringValue = bnet
+            ? "授权启动或安装免密服务后，从战网启动游戏即可自动生效"
+            : "启动后台服务后点击上方「打开战网」，从战网正常进入游戏"
+        lblHint.textColor = bnet ? .hintGold : .textMuted
         statusItem.button?.image = makeTrayImage(mode: .ready)
         statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
         updateDaemonButtonTitle()
@@ -598,10 +556,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
         lblBnet.stringValue = st.bnetRunning ? "战网：运行中" : "战网：未运行"
-        lblHint.stringValue = st.bnetRunning
-            ? "多开/重开自动独立处理 · 战网未开时自动进入低功耗省电待机"
-            : "⚠ 战网未运行，仅可查看登录界面（后台已进入低功耗省电待机）"
-        lblHint.textColor = st.bnetRunning ? .hintGold : .dotOrange
+        if !st.enabled {
+            lblHint.stringValue = "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效"
+            lblHint.textColor = .textMuted
+        } else if st.bnetRunning {
+            lblHint.stringValue = "从战网正常进入游戏即可自动生效 · 支持多开/重开独立处理"
+            lblHint.textColor = .hintGold
+        } else {
+            lblHint.stringValue = "战网未运行，后台已进入低功耗省电待机（点上方按钮可打开战网）"
+            lblHint.textColor = .textMuted
+        }
 
         let disp = StatusFormatter.format(st)
         lblStatus.stringValue = disp.text
@@ -610,7 +574,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
         statusMenuInfoItem.title = disp.menuTitle
         updateDaemonButtonTitle()
-        updateLaunchMenuTitle()
     }
 
     // MARK: - Daemon & On-Demand Helper Actions
@@ -755,14 +718,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         connectOrStartHelper(interactive: true)
     }
 
-    @objc private func onFlavorChanged() {
-        let idx = flavorPopup.indexOfSelectedItem
-        if idx >= 0 && idx < wowInstalls.count {
-            selectedInstallPath = wowInstalls[idx].appBundlePath
-        }
-        updateLaunchMenuTitle()
-    }
-
     @objc private func onSwitchEnableChanged() {
         guard latestState.isConnected else {
             swEnable.state = uncensorEnabled ? .on : .off
@@ -791,51 +746,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func onLaunchGame() {
-        wowInstalls = ClientDiscovery.detectInstalledClients()
-        populateFlavorPopup()
-        guard !wowInstalls.isEmpty else {
-            let alert = NSAlert()
-            alert.messageText = "未找到受支持的魔兽世界客户端"
-            if client.isConnected {
-                alert.informativeText = "未检测到正式服（_retail_）或无限服（_forever_）客户端（本工具暂不适配怀旧系客户端）。如果您已将正式服或无限服安装在其他目录，可直接从战网启动，后台服务会在启动时自动识别国服并生效。"
-            } else {
-                alert.informativeText = "未检测到正式服（_retail_）或无限服（_forever_）客户端（本工具暂不适配怀旧系客户端），且核心服务尚未启动。请先点击「安装免密服务」或右上角「授权启动」，再从战网启动受支持的国服客户端。"
-            }
-            alert.runModal()
-            return
-        }
-        let idx = max(0, min(flavorPopup.indexOfSelectedItem, wowInstalls.count - 1))
-        let chosen = wowInstalls[idx]
-
+    @objc private func onOpenBattleNet() {
         if !client.isConnected {
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "核心服务尚未授权启动"
-            alert.informativeText = "请先点击「安装免密服务」或右上角「授权启动」后再启动游戏，否则反和谐不会在本次启动中生效。"
+            alert.messageText = "核心服务尚未启动"
+            alert.informativeText = "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「安装免密服务」或「立即授权」，也可以先打开战网更新客户端。"
             alert.addButton(withTitle: "立即授权")
+            alert.addButton(withTitle: "仍打开战网")
             alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
                 connectOrStartHelper(interactive: true)
+                return
+            } else if resp != .alertSecondButtonReturn {
+                return
             }
-            return
+        } else {
+            client.sendCommand("WAKE")
         }
 
-        client.sendCommand("WAKE")
-        let appURL = URL(fileURLWithPath: chosen.appBundlePath)
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
-        config.activates = true
-        let bnet = latestState.bnetRunning || isBattleNetRunningLocally()
-        if bnet {
-            config.arguments = ["-launcherlogin", "-uid", chosen.uidArg]
-        }
-        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] runningApp, error in
-            DispatchQueue.main.async {
-                if let error = error {
-                    self?.appendLog("[错误] 启动游戏失败: \(error.localizedDescription)")
-                } else if let app = runningApp {
-                    self?.appendLog("[启动] 已启动 \(chosen.label) (PID \(app.processIdentifier))")
-                }
+        BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.appendLog("[错误] 打开战网失败: \(error)")
+            } else if let pid = pid {
+                let action = wasRunning ? "已切换到战网客户端" : "已启动战网客户端"
+                self.appendLog("[战网] \(action) (PID \(pid))")
+            } else {
+                self.appendLog("[提示] 未检测到 Battle.net.app")
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "未找到战网客户端（Battle.net.app）"
+                alert.informativeText = "请确认已安装暴雪战网客户端（通常位于「应用程序」文件夹），或手动打开战网后启动游戏。"
+                alert.runModal()
             }
         }
     }

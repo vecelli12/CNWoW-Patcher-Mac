@@ -13,17 +13,30 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.1.3 READY parses cleanly
+    // 1. Slim v2.2.4 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.1.3\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.4\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.1.3" && !st.isDaemonOutdated, "current v2.1.3 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.2.4" && !st.isDaemonOutdated, "current v2.2.4 metadata")
 
-    // 2. Connecting to an older v2.0.0 daemon carrying legacy prefs/chaos/fixed fields must gracefully ignore them
-    //    and mark isDaemonOutdated=true for 1-click upgrade
+    // 2. Connecting to an older v2.2.3, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev223 = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.2.3\tenabled=1",
+        into: &stPrev223
+    )
+    check(stPrev223.phase == .ready && stPrev223.helperVersion == "2.2.3" && stPrev223.isDaemonOutdated, "old v2.2.3 daemon detected as outdated")
+
+    var stPrev = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.1.3\tenabled=1",
+        into: &stPrev
+    )
+    check(stPrev.phase == .ready && stPrev.helperVersion == "2.1.3" && stPrev.isDaemonOutdated, "old v2.1.3 daemon detected as outdated")
+
     var stOld = HelperState()
     _ = HelperClient.parseProtocolLine(
         "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\tprefs=1\tchaos=1\tfixed=7",
@@ -134,31 +147,57 @@ func testStatusFormatterMatrix() {
     print("  [OK] 14 StatusFormatter single-box & dual-box state assertions passed")
 }
 
-func testClientDisambiguation() {
-    let inputs = [
-        WowInstall(label: "魔兽 Forever (_forever_)", uidArg: "wowf",
-                   appBundlePath: "/Applications/World of Warcraft/_forever_/World of Warcraft.app", execPath: "e1"),
-        WowInstall(label: "正式服 (_retail_)", uidArg: "wow",
-                   appBundlePath: "/Applications/World of Warcraft/_retail_/World of Warcraft.app", execPath: "e2"),
-        WowInstall(label: "正式服 (_retail_)", uidArg: "wow",
-                   appBundlePath: "/Applications/WoWAlt/World of Warcraft/_retail_/World of Warcraft.app", execPath: "e3"),
+func testBattleNetLauncher() {
+    let validExecs: Set<String> = [
+        "/Volumes/SSD/Apps/Battle.net.app/Contents/MacOS/Battle.net",
+        "/Applications/Battle.net.app/Contents/MacOS/Battle.net",
+        "/Users/tester/Applications/Battle.net.app/Contents/MacOS/Battle.net",
     ]
-    let out = ClientDiscovery.disambiguate(inputs)
-    check(out[0].label == "魔兽 Forever (_forever_)", "unique label unchanged")
-    check(out[1].label != out[2].label, "duplicate _retail_ labels must be disambiguated")
-    check(out[2].label.contains("WoWAlt"), "disambiguated label includes parent dir: \(out[2].label)")
+    let isExec: (String) -> Bool = { validExecs.contains($0) }
 
-    // Flavor allowlist in ClientDiscovery: strictly direct parent _forever_ & _retail_ only
-    check(ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_retail_/World of Warcraft.app"), "retail allowed")
-    check(ClientDiscovery.isSupportedBundlePath("/Volumes/SSD/WoW/_forever_/World of Warcraft.app"), "forever allowed")
-    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_/World of Warcraft.app"), "classic rejected")
-    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_era_/World of Warcraft.app"), "classic_era rejected")
-    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_classic_titan_/World of Warcraft.app"), "classic_titan rejected")
-    check(!ClientDiscovery.isSupportedBundlePath("/Applications/World of Warcraft/_anniversary_/World of Warcraft.app"), "anniversary rejected")
-    // Ancestor directory named _retail_ MUST NOT misclassify _classic_!
-    check(!ClientDiscovery.isSupportedBundlePath("/Volumes/_retail_/WoW/_classic_/World of Warcraft.app"), "ancestor _retail_ must not spoof _classic_")
-    check(ClientDiscovery.isSupportedBundlePath("/Volumes/_classic_/WoW/_forever_/World of Warcraft.app"), "direct parent _forever_ allowed under _classic_ ancestor")
-    print("  [OK] ClientDiscovery direct-parent allowlist & duplicate label disambiguation (\(out[1].label) vs \(out[2].label))")
+    // 1. Bundle name & executable checks
+    check(BattleNetLauncher.isValidBundle(atPath: "/Applications/Battle.net.app", isExecutable: isExec), "valid default Battle.net.app")
+    check(!BattleNetLauncher.isValidBundle(atPath: "/Applications/World of Warcraft.app", isExecutable: isExec), "reject non-Battle.net bundle")
+    check(!BattleNetLauncher.isValidBundle(atPath: "/Applications/Missing/Battle.net.app", isExecutable: isExec), "reject missing executable")
+
+    // 2. Running instance takes highest priority over /Applications default
+    let pickedRunning = BattleNetLauncher.selectBundlePath(
+        runningBundlePath: "/Volumes/SSD/Apps/Battle.net.app",
+        launchServicesPaths: ["/Applications/Battle.net.app"],
+        fallbackPaths: ["/Users/tester/Applications/Battle.net.app"],
+        isExecutable: isExec
+    )
+    check(pickedRunning == "/Volumes/SSD/Apps/Battle.net.app", "running bundle takes top priority")
+
+    // 3. When running bundle is nil/invalid, falls back to /Applications default
+    let pickedDefault = BattleNetLauncher.selectBundlePath(
+        runningBundlePath: "/Applications/Missing/Battle.net.app",
+        launchServicesPaths: ["/Users/tester/Applications/Battle.net.app"],
+        fallbackPaths: [],
+        isExecutable: isExec
+    )
+    check(pickedDefault == "/Applications/Battle.net.app", "default /Applications path preferred when not running")
+
+    // 4. When default is absent, falls back to LaunchServices / custom user folder
+    let customExec: (String) -> Bool = { $0 == "/Users/tester/Applications/Battle.net.app/Contents/MacOS/Battle.net" }
+    let pickedFallback = BattleNetLauncher.selectBundlePath(
+        runningBundlePath: nil,
+        launchServicesPaths: ["/Applications/Missing/Battle.net.app"],
+        fallbackPaths: ["/Users/tester/Applications/Battle.net.app"],
+        isExecutable: customExec
+    )
+    check(pickedFallback == "/Users/tester/Applications/Battle.net.app", "custom fallback path selected when default missing")
+
+    // 5. Returns nil when no valid Battle.net.app exists
+    let pickedNone = BattleNetLauncher.selectBundlePath(
+        runningBundlePath: nil,
+        launchServicesPaths: ["/Applications/Wrong.app"],
+        fallbackPaths: ["/Applications/Missing/Battle.net.app"],
+        isExecutable: { _ in false }
+    )
+    check(pickedNone == nil, "returns nil when Battle.net is not installed")
+
+    print("  [OK] BattleNetLauncher bundle validation & priority resolution")
 }
 
 func sha256Hex(of path: String) -> String {
@@ -448,7 +487,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.1.3\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.2.4\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -462,7 +501,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.1.3" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.2.4" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -481,7 +520,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.1.3")
+    check(sawReady, "fragmented READY parsed with ver=2.2.4")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
@@ -497,7 +536,7 @@ struct SwiftTestRunner {
         print("=== Running Swift Unit Tests ===")
         testReadyAndUpgradeDetection()
         testStatusFormatterMatrix()
-        testClientDisambiguation()
+        testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()
         testHelperClientSecurityAndEofFraming()

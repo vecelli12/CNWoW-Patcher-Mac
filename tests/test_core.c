@@ -28,12 +28,58 @@ static size_t get_rss_kb(void) {
 }
 
 static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void write_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t read_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
 
-/* Simulated WoW __DATA globals for Phase 1 + Phase 2 live mach_vm_remap pin test */
+static __attribute__((noinline)) void fill_empty_buckets(uint8_t *p, int cap) {
+    for (int s = 0; s < cap; s++) {
+        write_u32(p + s * 8 + 0, 0xFFFFFFFEu);
+        write_u32(p + s * 8 + 4, 0u);
+    }
+}
+
+static __attribute__((noinline)) void setup_b1_table(uint8_t *p, int slot, uint32_t val) {
+    fill_empty_buckets(p, 8);
+    write_u32(p + slot * 8 + 0, 6);
+    write_u32(p + slot * 8 + 4, val);
+}
+
+static __attribute__((noinline)) void setup_b2_table(uint8_t *p, bool valid) {
+    fill_empty_buckets(p, 8);
+    write_u32(p + 32, 16); write_u32(p + 36, 1);
+    write_u32(p + 40, valid ? 9u : 99u); write_u32(p + 44, 1);
+}
+
+static __attribute__((noinline)) void setup_b3_table(uint8_t *p) {
+    fill_empty_buckets(p, 8);
+    write_u32(p + 0,  8); write_u32(p + 4,  4);
+    write_u32(p + 8,  2); write_u32(p + 12, 1);
+    write_u32(p + 16, 3); write_u32(p + 20, 2);
+    write_u32(p + 24, 6); write_u32(p + 28, 5);
+    write_u32(p + 32, 4); write_u32(p + 36, 3);
+    write_u32(p + 40, 5); write_u32(p + 44, 4);
+}
+
+static __attribute__((noinline)) void setup_desc_array(
+    uint8_t *d, uint64_t p0, uint64_t p1, uint64_t p2, uint32_t pad0
+) {
+    write_u32(d + 0x00, 0x3f400000u); write_u32(d + 0x04, pad0);
+    write_u64(d + 0x08, 8); write_u64(d + 0x10, p0); write_u64(d + 0x18, 1); write_u64(d + 0x20, 0);
+    write_u32(d + 0x28, 0x3f400000u); write_u32(d + 0x2C, 0);
+    write_u64(d + 0x30, 8); write_u64(d + 0x38, p1); write_u64(d + 0x40, 2); write_u64(d + 0x48, 0);
+    write_u32(d + 0x50, 0x3f400000u); write_u32(d + 0x54, 0);
+    write_u64(d + 0x58, 8); write_u64(d + 0x60, p2); write_u64(d + 0x68, 6);
+}
+
+/* Simulated WoW __DATA globals for Phase 1 + Phase 2 live mach_vm_remap pin & CVar guard tests */
 typedef struct {
-    uint8_t pad[0x14];
-    _Atomic uint32_t val;
+    uint8_t pad0[0x10];
+    _Atomic uint32_t fval; /* +0x10: float value (0.0f or 1.0f = 0x3F800000) */
+    _Atomic uint32_t val;  /* +0x14: int32 value (0 or 1) */
+    uint8_t pad1[0x08];    /* +0x18..+0x1F */
+    uint64_t name_ptr;     /* +0x20: optional out-of-line const char * */
+    uint8_t pad2[0x60];    /* +0x28..+0x87 */
+    char name[32];         /* +0x88: optional inline ASCII CVar name */
 } fake_cvar_t;
 
 static fake_cvar_t g_fake_cvar;
@@ -62,14 +108,39 @@ static void *wow_sim_thread(void *arg) {
     (void)arg;
     /* Simulate startup write at t=80ms */
     usleep(80000);
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
     atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
     atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
     atomic_store_explicit(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar, memory_order_release);
 
     /* Simulate login re-registration at t=800ms (after Phase 1 already completed!) */
     usleep(720000);
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
     atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
     atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    return NULL;
+}
+
+typedef struct {
+    uint64_t cptr;
+    uint32_t fval_init;
+    uint32_t val_init;
+    volatile sig_atomic_t *running_flag;
+    uint32_t stop_after_ms;
+} cvar_guard_sim_t;
+
+static void *cvar_guard_sim_thread(void *arg) {
+    cvar_guard_sim_t *cfg = (cvar_guard_sim_t *)arg;
+    usleep(40000);
+    fake_cvar_t *obj = (fake_cvar_t *)(uintptr_t)cfg->cptr;
+    atomic_store_explicit(&obj->fval, cfg->fval_init, memory_order_release);
+    atomic_store_explicit(&obj->val, cfg->val_init, memory_order_release);
+    atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar_slot, cfg->cptr, memory_order_release);
+    if (cfg->stop_after_ms > 0 && cfg->running_flag) {
+        usleep(cfg->stop_after_ms * 1000u);
+        __atomic_store_n(cfg->running_flag, 0, __ATOMIC_RELAXED);
+    }
     return NULL;
 }
 
@@ -341,6 +412,171 @@ int main(int argc, char **argv) {
             }
             munmap(big, BIG_SZ);
         }
+
+        /* 4e: Focused near-t2 window scan (raw_addrs capture, merged overlapping windows,
+         * clipped lower-edge BACK_OVL, and exclusion of entries outside radius) */
+        const size_t NEAR_SZ = 32 * 1024 * 1024;
+        uint8_t *near_reg = (uint8_t *)mmap(NULL, NEAR_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (near_reg == MAP_FAILED) { perror("mmap near_reg"); return 1; }
+        memset(near_reg, 0x22, NEAR_SZ);
+
+        const size_t t2_a = 8 * 1024 * 1024;
+        const size_t t2_b = 9 * 1024 * 1024;
+        memcpy(near_reg + t2_a, raw_cde, 24);
+        memcpy(near_reg + t2_b, raw_cde, 24);
+
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        uint64_t exp_a = (uint64_t)(uintptr_t)(near_reg + t2_a + 4);
+        uint64_t exp_b = (uint64_t)(uintptr_t)(near_reg + t2_b + 4);
+        bool saw_a = false, saw_b = false;
+        for (int k = 0; k < st.raw_addr_count; k++) {
+            if (st.raw_addrs[k] == exp_a) saw_a = true;
+            if (st.raw_addrs[k] == exp_b) saw_b = true;
+        }
+        if (st.raw_matched != 2 || st.raw_addr_count != 2 || !saw_a || !saw_b) {
+            printf("  FAIL Test 4e raw_addrs capture (raw=%d n=%d saw_a=%d saw_b=%d)!\n",
+                   st.raw_matched, st.raw_addr_count, saw_a, saw_b);
+            fails++;
+        }
+
+        /* Spawn 3 runtime parsed entries after t2:
+         *  - t3_mid at 8.5MB (inside BOTH overlapping +/-2MB windows -> must be counted ONCE!)
+         *  - t3_edge at 6MB + 0x10 (PAIR_65 sits before the 6MB lower clip boundary -> tests BACK_OVL)
+         *  - t3_far at 24MB (outside merged [6MB..11MB] window -> must NOT be touched by near scan) */
+        const size_t t3_mid  = 8 * 1024 * 1024 + 512 * 1024;
+        const size_t t3_edge = 6 * 1024 * 1024 + 0x10;
+        const size_t t3_far  = 24 * 1024 * 1024;
+        const size_t t3_offs[3] = { t3_mid, t3_edge, t3_far };
+        for (int idx = 0; idx < 3; idx++) {
+            size_t o = t3_offs[idx];
+            write_u32(near_reg + o - 0x40, 6);
+            write_u32(near_reg + o - 0x3C, 5);
+            write_u32(near_reg + o + 0, 6);
+            write_u32(near_reg + o + 4, 6);
+            write_u32(near_reg + o + 8, 0xFFFFFFFEu);
+            write_u32(near_reg + o + 0x40, 8);
+            write_u32(near_reg + o + 0x44, 4);
+        }
+
+        double nt0 = now_ms();
+        cnwow_retail_scan_t nst;
+        cnwow_patch_retail_locale_near(getpid(), 11, st.raw_addrs, st.raw_addr_count,
+                                       2ULL * 1024ULL * 1024ULL, &nst);
+        double ndt = now_ms() - nt0;
+        printf("[Test 4e Near-t2 5MB]  patched=%d raw=%d parsed=%d in %.1fms\n",
+               nst.patched, nst.raw_matched, nst.parsed_matched, ndt);
+        if (nst.patched != 2 || nst.raw_matched != 2 || nst.parsed_matched != 2 ||
+            read_u32(near_reg + t3_mid + 4) != 11 ||
+            read_u32(near_reg + t3_edge + 4) != 11 ||
+            read_u32(near_reg + t3_far + 4) != 6) {
+            printf("  FAIL Test 4e near scan (patched=%d raw=%d parsed=%d mid=%u edge=%u far=%u)!\n",
+                   nst.patched, nst.raw_matched, nst.parsed_matched,
+                   read_u32(near_reg + t3_mid + 4),
+                   read_u32(near_reg + t3_edge + 4),
+                   read_u32(near_reg + t3_far + 4));
+            fails++;
+        }
+        munmap(near_reg, NEAR_SZ);
+
+        /* 4f: Replay of live PID 6365 fragmented layout (B3 at +1184B > 0x100, B2 at +80B)
+         * PLUS decoy standalone B1 without sibling clusters (must NEVER be touched!) */
+        const size_t FRAG_SZ = 1 * 1024 * 1024;
+        uint8_t *frag = (uint8_t *)mmap(NULL, FRAG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (frag == MAP_FAILED) { perror("mmap frag"); return 1; }
+        memset(frag, 0x33, FRAG_SZ);
+
+        /* Decoy standalone B1 at 0x4000 (isolated, no B2/B3 anywhere within 16KB) */
+        uint8_t *decoy_b1 = frag + 0x4000;
+        setup_b1_table(decoy_b1, 3, 6);
+
+        /* Real B1 at 0x40000, B2 at +80B, B3 at +1184B (0x4A0, count=6, cap=8) */
+        uint8_t *real_b1 = frag + 0x40000;
+        uint8_t *real_b2 = real_b1 + 80;
+        uint8_t *real_b3 = real_b1 + 1184;
+        setup_b1_table(real_b1, 3, 6);
+        setup_b2_table(real_b2, true);
+        setup_b3_table(real_b3);
+
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        printf("[Test 4f Frag +1184B]  patched=%d parsed=%d real=%u decoy=%u\n",
+               st.patched, st.parsed_matched, read_u32(real_b1 + 28), read_u32(decoy_b1 + 28));
+        if (st.patched != 1 || st.parsed_matched != 1 ||
+            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
+            printf("  FAIL Test 4f (B2+B3)!\n");
+            fails++;
+        }
+
+        /* Wipe B2 completely: B3 alone at +1184B must STILL match B1 */
+        memset(real_b2, 0x33, 64);
+        write_u32(real_b1 + 28, 6);
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        if (st.patched != 1 || st.parsed_matched != 1 ||
+            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
+            printf("  FAIL Test 4f (B3-only at +1184B)!\n");
+            fails++;
+        }
+        munmap(frag, FRAG_SZ);
+
+        /* 4g: Heap-distance-independent Locale.db2 descriptor array across 4 separate mmap regions,
+         * plus corrupted descriptor rejection AND exact deduplication when both data & descriptor match */
+        const size_t SEP_SZ = 64 * 1024;
+        uint8_t *r_b1   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *r_b2   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *r_b3   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *r_desc = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (r_b1 == MAP_FAILED || r_b2 == MAP_FAILED || r_b3 == MAP_FAILED || r_desc == MAP_FAILED) {
+            perror("mmap sep");
+            return 1;
+        }
+        memset(r_b1, 0x44, SEP_SZ);
+        memset(r_b2, 0x44, SEP_SZ);
+        memset(r_b3, 0x44, SEP_SZ);
+        memset(r_desc, 0x44, SEP_SZ);
+
+        uint8_t *sb1     = r_b1 + 0x1000;
+        uint8_t *sb1_bad = r_b1 + 0x8000;
+        uint8_t *sb2     = r_b2 + 0x2000;
+        uint8_t *sb2_bad = r_b2 + 0x8000;
+        uint8_t *sb3     = r_b3 + 0x3000;
+
+        /* Test slot 7 (end of 8-slot table) to ensure non-slot-3 positions work too */
+        setup_b1_table(sb1, 7, 6);
+        setup_b1_table(sb1_bad, 3, 6);
+        setup_b2_table(sb2, true);
+        setup_b2_table(sb2_bad, false);
+        setup_b3_table(sb3);
+
+        /* Valid descriptor array (with non-zero float struct padding to verify 32-bit float check) */
+        uint8_t *d_ok  = r_desc + 0x1008;
+        uint8_t *d_bad = r_desc + 0x2008;
+        setup_desc_array(d_ok,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
+        setup_desc_array(d_bad, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
+
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        printf("[Test 4g Desc CrossVM] patched=%d parsed=%d sb1=%u bad=%u\n",
+               st.patched, st.parsed_matched, read_u32(sb1 + 60), read_u32(sb1_bad + 28));
+        if (st.patched != 1 || st.parsed_matched != 1 ||
+            read_u32(sb1 + 60) != 11 || read_u32(sb1_bad + 28) != 6) {
+            printf("  FAIL Test 4g cross-VM descriptor match!\n");
+            fails++;
+        }
+
+        /* Place B2 right next to sb1 as well, reset sb1=6: BOTH Matcher 2 AND Matcher 3 hit sb1,
+         * MUST deduplicate to patched=1, parsed=1 (never double-counted!) */
+        memcpy(sb1 + 80, sb2, 64);
+        write_u32(sb1 + 60, 6);
+        cnwow_patch_retail_locale(getpid(), 11, &st);
+        printf("[Test 4g Dedup]        patched=%d parsed=%d sb1=%u\n",
+               st.patched, st.parsed_matched, read_u32(sb1 + 60));
+        if (st.patched != 1 || st.parsed_matched != 1 || read_u32(sb1 + 60) != 11) {
+            printf("  FAIL Test 4g deduplication!\n");
+            fails++;
+        }
+
+        munmap(r_b1, SEP_SZ);
+        munmap(r_b2, SEP_SZ);
+        munmap(r_b3, SEP_SZ);
+        munmap(r_desc, SEP_SZ);
     }
 
     /* ---- Test 5: Live Phase 1 (startup) + Phase 2 (login re-registration guard) via mach_vm_remap ---- */
@@ -359,8 +595,13 @@ int main(int argc, char **argv) {
             } else {
                 uint64_t def_rva = (uint64_t)(uintptr_t)&g_fake_default_byte - self_base;
                 uint64_t slot_rva = (uint64_t)(uintptr_t)&g_fake_cvar_slot - self_base;
+
+                /* 5a: Valid inline "overrideArchive" CVar with (1.0f, 1) -> Phase 1 + Phase 2 both zero +0x14 */
+                memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                memcpy(g_fake_cvar.name, "overrideArchive", 16);
                 atomic_store(&g_fake_default_byte, 0);
                 atomic_store(&g_fake_cvar_slot, 0);
+                atomic_store(&g_fake_cvar.fval, 0);
                 atomic_store(&g_fake_cvar.val, 0);
 
                 pthread_t sim;
@@ -380,15 +621,173 @@ int main(int argc, char **argv) {
 
                 uint8_t final_def = atomic_load(&g_fake_default_byte);
                 uint32_t final_cvar = atomic_load(&g_fake_cvar.val);
-                printf("[Test 5 Phase1+2] ok=%d remap=%d | P1=%.0fms (saw=%llu, cvar=%d) | P2 late=%llu | def=%u cvar=%u\n",
+                printf("[Test 5a Phase1+2]     ok=%d remap=%d | P1=%.0fms (saw=%llu, cvar=%d) | P2 late=%llu | def=%u cvar=%u\n",
                        ok, rep.used_remap, pctx.called_ms,
                        (unsigned long long)pctx.saw_nonzero, pctx.cvar_val,
                        (unsigned long long)rep.late_intercepts, final_def, final_cvar);
                 if (!ok || !rep.used_remap || !pctx.called || pctx.called_ms > 1200.0 ||
                     pctx.saw_nonzero < 1 || pctx.cvar_val != 0 ||
                     rep.late_intercepts < 1 || final_def != 0 || final_cvar != 0) {
-                    printf("  FAIL Test 5!\n");
+                    printf("  FAIL Test 5a!\n");
                     fails++;
+                }
+
+                /* 5b: Pointer-based name ("overrideArchive" via const char *) + (0.0f, 1) -> verified & zeroed */
+                {
+                    static const char kOvName[] = "overrideArchive";
+                    memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                    g_fake_cvar.name_ptr = (uint64_t)(uintptr_t)kOvName;
+                    atomic_store(&g_fake_default_byte, 0);
+                    atomic_store(&g_fake_cvar_slot, 0);
+                    running = 1;
+                    cvar_guard_sim_t cfg = {
+                        .cptr = (uint64_t)(uintptr_t)&g_fake_cvar,
+                        .fval_init = 0x00000000u,
+                        .val_init = 1u,
+                        .running_flag = NULL,
+                        .stop_after_ms = 0
+                    };
+                    pthread_create(&sim, NULL, cvar_guard_sim_thread, &cfg);
+                    bool ok_b = cnwow_pin_uncensor_ex(
+                        getpid(), &self_bin, def_rva, slot_rva,
+                        3000, 0, &running, NULL, NULL, &rep
+                    );
+                    pthread_join(sim, NULL);
+                    uint32_t v_b = atomic_load(&g_fake_cvar.val);
+                    printf("[Test 5b PtrName]      ok=%d cvar_after=%d final_val=%u\n", ok_b, rep.cvar_val_after, v_b);
+                    if (!ok_b || rep.cvar_val_after != 0 || v_b != 0u) {
+                        printf("  FAIL Test 5b!\n");
+                        fails++;
+                    }
+                }
+
+                /* 5c: Negative — wrong object ("otherCVar") MUST NOT overwrite +0x14 */
+                {
+                    memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                    memcpy(g_fake_cvar.name, "otherCVar", 10);
+                    atomic_store(&g_fake_default_byte, 0);
+                    atomic_store(&g_fake_cvar_slot, 0);
+                    running = 1;
+                    cvar_guard_sim_t cfg = {
+                        .cptr = (uint64_t)(uintptr_t)&g_fake_cvar,
+                        .fval_init = 0x3F800000u,
+                        .val_init = 1u,
+                        .running_flag = &running,
+                        .stop_after_ms = 200
+                    };
+                    pthread_create(&sim, NULL, cvar_guard_sim_thread, &cfg);
+                    bool ok_c = cnwow_pin_uncensor_ex(
+                        getpid(), &self_bin, def_rva, slot_rva,
+                        3000, 0, &running, NULL, NULL, &rep
+                    );
+                    pthread_join(sim, NULL);
+                    uint32_t v_c = atomic_load(&g_fake_cvar.val);
+                    uint8_t d_c = atomic_load(&g_fake_default_byte);
+                    printf("[Test 5c WrongObj]     ok=%d cvar_after=%d val=%u (exp 1) def=%u\n",
+                           ok_c, rep.cvar_val_after, v_c, d_c);
+                    if (!ok_c || rep.cvar_val_after != -1 || v_c != 1u || d_c != 0u) {
+                        printf("  FAIL Test 5c!\n");
+                        fails++;
+                    }
+                }
+
+                /* 5d: Negative — Mach-O 64-bit pointer 0x00000001_07fe9250 at +0x10..+0x17 MUST NOT be corrupted */
+                {
+                    memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                    memcpy(g_fake_cvar.name, "overrideArchive", 16);
+                    atomic_store(&g_fake_default_byte, 0);
+                    atomic_store(&g_fake_cvar_slot, 0);
+                    running = 1;
+                    cvar_guard_sim_t cfg = {
+                        .cptr = (uint64_t)(uintptr_t)&g_fake_cvar,
+                        .fval_init = 0x07FE9250u,
+                        .val_init = 0x00000001u,
+                        .running_flag = NULL,
+                        .stop_after_ms = 0
+                    };
+                    pthread_create(&sim, NULL, cvar_guard_sim_thread, &cfg);
+                    bool ok_d = cnwow_pin_uncensor_ex(
+                        getpid(), &self_bin, def_rva, slot_rva,
+                        3000, 0, &running, NULL, NULL, &rep
+                    );
+                    pthread_join(sim, NULL);
+                    uint32_t lo_d = atomic_load(&g_fake_cvar.fval);
+                    uint32_t hi_d = atomic_load(&g_fake_cvar.val);
+                    printf("[Test 5d PtrAt+0x10]   ok=%d cvar_after=%d lo=0x%X hi=0x%X (exp untouched)\n",
+                           ok_d, rep.cvar_val_after, lo_d, hi_d);
+                    if (!ok_d || rep.cvar_val_after != -1 || lo_d != 0x07FE9250u || hi_d != 1u) {
+                        printf("  FAIL Test 5d!\n");
+                        fails++;
+                    }
+                }
+
+                /* 5e: Negative — non-boolean int 0x12345678 at +0x14 MUST NOT be overwritten */
+                {
+                    memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                    memcpy(g_fake_cvar.name, "overrideArchive", 16);
+                    atomic_store(&g_fake_default_byte, 0);
+                    atomic_store(&g_fake_cvar_slot, 0);
+                    running = 1;
+                    cvar_guard_sim_t cfg = {
+                        .cptr = (uint64_t)(uintptr_t)&g_fake_cvar,
+                        .fval_init = 0x00000000u,
+                        .val_init = 0x12345678u,
+                        .running_flag = NULL,
+                        .stop_after_ms = 0
+                    };
+                    pthread_create(&sim, NULL, cvar_guard_sim_thread, &cfg);
+                    bool ok_e = cnwow_pin_uncensor_ex(
+                        getpid(), &self_bin, def_rva, slot_rva,
+                        3000, 0, &running, NULL, NULL, &rep
+                    );
+                    pthread_join(sim, NULL);
+                    uint32_t v_e = atomic_load(&g_fake_cvar.val);
+                    printf("[Test 5e NonBoolVal]   ok=%d cvar_after=%d val=0x%X (exp 0x12345678)\n",
+                           ok_e, rep.cvar_val_after, v_e);
+                    if (!ok_e || rep.cvar_val_after != -1 || v_e != 0x12345678u) {
+                        printf("  FAIL Test 5e!\n");
+                        fails++;
+                    }
+                }
+
+                /* 5f: Page-boundary guard page — CVar placed 256B before PROT_NONE page MUST still verify & zero */
+                {
+                    size_t psz = (size_t)getpagesize();
+                    uint8_t *pages = (uint8_t *)mmap(NULL, psz * 2, PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (pages == MAP_FAILED) {
+                        perror("mmap 5f");
+                        fails++;
+                    } else {
+                        mprotect(pages + psz, psz, PROT_NONE);
+                        fake_cvar_t *edge_cvar = (fake_cvar_t *)(pages + psz - 256);
+                        memset(edge_cvar, 0, sizeof(*edge_cvar));
+                        memcpy(edge_cvar->name, "overrideArchive", 16);
+                        atomic_store(&g_fake_default_byte, 0);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        running = 1;
+                        cvar_guard_sim_t cfg = {
+                            .cptr = (uint64_t)(uintptr_t)edge_cvar,
+                            .fval_init = 0x3F800000u,
+                            .val_init = 1u,
+                            .running_flag = NULL,
+                            .stop_after_ms = 0
+                        };
+                        pthread_create(&sim, NULL, cvar_guard_sim_thread, &cfg);
+                        bool ok_f = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva,
+                            3000, 0, &running, NULL, NULL, &rep
+                        );
+                        pthread_join(sim, NULL);
+                        uint32_t v_f = atomic_load(&edge_cvar->val);
+                        printf("[Test 5f PageEdge]     ok=%d cvar_after=%d val=%u (exp 0)\n",
+                               ok_f, rep.cvar_val_after, v_f);
+                        if (!ok_f || rep.cvar_val_after != 0 || v_f != 0u) {
+                            printf("  FAIL Test 5f!\n");
+                            fails++;
+                        }
+                        munmap(pages, psz * 2);
+                    }
                 }
             }
         }

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-2.1.3}"
+APP_VER="${APP_VER:-2.2.4}"
 MIN_MACOS="14.0"
 
 mkdir -p "$BUILD"
@@ -33,7 +33,7 @@ swiftc -O -swift-version 5 -target "arm64-apple-macosx${MIN_MACOS}" \
     "$BUILD/HelperDigest.swift" \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
-    "$ROOT/app/ClientDiscovery.swift" \
+    "$ROOT/app/BattleNetLauncher.swift" \
     "$ROOT/app/DaemonManager.swift" \
     "$ROOT/app/main.swift" \
     -o "$BUILD/cnwow-gui"
@@ -90,7 +90,7 @@ cat > "$APP/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${APP_VER}</string>
     <key>CFBundleVersion</key>
-    <string>2130</string>
+    <string>2204</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>

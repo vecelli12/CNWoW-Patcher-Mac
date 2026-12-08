@@ -454,12 +454,12 @@ static void test_retail_state_machine(void) {
         p.launch_ms = 1000;
 
         bool urgent = false, bcast = false;
-        assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_SCAN_INITIAL && urgent);
+        assert(retail_plan_next(&p, 1000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
         p.last_retail_scan_ms = 1000;
 
         /* Within 150ms fast window: wait */
         urgent = false;
-        assert(retail_plan_next(&p, 1100, &urgent) == RETAIL_PLAN_WAIT && urgent);
+        assert(retail_plan_next(&p, 1100, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
 
         /* Raw copy only at t=4000 (age=3.0s) */
         cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 0 };
@@ -473,9 +473,9 @@ static void test_retail_state_machine(void) {
 
         /* Post-scan 250ms breather respected */
         urgent = false;
-        assert(retail_plan_next(&p, 4350, &urgent) == RETAIL_PLAN_WAIT && urgent);
+        assert(retail_plan_next(&p, 4350, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 4450, &urgent) == RETAIL_PLAN_SCAN_INITIAL && urgent);
+        assert(retail_plan_next(&p, 4450, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
 
         /* No new copy yet -> silent (no log spam), keeps listening */
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 1 };
@@ -484,22 +484,22 @@ static void test_retail_state_machine(void) {
 
         /* Late cold-boot 2nd parsed copy arrives at t=9000 (4.8s after 1st parsed) */
         urgent = false;
-        assert(retail_plan_next(&p, 8800, &urgent) == RETAIL_PLAN_SCAN_INITIAL && urgent);
+        assert(retail_plan_next(&p, 8800, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
         st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
         assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 9000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
         assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 9000 + RETAIL_CONFIRM_DELAY_MS);
 
         /* Confirm wait -> confirm run -> clean completion */
         urgent = false;
-        assert(retail_plan_next(&p, 10000, &urgent) == RETAIL_PLAN_WAIT && urgent);
+        assert(retail_plan_next(&p, 10000, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 10500, &urgent) == RETAIL_PLAN_SCAN_CONFIRM && urgent);
+        assert(retail_plan_next(&p, 10500, &urgent, NULL) == RETAIL_PLAN_SCAN_CONFIRM && urgent);
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
         assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 10700, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_done);
 
         urgent = false;
-        assert(retail_plan_next(&p, 11000, &urgent) == RETAIL_PLAN_WAIT && !urgent);
+        assert(retail_plan_next(&p, 11000, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
     }
 
     /* 2. Warm start with confirm re-arm when memory is still changing */
@@ -540,12 +540,12 @@ static void test_retail_state_machine(void) {
         /* At since_first=12.5s (15500ms), last_end=15000 -> idle=500ms < 1000ms -> low-power wait */
         p.last_retail_scan_end_ms = 15000;
         urgent = false;
-        assert(retail_plan_next(&p, 15500, &urgent) == RETAIL_PLAN_WAIT && !urgent);
+        assert(retail_plan_next(&p, 15500, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 16000, &urgent) == RETAIL_PLAN_SCAN_INITIAL && !urgent);
+        assert(retail_plan_next(&p, 16000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && !urgent);
 
         /* At since_first=25s (28000ms) -> clean single-copy completion */
-        assert(retail_plan_next(&p, 28000, &urgent) == RETAIL_PLAN_DONE_SINGLE);
+        assert(retail_plan_next(&p, 28000, &urgent, NULL) == RETAIL_PLAN_DONE_SINGLE);
     }
 
     /* 4. 2nd parsed copy arrives already matching 12.0 (patched=0, parsed=2): arms confirm without 25s wait */
@@ -593,10 +593,78 @@ static void test_retail_state_machine(void) {
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
         bool urgent = false;
-        assert(retail_plan_next(&p, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent) == RETAIL_PLAN_GIVE_UP);
+        assert(retail_plan_next(&p, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent, NULL) == RETAIL_PLAN_GIVE_UP);
     }
 
-    printf("  [OK] retail cold-start / warm-start / single-copy / write-fail / give-up state machine\n");
+    /* 7. Near-t2 focused burst: immediate 0ms launch, 15ms cadence, 250ms full fallback, cold-boot burst & exit */
+    {
+        tracked_proc_t p;
+        memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL;
+        p.launch_ms = 1000;
+
+        bool urgent = false, near_t2 = false, bcast = false;
+        /* Cold boot: t2 appears late at t=16000 (age=15s > RETAIL_FAST_WINDOW_MS) with 2 raw addresses */
+        cnwow_retail_scan_t raw2 = {
+            .patched = 2, .raw_matched = 2, .parsed_matched = 0,
+            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
+        };
+        p.last_retail_scan_ms = 15850;
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
+        assert(p.retail_t2_count == 2 && p.retail_t2_first_ms == 16000 && p.last_retail_full_scan_ms == 16000);
+
+        /* Immediately at t=16000 (0ms after full scan): MUST fire RETAIL_PLAN_SCAN_NEAR_T2 */
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16000, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
+
+        /* Near scan #1 finishes at 16005 with no t3 yet (raw unchanged -> silent) */
+        cnwow_retail_scan_t miss = {
+            .patched = 0, .raw_matched = 2, .parsed_matched = 0,
+            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
+        };
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &miss, 16005, &bcast) == RETAIL_EVT_NONE);
+        assert(p.retail_t2_count == 2); /* deduplicated */
+
+        /* 15ms post-scan breather */
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16015, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && near_t2);
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16020, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
+
+        /* At t=16150 (150ms since last_retail_full_scan_ms): interleaved full-heap fallback triggers */
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16150, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && near_t2);
+
+        /* Full fallback finishes at 16410 -> immediately triggers near-t2 again (0ms delay) */
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &miss, 16410, &bcast) == RETAIL_EVT_NONE);
+        assert(p.last_retail_full_scan_ms == 16410);
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16410, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
+
+        /* Near scan catches short-lived t3 at 16414 -> exits near-t2 burst immediately */
+        cnwow_retail_scan_t hit = { .patched = 1, .raw_matched = 2, .parsed_matched = 1 };
+        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &hit, 16414, &bcast) == RETAIL_EVT_FIRST_PARSED);
+        assert(p.retail_patched && p.retail_parsed_peak == 1 && bcast);
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16500, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && !near_t2);
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p, 16664, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && !near_t2);
+
+        /* Verify 6s burst expiry drops back to 3s low-power polling if t3 never arrives */
+        tracked_proc_t p2;
+        memset(&p2, 0, sizeof(p2));
+        p2.flavor = CNWOW_FLAVOR_RETAIL;
+        p2.launch_ms = 1000;
+        p2.last_retail_scan_ms = 16000;
+        assert(retail_apply_scan_result(&p2, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && near_t2);
+        p2.last_retail_scan_ms = 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1;
+        urgent = near_t2 = false;
+        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS, &urgent, &near_t2) == RETAIL_PLAN_WAIT && !urgent && !near_t2);
+    }
+
+    printf("  [OK] retail cold-start / warm-start / near-t2 burst / single-copy / write-fail / give-up state machine\n");
 }
 
 int main(int argc, char **argv) {

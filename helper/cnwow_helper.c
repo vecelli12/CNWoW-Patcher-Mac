@@ -20,7 +20,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.1.3"
+#define HELPER_VER        "2.2.4"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -35,11 +35,14 @@
 #define CLIENT_INBUF_CAP  1024
 #define CLIENT_OUTBUF_CAP 32768
 #define PIN_WINDOW_MS              3500
-#define PATCH_GUARD_MS             120000
+#define PATCH_GUARD_MS             20000    /* 20s conservative post-startup login/hotfix guard, then release handle */
 #define RETAIL_TARGET_EXP          11       /* 12.0 Midnight (expansion index 11) */
 #define RETAIL_ACTIVE_S            120
-#define RETAIL_EXPECTED_PARSED     2        /* Retail 12.1.7+ allocates 2 parsed runtime copies (1 raw + 2 parsed = 3) */
+#define RETAIL_EXPECTED_PARSED     2        /* Retail 12.1.7+ allocates up to 2 parsed runtime copies */
 #define RETAIL_FAST_WINDOW_MS      10000ULL /* Unpatched critical window: 150ms cadence */
+#define RETAIL_NEAR_T2_WINDOW_MS   6000ULL  /* Focused +/-16MB burst window after t2 (raw) appears */
+#define RETAIL_NEAR_T2_INTERVAL_MS 15ULL    /* Post-scan gap between focused +/-16MB NEON scans */
+#define RETAIL_FULL_FALLBACK_MS    150ULL   /* Full-heap fallback interval during near-t2 burst */
 #define RETAIL_COMPLETION_FAST_MS  12000ULL /* Waiting for 2nd parsed copy: 250ms post-scan cadence */
 #define RETAIL_COMPLETION_LIMIT_MS 25000ULL /* Hard cap after 1st parsed copy (single-copy builds & slow cold boots) */
 #define RETAIL_CONFIRM_DELAY_MS    1500ULL  /* Post-full-match confirmation delay */
@@ -85,11 +88,16 @@ typedef struct {
     uint64_t launch_ms;
     uint64_t last_retail_scan_ms;
     uint64_t last_retail_scan_end_ms;
+    uint64_t last_retail_full_scan_ms;
+    uint64_t last_retail_near_scan_end_ms;
+    uint64_t retail_t2_first_ms;
+    uint64_t retail_t2_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
+    int retail_t2_count;
     uint64_t retail_first_parsed_ms;
     uint64_t parsed_confirm_at_ms;
     int retail_parsed_peak;     /* max stats.parsed_matched observed so far */
     bool retail_raw_seen;
-    bool retail_patched;        /* true once parsed runtime map (or <=12.1.5 record) matched & written cleanly */
+    bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
     bool retail_gave_up;
@@ -122,9 +130,17 @@ static bool g_uncensor_enabled = true;
 static bool g_fast_gear = false;
 static time_t g_wake_until = 0;
 
+static bool helper_is_running(void) {
+    return __atomic_load_n(&g_running, __ATOMIC_RELAXED) != 0;
+}
+
+static void helper_request_stop(void) {
+    __atomic_store_n(&g_running, 0, __ATOMIC_RELAXED);
+}
+
 static void on_signal(int sig) {
     (void)sig;
-    g_running = 0;
+    helper_request_stop();
 }
 
 /* Non-blocking framed write helper: attempts immediate send when queue is empty,
@@ -595,7 +611,7 @@ static void *uncensor_worker(void *arg) {
         bool cal_ok = false;
         cnwow_calibration_t cal;
         memset(&cal, 0, sizeof(cal));
-        for (int attempt = 0; attempt < 60 && g_running; attempt++) {
+        for (int attempt = 0; attempt < 60 && helper_is_running(); attempt++) {
             usleep(500000);
             if (kill(pid, 0) != 0 && errno == ESRCH) {
                 snprintf(cal.error, sizeof(cal.error), "目标进程在校准完成前已退出");
@@ -751,10 +767,10 @@ static void *watch_thread(void *arg) {
 
     uint64_t ms_since_heartbeat = 0;
     bool scan_err_logged = false;
-    while (g_running) {
+    while (helper_is_running()) {
         if (!g_daemon_mode && g_parent_pid > 1) {
             if (kill(g_parent_pid, 0) != 0 && errno == ESRCH) {
-                g_running = 0;
+                helper_request_stop();
                 break;
             }
         }
@@ -770,7 +786,7 @@ static void *watch_thread(void *arg) {
             }
             struct timespec rel = { 0, 100000000L }; /* 100ms */
             pthread_mutex_lock(&g_lock);
-            if (g_running) pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
+            if (helper_is_running()) pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
             pthread_mutex_unlock(&g_lock);
             continue;
         }
@@ -942,7 +958,7 @@ static void *watch_thread(void *arg) {
         rel.tv_sec  = (time_t)(sleep_ms / 1000u);
         rel.tv_nsec = (long)(sleep_ms % 1000u) * 1000000L;
         pthread_mutex_lock(&g_lock);
-        if (g_running && g_watch_wake_seq == seq_before_sleep) {
+        if (helper_is_running() && g_watch_wake_seq == seq_before_sleep) {
             pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
         }
         pthread_mutex_unlock(&g_lock);
@@ -953,10 +969,11 @@ static void *watch_thread(void *arg) {
 /* ---- Retail (_retail_) Loading Screen Patcher State Machine & Thread ---- */
 typedef enum {
     RETAIL_PLAN_WAIT = 0,         /* Not due yet */
-    RETAIL_PLAN_SCAN_INITIAL = 1, /* Scanning for parsed runtime copies (0 or < expected) */
+    RETAIL_PLAN_SCAN_INITIAL = 1, /* Full-heap scan for parsed runtime copies (0 or < expected) */
     RETAIL_PLAN_SCAN_CONFIRM = 2, /* >= expected parsed copies seen; running post-delay stability check */
     RETAIL_PLAN_GIVE_UP = 3,      /* 2-min window expired without seeing any parsed copy */
     RETAIL_PLAN_DONE_SINGLE = 4,  /* >= 1 parsed copy patched; post-first-parsed cap reached cleanly */
+    RETAIL_PLAN_SCAN_NEAR_T2 = 5, /* High-frequency +/-16MB focused scan around matched t2 raw copies */
 } retail_plan_t;
 
 typedef enum {
@@ -969,7 +986,42 @@ typedef enum {
     RETAIL_EVT_WRITE_FAILED,
 } retail_evt_t;
 
-static retail_plan_t retail_plan_next(const tracked_proc_t *p, uint64_t now_ms, bool *out_urgent) {
+static bool retail_in_t2_burst(const tracked_proc_t *p, uint64_t now_ms) {
+    return (p && !p->retail_patched && !p->retail_done && !p->retail_gave_up &&
+            p->retail_t2_count > 0 && p->retail_t2_first_ms > 0 &&
+            now_ms >= p->retail_t2_first_ms &&
+            (now_ms - p->retail_t2_first_ms) < RETAIL_NEAR_T2_WINDOW_MS);
+}
+
+static void merge_retail_t2_addrs(tracked_proc_t *p, const cnwow_retail_scan_t *stats, uint64_t done_ms) {
+    if (!p || !stats || stats->raw_addr_count <= 0) return;
+    int limit = stats->raw_addr_count;
+    if (limit > CNWOW_RETAIL_MAX_RAW_ADDRS) limit = CNWOW_RETAIL_MAX_RAW_ADDRS;
+    for (int i = 0; i < limit; i++) {
+        uint64_t addr = stats->raw_addrs[i];
+        if (addr == 0) continue;
+        bool dup = false;
+        for (int j = 0; j < p->retail_t2_count; j++) {
+            if (p->retail_t2_addrs[j] == addr) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && p->retail_t2_count < CNWOW_RETAIL_MAX_RAW_ADDRS) {
+            p->retail_t2_addrs[p->retail_t2_count++] = addr;
+            if (p->retail_t2_first_ms == 0) {
+                p->retail_t2_first_ms = done_ms;
+            }
+        }
+    }
+}
+
+static retail_plan_t retail_plan_next(
+    const tracked_proc_t *p,
+    uint64_t now_ms,
+    bool *out_urgent,
+    bool *out_near_t2
+) {
     if (!p || p->retail_done || p->retail_gave_up) return RETAIL_PLAN_WAIT;
 
     uint64_t age_ms = (now_ms >= p->launch_ms) ? (now_ms - p->launch_ms) : 0;
@@ -978,16 +1030,35 @@ static retail_plan_t retail_plan_next(const tracked_proc_t *p, uint64_t now_ms, 
         if (age_ms >= (uint64_t)RETAIL_ACTIVE_S * 1000ULL) {
             return RETAIL_PLAN_GIVE_UP;
         }
+        if (retail_in_t2_burst(p, now_ms)) {
+            /* t2 raw copy appeared: scan +/-16MB every 15ms to catch short-lived t3 runtime tables,
+             * with an interleaved 150ms full-heap fallback in case t3 lands in another heap zone. */
+            if (out_urgent) *out_urgent = true;
+            if (out_near_t2) *out_near_t2 = true;
+            if (p->last_retail_full_scan_ms == 0 ||
+                (now_ms >= p->last_retail_full_scan_ms &&
+                 (now_ms - p->last_retail_full_scan_ms) >= RETAIL_FULL_FALLBACK_MS)) {
+                return RETAIL_PLAN_SCAN_INITIAL;
+            }
+            if (p->last_retail_near_scan_end_ms == 0 ||
+                (now_ms >= p->last_retail_near_scan_end_ms &&
+                 (now_ms - p->last_retail_near_scan_end_ms) >= RETAIL_NEAR_T2_INTERVAL_MS)) {
+                return RETAIL_PLAN_SCAN_NEAR_T2;
+            }
+            return RETAIL_PLAN_WAIT;
+        }
         if (age_ms < RETAIL_FAST_WINDOW_MS) {
             /* Critical login-screen window (<10s): fast 150ms NEON scans to beat warm-start login art */
             if (out_urgent) *out_urgent = true;
-            if (p->last_retail_scan_ms == 0 || (now_ms - p->last_retail_scan_ms) >= 150ULL) {
+            if (p->last_retail_scan_ms == 0 ||
+                (now_ms >= p->last_retail_scan_ms && (now_ms - p->last_retail_scan_ms) >= 150ULL)) {
                 return RETAIL_PLAN_SCAN_INITIAL;
             }
             return RETAIL_PLAN_WAIT;
         }
         /* Slow cold-boot fallback (10s..120s): low-power 3s interval */
-        if (p->last_retail_scan_ms == 0 || (now_ms - p->last_retail_scan_ms) >= 3000ULL) {
+        if (p->last_retail_scan_ms == 0 ||
+            (now_ms >= p->last_retail_scan_ms && (now_ms - p->last_retail_scan_ms) >= 3000ULL)) {
             return RETAIL_PLAN_SCAN_INITIAL;
         }
         return RETAIL_PLAN_WAIT;
@@ -1027,7 +1098,13 @@ static retail_evt_t retail_apply_scan_result(
     if (!p || !stats) return RETAIL_EVT_NONE;
 
     p->last_retail_scan_end_ms = done_ms;
+    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+        p->last_retail_near_scan_end_ms = done_ms;
+    } else if (plan == RETAIL_PLAN_SCAN_INITIAL) {
+        p->last_retail_full_scan_ms = done_ms;
+    }
     if (stats->raw_matched > 0) p->retail_raw_seen = true;
+    merge_retail_t2_addrs(p, stats, done_ms);
 
     uint64_t since_first = (p->retail_first_parsed_ms > 0 && done_ms >= p->retail_first_parsed_ms)
                                ? (done_ms - p->retail_first_parsed_ms)
@@ -1092,10 +1169,12 @@ static retail_evt_t retail_apply_scan_result(
 static void *retail_thread(void *arg) {
     (void)arg;
     bool cur_urgent_qos = false;
-    while (g_running) {
+    while (helper_is_running()) {
         pid_t todo_pid[MAX_PROCS];
         uint64_t todo_start[MAX_PROCS];
         retail_plan_t todo_plan[MAX_PROCS];
+        uint64_t todo_t2_addrs[MAX_PROCS][CNWOW_RETAIL_MAX_RAW_ADDRS];
+        int todo_t2_count[MAX_PROCS];
         int ntodo = 0;
 
         pid_t gave_up_pids[MAX_PROCS];
@@ -1108,6 +1187,8 @@ static void *retail_thread(void *arg) {
         int nsingle = 0;
 
         bool any_urgent = false;
+        bool any_near_t2 = false;
+        bool immediate_rescan = false;
         uint64_t now_ms = helper_monotonic_ms();
         uint64_t rseq = 0;
 
@@ -1123,7 +1204,7 @@ static void *retail_thread(void *arg) {
                     g_procs[i].retail_gave_up) {
                     continue;
                 }
-                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent);
+                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent, &any_near_t2);
                 if (plan == RETAIL_PLAN_GIVE_UP) {
                     g_procs[i].retail_gave_up = true;
                     g_procs[i].retail_done = true;
@@ -1136,11 +1217,22 @@ static void *retail_thread(void *arg) {
                     single_done_peak[nsingle] = g_procs[i].retail_parsed_peak;
                     single_done_wf[nsingle] = g_procs[i].retail_write_failed;
                     nsingle++;
-                } else if (plan == RETAIL_PLAN_SCAN_INITIAL || plan == RETAIL_PLAN_SCAN_CONFIRM) {
-                    g_procs[i].last_retail_scan_ms = now_ms;
+                } else if (plan == RETAIL_PLAN_SCAN_INITIAL ||
+                           plan == RETAIL_PLAN_SCAN_CONFIRM ||
+                           plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+                    if (plan != RETAIL_PLAN_SCAN_NEAR_T2) {
+                        g_procs[i].last_retail_scan_ms = now_ms;
+                    }
                     todo_pid[ntodo] = g_procs[i].pid;
                     todo_start[ntodo] = g_procs[i].start_time_us;
                     todo_plan[ntodo] = plan;
+                    todo_t2_count[ntodo] = 0;
+                    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+                        int n = g_procs[i].retail_t2_count;
+                        if (n > CNWOW_RETAIL_MAX_RAW_ADDRS) n = CNWOW_RETAIL_MAX_RAW_ADDRS;
+                        for (int k = 0; k < n; k++) todo_t2_addrs[ntodo][k] = g_procs[i].retail_t2_addrs[k];
+                        todo_t2_count[ntodo] = n;
+                    }
                     ntodo++;
                 }
             }
@@ -1175,10 +1267,18 @@ static void *retail_thread(void *arg) {
         }
 
         const int disp_ver = RETAIL_TARGET_EXP + 1;
-        for (int i = 0; i < ntodo && g_running; i++) {
+        for (int i = 0; i < ntodo && helper_is_running(); i++) {
             uint64_t scan_t0 = helper_monotonic_ms();
             cnwow_retail_scan_t stats;
-            cnwow_patch_retail_locale(todo_pid[i], RETAIL_TARGET_EXP, &stats);
+            if (todo_plan[i] == RETAIL_PLAN_SCAN_NEAR_T2) {
+                cnwow_patch_retail_locale_near(
+                    todo_pid[i], RETAIL_TARGET_EXP,
+                    todo_t2_addrs[i], todo_t2_count[i],
+                    CNWOW_RETAIL_NEAR_RADIUS, &stats
+                );
+            } else {
+                cnwow_patch_retail_locale(todo_pid[i], RETAIL_TARGET_EXP, &stats);
+            }
             uint64_t done_ms = helper_monotonic_ms();
             uint64_t scan_ms = (done_ms >= scan_t0) ? (done_ms - scan_t0) : 0;
 
@@ -1186,6 +1286,7 @@ static void *retail_thread(void *arg) {
             bool need_broadcast = false;
             bool is_done_now = false;
             int peak_now = 0;
+            int t2_count_now = 0;
             retail_evt_t evt = RETAIL_EVT_NONE;
 
             pthread_mutex_lock(&g_lock);
@@ -1196,6 +1297,17 @@ static void *retail_thread(void *arg) {
                                                    &need_broadcast);
                     is_done_now = g_procs[j].retail_done;
                     peak_now = g_procs[j].retail_parsed_peak;
+                    t2_count_now = g_procs[j].retail_t2_count;
+                    if (retail_in_t2_burst(&g_procs[j], done_ms)) {
+                        any_urgent = true;
+                        any_near_t2 = true;
+                        if (todo_plan[i] == RETAIL_PLAN_SCAN_INITIAL &&
+                            (g_procs[j].last_retail_near_scan_end_ms == 0 ||
+                             (done_ms >= g_procs[j].last_retail_near_scan_end_ms &&
+                              (done_ms - g_procs[j].last_retail_near_scan_end_ms) >= RETAIL_NEAR_T2_INTERVAL_MS))) {
+                            immediate_rescan = true;
+                        }
+                    }
                     break;
                 }
             }
@@ -1203,6 +1315,7 @@ static void *retail_thread(void *arg) {
 
             if (!found) continue;
 
+            const char *scan_label = (todo_plan[i] == RETAIL_PLAN_SCAN_NEAR_T2) ? "邻近快扫" : "单次扫描";
             switch (evt) {
                 case RETAIL_EVT_WRITE_FAILED:
                     if (todo_plan[i] == RETAIL_PLAN_SCAN_CONFIRM) {
@@ -1220,13 +1333,15 @@ static void *retail_thread(void *arg) {
                     const char *tail = is_done_now ? "扫描完成"
                                      : (peak_now >= RETAIL_EXPECTED_PARSED ? "即将复核…" : "继续监听补充副本…");
                     if (stats.patched > 0) {
-                        emit_log("正式服载入界面 (PID %d): 已修改 %d 处 → %d.0 (原始=%d, 运行时=%d, 单次扫描 %llums，%s)",
+                        emit_log("正式服载入界面 (PID %d): 已修改 %d 处 → %d.0 (原始=%d, 运行时=%d, %s %llums，%s)",
                                  todo_pid[i], stats.patched, disp_ver,
-                                 stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
+                                 stats.raw_matched, stats.parsed_matched, scan_label,
+                                 (unsigned long long)scan_ms, tail);
                     } else {
-                        emit_log("正式服载入界面 (PID %d): 已确认运行时表即为 %d.0 (原始=%d, 运行时=%d, 无需修改，耗时 %llums，%s)",
+                        emit_log("正式服载入界面 (PID %d): 已确认运行时表即为 %d.0 (原始=%d, 运行时=%d, 无需修改，%s %llums，%s)",
                                  todo_pid[i], disp_ver,
-                                 stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
+                                 stats.raw_matched, stats.parsed_matched, scan_label,
+                                 (unsigned long long)scan_ms, tail);
                     }
                     break;
                 }
@@ -1257,8 +1372,9 @@ static void *retail_thread(void *arg) {
                     break;
 
                 case RETAIL_EVT_RAW_ONLY:
-                    emit_log("正式服载入界面 (PID %d): 已修原始副本 %d 处 → %d.0 (耗时 %llums，等待运行时表…)",
-                             todo_pid[i], stats.patched, disp_ver, (unsigned long long)scan_ms);
+                    emit_log("正式服载入界面 (PID %d): 已修原始副本 %d 处 → %d.0 (耗时 %llums，%s)",
+                             todo_pid[i], stats.patched, disp_ver, (unsigned long long)scan_ms,
+                             t2_count_now > 0 ? "已启动邻近高频扫描等待运行时表…" : "等待运行时表…");
                     break;
 
                 case RETAIL_EVT_NONE:
@@ -1269,9 +1385,12 @@ static void *retail_thread(void *arg) {
             if (need_broadcast) broadcast_state();
         }
 
-        struct timespec rel = { 0, any_urgent ? 80000000L : 500000000L };
+        if (immediate_rescan) continue;
+
+        long sleep_ns = any_near_t2 ? 15000000L : (any_urgent ? 40000000L : 500000000L);
+        struct timespec rel = { 0, sleep_ns };
         pthread_mutex_lock(&g_lock);
-        if (g_running && g_retail_wake_seq == rseq) {
+        if (helper_is_running() && g_retail_wake_seq == rseq) {
             pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
         }
         pthread_mutex_unlock(&g_lock);
@@ -1315,7 +1434,7 @@ static void handle_client_cmd(int fd, const char *line) {
         pthread_mutex_unlock(&g_lock);
     } else if (strncmp(line, "QUIT", 4) == 0) {
         if (!g_daemon_mode) {
-            g_running = 0;
+            helper_request_stop();
             pthread_mutex_lock(&g_lock);
             g_watch_wake_seq++;
             pthread_cond_broadcast(&g_watch_cond);
@@ -1462,7 +1581,7 @@ int main(int argc, char **argv) {
     }
     if (pthread_create(&th_retail, NULL, retail_thread, NULL) != 0) {
         fprintf(stderr, "cnwow-helper: failed to start retail_thread\n");
-        g_running = 0;
+        helper_request_stop();
         pthread_mutex_lock(&g_lock);
         g_watch_wake_seq++;
         pthread_cond_broadcast(&g_watch_cond);
@@ -1474,7 +1593,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    while (g_running) {
+    while (helper_is_running()) {
         /* Sole owner of client close(fd): reap any slots marked dead by worker threads */
         int dead_fds[MAX_CLIENTS];
         int ndead = 0;

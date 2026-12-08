@@ -152,8 +152,8 @@ typedef struct {
     uint8_t last_seen_val;
     int32_t cvar_val_after;     /* [cvar_ptr + 0x14] after pin window, or -1 if unknown */
     uint64_t saw_nonzero_cnt;   /* how many times WoW flipped default byte to non-zero during startup */
-    uint64_t late_intercepts;   /* how many times WoW flipped default byte to non-zero during 2-min login guard */
-    uint64_t cvar_init_ms;      /* ms when CVar* became non-NULL */
+    uint64_t late_intercepts;   /* how many times WoW flipped default byte to non-zero during post-startup guard */
+    uint64_t cvar_init_ms;      /* ms when verified overrideArchive CVar* appeared */
     uint64_t elapsed_ms;
     kern_return_t last_kr;
     char error[256];
@@ -167,7 +167,7 @@ bool cnwow_pin_uncensor_ex(
     uint64_t rva,
     uint64_t cvar_ptr_rva,      /* optional (0 to skip post-pin CVar* verification) */
     uint32_t duration_ms,
-    uint32_t guard_total_ms,    /* 0 = exit after startup; e.g. 120000 = 2-min low-power login guard */
+    uint32_t guard_total_ms,    /* 0 = exit after startup; e.g. 20000 = 20s low-power login/hotfix guard */
     const volatile sig_atomic_t *running_flag,
     cnwow_pin_phase1_cb_t on_phase1,
     void *cb_ctx,
@@ -185,16 +185,30 @@ bool cnwow_pin_uncensor(
 
 /* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11).
  * raw_matched counts raw common_data copies; parsed_matched counts runtime parsed map entries
- * (or legacy <=12.1.5 5-byte records) that are directly read by the UI. */
+ * that are directly read by the UI. raw_addrs records up to 4 matched raw copy addresses so
+ * callers can run high-frequency +/-16MB focused scans to catch short-lived runtime tables. */
+#define CNWOW_RETAIL_MAX_RAW_ADDRS 4
+#define CNWOW_RETAIL_NEAR_RADIUS   (16ULL * 1024ULL * 1024ULL)
+
 typedef struct {
     int patched;
     int raw_matched;
     int parsed_matched;
     int write_failed;
     int parsed_write_failed;
+    int raw_addr_count;
+    uint64_t raw_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
 } cnwow_retail_scan_t;
 
 int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats);
+int cnwow_patch_retail_locale_near(
+    pid_t pid,
+    int target_expansion,
+    const uint64_t *centers,
+    int center_count,
+    uint64_t radius,
+    cnwow_retail_scan_t *out_stats
+);
 
 #ifdef __cplusplus
 }
