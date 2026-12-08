@@ -19,6 +19,34 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+#if defined(__SANITIZE_ADDRESS__)
+#define CNWOW_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CNWOW_HAS_ASAN 1
+#endif
+#endif
+
+static int scan_test_regions(
+    int target,
+    const uint64_t *centers,
+    int ncenters,
+    uint64_t radius,
+    cnwow_retail_scan_t *out_stats
+) {
+#if defined(CNWOW_HAS_ASAN)
+    /* Under ASan, getpid() maps terabytes of VM_MEMORY_SANITIZER shadow regions; bound self-scans
+     * to the synthetic mmap buffers so ASan+UBSan checks 100% of NEON/3-tier/dedup logic without
+     * faulting multi-TB sanitizer shadow memory on macOS 15 CI VMs. */
+    return cnwow_patch_retail_locale_near(getpid(), target, centers, ncenters, radius, out_stats);
+#else
+    (void)centers;
+    (void)ncenters;
+    (void)radius;
+    return cnwow_patch_retail_locale(getpid(), target, out_stats);
+#endif
+}
+
 static size_t get_rss_kb(void) {
     struct mach_task_basic_info info;
     mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
@@ -156,6 +184,7 @@ static void *cvar_guard_sim_thread(void *arg) {
 
 int main(int argc, char **argv) {
     (void)argc;
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int fails = 0;
 
     /* ---- Test 1: cnwow_inspect_binary_ex fast + malformed Mach-O rejection + local WoW binaries ---- */
@@ -425,8 +454,10 @@ int main(int argc, char **argv) {
         size_t off_p2 = (2 * 1024 * 1024) - 4;
         setup_raw_cde(region + off_p2, 6u);
 
+        uint64_t reg_center = (uint64_t)(uintptr_t)(region + REG_SZ / 2);
+        uint64_t reg_radius = (uint64_t)(REG_SZ / 2 + 4096);
         cnwow_retail_scan_t st;
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
         printf("[Test 4a Raw Only]     patched=%d raw=%d parsed=%d wf=%d\n",
                st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
         if (st.patched != 1 || st.raw_matched != 1 || st.parsed_matched != 0 ||
@@ -480,7 +511,7 @@ int main(int argc, char **argv) {
         write_u32(region + off_pair84 + 0, 8);
         write_u32(region + off_pair84 + 4, 4);
 
-        cnwow_patch_retail_locale(getpid(), 6, &st);
+        scan_test_regions(6, &reg_center, 1, reg_radius, &st);
         printf("[Test 4b Already Tgt]  patched=%d raw=%d parsed=%d pwf=%d\n",
                st.patched, st.raw_matched, st.parsed_matched, st.parsed_write_failed);
         if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.parsed_write_failed != 0) {
@@ -492,7 +523,7 @@ int main(int argc, char **argv) {
         write_u32(region + off_p3_a + 4, 0);
 
         size_t rss_before = get_rss_kb();
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
         size_t rss_after = get_rss_kb();
         printf("[Test 4c Retail 12.0]  patched=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
                st.patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
@@ -509,7 +540,7 @@ int main(int argc, char **argv) {
         }
 
         /* Confirm pass when all valid entries already at 11 (upper enum bound 11 <= 11) */
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
         if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
             printf("  FAIL Test 4c confirm pass (patched=%d raw=%d parsed=%d wf=%d)!\n",
                    st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
@@ -526,8 +557,10 @@ int main(int argc, char **argv) {
                 size_t base_off = (size_t)(align + 1) * 4096 + (size_t)align;
                 setup_raw_cde(big + base_off, 6u);
             }
+            uint64_t big_center = (uint64_t)(uintptr_t)(big + BIG_SZ / 2);
+            uint64_t big_radius = (uint64_t)(BIG_SZ / 2 + 4096);
             double t0 = now_ms();
-            cnwow_patch_retail_locale(getpid(), 11, &st);
+            scan_test_regions(11, &big_center, 1, big_radius, &st);
             double dt = now_ms() - t0;
             printf("[Test 4d NEON 64MB]    patched=%d raw=%d (exp 16/16) in %.1fms\n",
                    st.patched, st.raw_matched, dt);
@@ -550,7 +583,9 @@ int main(int argc, char **argv) {
         setup_raw_cde(near_reg + t2_a, 6u);
         setup_raw_cde(near_reg + t2_b, 6u);
 
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        uint64_t near_center = (uint64_t)(uintptr_t)(near_reg + NEAR_SZ / 2);
+        uint64_t near_radius = (uint64_t)(NEAR_SZ / 2 + 4096);
+        scan_test_regions(11, &near_center, 1, near_radius, &st);
         uint64_t exp_a = (uint64_t)(uintptr_t)(near_reg + t2_a + 4);
         uint64_t exp_b = (uint64_t)(uintptr_t)(near_reg + t2_b + 4);
         bool saw_a = false, saw_b = false;
@@ -622,7 +657,9 @@ int main(int argc, char **argv) {
         setup_b2_table(real_b2, true);
         setup_b3_table(real_b3);
 
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        uint64_t frag_center = (uint64_t)(uintptr_t)(frag + FRAG_SZ / 2);
+        uint64_t frag_radius = (uint64_t)(FRAG_SZ / 2 + 4096);
+        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
         printf("[Test 4f Frag +1184B]  patched=%d parsed=%d real=%u decoy=%u\n",
                st.patched, st.parsed_matched, read_u32(real_b1 + 28), read_u32(decoy_b1 + 28));
         if (st.patched != 1 || st.parsed_matched != 1 ||
@@ -634,7 +671,7 @@ int main(int argc, char **argv) {
         /* Wipe B2 completely: B3 alone at +1184B must STILL match B1 */
         memset(real_b2, 0x33, 64);
         write_u32(real_b1 + 28, 6);
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
         if (st.patched != 1 || st.parsed_matched != 1 ||
             read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
             printf("  FAIL Test 4f (B3-only at +1184B)!\n");
@@ -677,7 +714,12 @@ int main(int argc, char **argv) {
         setup_desc_array(d_ok,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
         setup_desc_array(d_bad, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
 
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        uint64_t sep_centers[2] = {
+            (uint64_t)(uintptr_t)(r_b1 + SEP_SZ / 2),
+            (uint64_t)(uintptr_t)(r_desc + SEP_SZ / 2)
+        };
+        uint64_t sep_radius = (uint64_t)(SEP_SZ / 2 + 4096);
+        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
         printf("[Test 4g Desc CrossVM] patched=%d parsed=%d sb1=%u bad=%u\n",
                st.patched, st.parsed_matched, read_u32(sb1 + 60), read_u32(sb1_bad + 28));
         if (st.patched != 1 || st.parsed_matched != 1 ||
@@ -690,7 +732,7 @@ int main(int argc, char **argv) {
          * MUST deduplicate to patched=1, parsed=1 (never double-counted!) */
         memcpy(sb1 + 80, sb2, 64);
         write_u32(sb1 + 60, 6);
-        cnwow_patch_retail_locale(getpid(), 11, &st);
+        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
         printf("[Test 4g Dedup]        patched=%d parsed=%d sb1=%u\n",
                st.patched, st.parsed_matched, read_u32(sb1 + 60));
         if (st.patched != 1 || st.parsed_matched != 1 || read_u32(sb1 + 60) != 11) {
