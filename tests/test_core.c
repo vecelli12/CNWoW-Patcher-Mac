@@ -260,6 +260,37 @@ int main(int argc, char **argv) {
                             fails++;
                         }
                     }
+                    /* Unaligned 64-bit load command (cmdsize=12 before LC_SEGMENT_64) MUST fail cleanly without UBSan misalignment */
+                    {
+                        uint8_t ubuf[256];
+                        memset(ubuf, 0, sizeof(ubuf));
+                        struct mach_header_64 umh;
+                        memset(&umh, 0, sizeof(umh));
+                        umh.magic = MH_MAGIC_64;
+                        umh.cputype = CPU_TYPE_ARM64;
+                        umh.ncmds = 2;
+                        struct load_command ulc = { .cmd = 0x99, .cmdsize = 12 };
+                        struct segment_command_64 useg;
+                        memset(&useg, 0, sizeof(useg));
+                        useg.cmd = LC_SEGMENT_64;
+                        useg.cmdsize = sizeof(useg);
+                        strcpy(useg.segname, "__TEXT");
+                        useg.vmaddr = 0x100000000ULL;
+                        useg.vmsize = 0x4000ULL;
+                        umh.sizeofcmds = ulc.cmdsize + useg.cmdsize;
+                        memcpy(ubuf, &umh, sizeof(umh));
+                        memcpy(ubuf + sizeof(umh), &ulc, sizeof(ulc));
+                        memcpy(ubuf + sizeof(umh) + 12, &useg, sizeof(useg));
+                        bf = fopen(bad_macho, "wb");
+                        if (bf) {
+                            fwrite(ubuf, 1, sizeof(umh) + umh.sizeofcmds, bf);
+                            fclose(bf);
+                            if (cnwow_inspect_binary_ex(bad_macho, false, &bad_info, err, sizeof(err))) {
+                                printf("  FAIL Test 1.bad unaligned cmdsize=12 unexpectedly succeeded\n");
+                                fails++;
+                            }
+                        }
+                    }
                     unlink(bad_macho);
                 }
             }
@@ -335,6 +366,23 @@ int main(int argc, char **argv) {
                 portal[0] != '\0') {
                 printf("  FAIL Test 2 unterminated quoted portal did not fail closed\n");
                 fails++;
+            }
+
+            /* Overlong >511-byte unrelated line MUST drain to '\n' so its tail cannot spoof SET portal */
+            fp = fopen(wtffile, "wb");
+            if (fp) {
+                fprintf(fp, "SET portal \"CN\"\nSET longNote \"");
+                for (int k = 0; k < 497; k++) fputc('x', fp);
+                fprintf(fp, "SET portal \"US\"\"\nSET textLocale \"zhCN\"\n");
+                fclose(fp);
+                char lp[32] = {0}, ll[32] = {0};
+                if (cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp)) != CNWOW_WTF_OK ||
+                    strcmp(lp, "CN") != 0 ||
+                    cnwow_read_wtf_value_ex(fake_exec, "textLocale", ll, sizeof(ll)) != CNWOW_WTF_OK ||
+                    strcmp(ll, "zhCN") != 0) {
+                    printf("  FAIL Test 2 overlong >511B line corrupted portal='%s' locale='%s'\n", lp, ll);
+                    fails++;
+                }
             }
 
             /* Permission denied (EACCES/EPERM) MUST return CNWOW_WTF_PERM_DENIED instead of NOT_FOUND */

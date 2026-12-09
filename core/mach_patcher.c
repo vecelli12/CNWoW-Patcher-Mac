@@ -124,6 +124,13 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
     bool first_line = true;
 
     while (fgets(line, sizeof(line), fp)) {
+        size_t llen = strlen(line);
+        bool drain_eof = false;
+        if (llen == sizeof(line) - 1 && line[llen - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
+            if (ch == EOF) drain_eof = true;
+        }
         char *p = line;
         if (first_line) {
             first_line = false;
@@ -132,13 +139,25 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
             }
         }
         while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, "SET", 3) != 0) continue;
+        if (strncasecmp(p, "SET", 3) != 0) {
+            if (drain_eof) break;
+            continue;
+        }
         p += 3;
-        if (*p != ' ' && *p != '\t') continue;
+        if (*p != ' ' && *p != '\t') {
+            if (drain_eof) break;
+            continue;
+        }
         while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, key, key_len) != 0) continue;
+        if (strncasecmp(p, key, key_len) != 0) {
+            if (drain_eof) break;
+            continue;
+        }
         p += key_len;
-        if (*p != ' ' && *p != '\t') continue;
+        if (*p != ' ' && *p != '\t') {
+            if (drain_eof) break;
+            continue;
+        }
         while (*p == ' ' || *p == '\t') p++;
 
         char val[128];
@@ -167,6 +186,7 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
             out[0] = '\0';
             found = false;
         }
+        if (drain_eof) break;
     }
 
     fclose(fp);
@@ -328,8 +348,10 @@ static bool parse_macho_load_commands(
             return false;
         }
         const struct load_command *lc = (const struct load_command *)(cmds + pos);
-        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > mh->sizeofcmds - pos) {
-            if (errbuf) snprintf(errbuf, errcap, "Mach-O Load Command 长度异常");
+        if (lc->cmdsize < sizeof(struct load_command) ||
+            (lc->cmdsize & 7u) != 0 ||
+            lc->cmdsize > mh->sizeofcmds - pos) {
+            if (errbuf) snprintf(errbuf, errcap, "Mach-O Load Command 长度或对齐异常");
             return false;
         }
 
@@ -486,10 +508,14 @@ bool cnwow_inspect_binary_ex(const char *binary_path, bool scan_strings, cnwow_b
             return false;
         }
     } else if (magic == MH_MAGIC_64) {
-        fseeko(fp, 0, SEEK_END);
-        slice_size = (uint64_t)ftello(fp);
+        off_t end_off = -1;
+        if (fseeko(fp, 0, SEEK_END) != 0 || (end_off = ftello(fp)) < 0) {
+            if (errbuf) snprintf(errbuf, errcap, "读取 Mach-O 文件长度失败");
+            fclose(fp);
+            return false;
+        }
+        slice_size = (uint64_t)end_off;
         slice_off = 0;
-        found_arm64 = true;
     } else {
         if (errbuf) snprintf(errbuf, errcap, "不支持的 Mach-O 格式 (magic=0x%08x)", magic);
         fclose(fp);
@@ -1144,6 +1170,7 @@ bool cnwow_auto_calibrate(
         const int AFTER  = 24;
         uint32_t insns[48];
         uint64_t win_start = (ref_rva > (uint64_t)BEFORE * 4) ? (ref_rva - (uint64_t)BEFORE * 4) : bin->text_sect_rva;
+        if (win_start < bin->text_sect_rva) win_start = bin->text_sect_rva;
         if (!cnwow_vm_read(task, base + win_start, insns, sizeof(insns))) continue;
 
         int center = (int)((ref_rva - win_start) / 4);
