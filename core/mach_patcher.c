@@ -309,11 +309,101 @@ static pthread_mutex_t g_kproc_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kinfo_proc *g_kproc_buf = NULL;
 static size_t g_kproc_cap = 0;
 
-int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
-                                 bool filter_uid, uid_t target_uid) {
+static int real_proc_pidpath(pid_t pid, void *buf, uint32_t bufsize) {
+    return proc_pidpath((int)pid, buf, bufsize);
+}
+
+static inline void collect_one_proc_candidate(
+    pid_t pid,
+    uid_t proc_uid,
+    uint64_t start_time_us,
+    const char *comm,
+    cnwow_pidpath_fn_t pidpath_fn,
+    cnwow_proc_t *out,
+    int max_count,
+    int *found_io,
+    bool *out_bnet_running,
+    bool filter_uid,
+    uid_t target_uid,
+    bool include_path_unknown
+) {
+    static const char wow_suffix[]  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    static const char bnet_suffix[] = "/Battle.net.app/Contents/MacOS/Battle.net";
+
+    if (pid <= 0 || !comm) return;
+    if (filter_uid && proc_uid != target_uid) return;
+
+    bool maybe_wow  = (strncmp(comm, "World of War", 12) == 0 || strcmp(comm, "Wow") == 0);
+    bool maybe_bnet = (out_bnet_running && !(*out_bnet_running) && strcmp(comm, "Battle.net") == 0);
+    if (!maybe_wow && !maybe_bnet) return;
+
+    char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+    pathbuf[0] = '\0';
+    int plen = pidpath_fn ? pidpath_fn(pid, pathbuf, (uint32_t)sizeof(pathbuf)) : -1;
+    if (plen <= 0) {
+        if (maybe_wow && include_path_unknown && out && found_io && *found_io < max_count) {
+            cnwow_proc_t *dst = &out[(*found_io)++];
+            dst->pid = pid;
+            dst->uid = proc_uid;
+            dst->start_time_us = start_time_us;
+            dst->flavor = CNWOW_FLAVOR_UNKNOWN;
+            dst->path_unknown = true;
+            dst->path[0] = '\0';
+        }
+        return;
+    }
+    size_t term = ((size_t)plen < sizeof(pathbuf)) ? (size_t)plen : (sizeof(pathbuf) - 1u);
+    pathbuf[term] = '\0';
+
+    if (maybe_wow && out && found_io && *found_io < max_count && ends_with(pathbuf, wow_suffix)) {
+        cnwow_proc_t *dst = &out[(*found_io)++];
+        dst->pid = pid;
+        dst->uid = proc_uid;
+        dst->start_time_us = start_time_us;
+        dst->flavor = cnwow_flavor_from_path(pathbuf);
+        dst->path_unknown = false;
+        snprintf(dst->path, sizeof(dst->path), "%s", pathbuf);
+    } else if (maybe_bnet && ends_with(pathbuf, bnet_suffix)) {
+        *out_bnet_running = true;
+    }
+}
+
+int cnwow_collect_wow_candidates(
+    const cnwow_proc_entry_t *entries,
+    int entry_count,
+    cnwow_pidpath_fn_t pidpath_fn,
+    cnwow_proc_t *out,
+    int max_count,
+    bool *out_bnet_running,
+    bool filter_uid,
+    uid_t target_uid,
+    bool include_path_unknown
+) {
     if (out_bnet_running) *out_bnet_running = false;
-    const char *wow_suffix  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
-    const char *bnet_suffix = "/Battle.net.app/Contents/MacOS/Battle.net";
+    if (!entries || entry_count <= 0) return 0;
+    int found = 0;
+    for (int i = 0; i < entry_count; i++) {
+        collect_one_proc_candidate(
+            entries[i].pid,
+            entries[i].uid,
+            entries[i].start_time_us,
+            entries[i].comm,
+            pidpath_fn,
+            out,
+            max_count,
+            &found,
+            out_bnet_running,
+            filter_uid,
+            target_uid,
+            include_path_unknown
+        );
+    }
+    return found;
+}
+
+int cnwow_scan_processes_ex(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
+                            bool filter_uid, uid_t target_uid, bool include_path_unknown) {
+    if (out_bnet_running) *out_bnet_running = false;
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t buf_sz = 0;
@@ -372,35 +462,31 @@ int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bne
     int found = 0;
 
     for (int i = 0; i < count; i++) {
-        pid_t pid = g_kproc_buf[i].kp_proc.p_pid;
-        if (pid <= 0) continue;
-        uid_t proc_uid = g_kproc_buf[i].kp_eproc.e_ucred.cr_uid;
-        if (filter_uid && proc_uid != target_uid) continue;
-        const char *comm = g_kproc_buf[i].kp_proc.p_comm;
-
-        bool maybe_wow  = (strncmp(comm, "World of War", 12) == 0 || strcmp(comm, "Wow") == 0);
-        bool maybe_bnet = (out_bnet_running && !(*out_bnet_running) && strcmp(comm, "Battle.net") == 0);
-        if (!maybe_wow && !maybe_bnet) continue;
-
-        char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
-        int plen = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
-        if (plen <= 0) continue;
-
-        if (maybe_wow && out && found < max_count && ends_with(pathbuf, wow_suffix)) {
-            out[found].pid = pid;
-            out[found].uid = proc_uid;
-            out[found].start_time_us = (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_sec * 1000000ULL +
-                                       (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_usec;
-            out[found].flavor = cnwow_flavor_from_path(pathbuf);
-            snprintf(out[found].path, sizeof(out[found].path), "%s", pathbuf);
-            found++;
-        } else if (maybe_bnet && ends_with(pathbuf, bnet_suffix)) {
-            *out_bnet_running = true;
-        }
+        uint64_t start_us = (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_sec * 1000000ULL +
+                            (uint64_t)g_kproc_buf[i].kp_proc.p_starttime.tv_usec;
+        collect_one_proc_candidate(
+            g_kproc_buf[i].kp_proc.p_pid,
+            g_kproc_buf[i].kp_eproc.e_ucred.cr_uid,
+            start_us,
+            g_kproc_buf[i].kp_proc.p_comm,
+            real_proc_pidpath,
+            out,
+            max_count,
+            &found,
+            out_bnet_running,
+            filter_uid,
+            target_uid,
+            include_path_unknown
+        );
     }
 
     pthread_mutex_unlock(&g_kproc_lock);
     return found;
+}
+
+int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
+                                 bool filter_uid, uid_t target_uid) {
+    return cnwow_scan_processes_ex(out, max_count, out_bnet_running, filter_uid, target_uid, false);
 }
 
 int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
@@ -2457,6 +2543,8 @@ static int run_retail_slices(
 
     if (out_stats) {
         out_stats->patched = total;
+        out_stats->raw_patched = total_raw_patched;
+        out_stats->parsed_patched = total_parsed_patched;
         out_stats->raw_matched = total_raw;
         out_stats->parsed_matched = merged_parsed_n;
         out_stats->write_failed = total_wfail;

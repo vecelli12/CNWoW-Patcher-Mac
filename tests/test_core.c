@@ -701,9 +701,10 @@ int main(int argc, char **argv) {
         uint64_t reg_radius = (uint64_t)(REG_SZ / 2 + 4096);
         cnwow_retail_scan_t st;
         scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        printf("[Test 4a Raw Only]     patched=%d raw=%d parsed=%d wf=%d\n",
-               st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
-        if (st.patched != 1 || st.raw_matched != 1 || st.parsed_matched != 0 ||
+        printf("[Test 4a Raw Only]     patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d wf=%d\n",
+               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, st.write_failed);
+        if (st.patched != 1 || st.raw_patched != 1 || st.parsed_patched != 0 ||
+            st.raw_matched != 1 || st.parsed_matched != 0 ||
             st.write_failed != 0 || read_u32(region + off_p2 + 4) != 11) {
             printf("  FAIL Test 4a!\n");
             fails++;
@@ -768,9 +769,10 @@ int main(int argc, char **argv) {
         size_t rss_before = get_rss_kb();
         scan_test_regions(11, &reg_center, 1, reg_radius, &st);
         size_t rss_after = get_rss_kb();
-        printf("[Test 4c Retail 12.0]  patched=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
-               st.patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
-        if (st.patched != 3 || st.raw_matched != 1 || st.parsed_matched != 2 ||
+        printf("[Test 4c Retail 12.0]  patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
+               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
+        if (st.patched != 3 || st.raw_patched != 1 || st.parsed_patched != 2 ||
+            st.raw_matched != 1 || st.parsed_matched != 2 ||
             st.parsed_write_failed != 0 ||
             read_u32(region + off_p2 + 4) != 11 ||
             read_u32(region + off_p3_a + 4) != 11 ||
@@ -784,7 +786,8 @@ int main(int argc, char **argv) {
 
         /* Confirm pass when all valid entries already at 11 (upper enum bound 11 <= 11) */
         scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
+        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
+            st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
             printf("  FAIL Test 4c confirm pass (patched=%d raw=%d parsed=%d wf=%d)!\n",
                    st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
             fails++;

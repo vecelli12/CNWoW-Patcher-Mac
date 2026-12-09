@@ -33,11 +33,17 @@ enum TrayMode: Equatable {
     case paused
 }
 
+enum SIPDebugStatus: Equatable {
+    case unknown
+    case allowed
+    case restricted
+}
+
 struct HelperState: Equatable {
     var phase: ConnectionPhase = .disconnected
     var daemonMode = false
     var helperVersion = ""
-    var sipOK = false
+    var sipStatus: SIPDebugStatus = .unknown
     var bnetRunning = false
     var gameRunning = false
     var hasForever = false
@@ -48,8 +54,13 @@ struct HelperState: Equatable {
     var retailState = ""
     var enabled = true
     var fastGear = false
-    var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified
+    var retailPatchState = 0   // 0=scanning, 1=confirmed_stable, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified, 6=written_verifying
     var anyPermDenied = false  // true if any running proc hit EPERM/EACCES even when another proc outranks it
+
+    var sipOK: Bool {
+        get { sipStatus == .allowed }
+        set { sipStatus = newValue ? .allowed : .restricted }
+    }
 
     var isConnected: Bool { phase == .ready }
     var isDaemonOutdated: Bool {
@@ -79,9 +90,15 @@ enum StatusFormatter {
             let text = "后台服务未连接，请点击右下角「安装后台服务」"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         }
-        if !st.sipOK {
+        switch st.sipStatus {
+        case .restricted:
             let text = "SIP 调试限制未放行，无法读写游戏内存"
             return DisplayStatus(text: text, tone: .red, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        case .unknown:
+            let text = "SIP 状态检测失败，无法确认调试限制是否放行"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        case .allowed:
+            break
         }
         if !st.gameRunning {
             let text = st.enabled ? "等待游戏启动…" : "反和谐已暂停（新开游戏将保持原版）"
@@ -108,6 +125,9 @@ enum StatusFormatter {
         case 5:
             retailSuffix = "载入界面已写入（末轮复核未验证）"
             retailCompact = "12.0未复核"
+        case 6:
+            retailSuffix = "载入界面已写入（复核中…）"
+            retailCompact = "12.0复核中"
         default:
             retailSuffix = "载入界面扫描中…"
             retailCompact = "界面扫描中"

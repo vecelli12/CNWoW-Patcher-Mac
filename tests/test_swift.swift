@@ -74,11 +74,41 @@ func testStatusFormatterMatrix() {
     let dDisc = StatusFormatter.format(st)
     check(dDisc.tone == .orange && dDisc.trayMode == .paused && dDisc.text.contains("安装后台服务") && !dDisc.text.contains("授权启动"), "disconnected tone/tray/text")
 
-    // SIP blocked
+    // SIP blocked (confirmed restricted)
     st.phase = .ready
     st.sipOK = false
     let dSip = StatusFormatter.format(st)
-    check(dSip.tone == .red && dSip.trayMode == .paused, "SIP blocked red")
+    check(dSip.tone == .red && dSip.trayMode == .paused && dSip.text.contains("未放行"), "SIP blocked red")
+
+    // R6 P3 #16: SIP unknown (detection failed) -> orange detection-failed text, NEVER red confirmed-restricted
+    var stSipUnk = HelperState()
+    _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=-1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stSipUnk)
+    check(stSipUnk.sipStatus == .unknown && !stSipUnk.sipOK, "IPC READY sip=-1 -> .unknown")
+    _ = HelperClient.parseProtocolLine("STATE\tsip=-1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", into: &stSipUnk)
+    check(stSipUnk.sipStatus == .unknown, "IPC STATE sip=-1 -> .unknown")
+    let dSipUnk = StatusFormatter.format(stSipUnk)
+    check(dSipUnk.tone == .orange && dSipUnk.trayMode == .paused && dSipUnk.text.contains("检测失败") && !dSipUnk.text.contains("未放行"),
+          "SIP unknown orange detection-failed: \(dSipUnk.text)")
+
+    // Local csrutil status parser: exit!=0 or unrecognized output -> .unknown (NOT .restricted)
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "System Integrity Protection status: disabled.\n") == .allowed, "csrutil disabled -> .allowed")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "System Integrity Protection status: unknown (Custom Configuration).\nConfiguration:\n\tDebugging Restrictions: disabled\n") == .allowed, "csrutil custom debug disabled -> .allowed")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "System Integrity Protection status: enabled.\n") == .restricted, "csrutil enabled -> .restricted")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "Configuration:\n\tDebugging Restrictions: enabled\n") == .restricted, "csrutil custom debug enabled -> .restricted")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 1, output: "System Integrity Protection status: enabled.\n") == .unknown, "csrutil non-zero exit -> .unknown")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "") == .unknown, "csrutil empty output -> .unknown")
+    check(DaemonManager.parseLocalSIPStatus(exitCode: 0, output: "unexpected localized text\n") == .unknown, "csrutil unrecognized output -> .unknown")
+
+    // Disconnected indicators distinguish .unknown (orange detection failed, no Recovery Mode claim) vs .restricted (red Recovery Mode)
+    let tmpSess = DaemonLifecycleSession()
+    let indUnk = tmpSess.disconnectedIndicatorsState(cachedLocalSIP: .unknown, installed: false)
+    check(indUnk.sipTone == .orange && indUnk.sipText.contains("检测失败") &&
+          indUnk.statusTone == .orange && indUnk.statusText.contains("检测失败") && !indUnk.statusText.contains("恢复模式"),
+          "disconnected unknown SIP must not claim Recovery Mode: \(indUnk.statusText)")
+    let indRest = tmpSess.disconnectedIndicatorsState(cachedLocalSIP: .restricted, installed: false)
+    check(indRest.sipTone == .red && indRest.sipText.contains("未放行") &&
+          indRest.statusTone == .red && indRest.statusText.contains("恢复模式"),
+          "disconnected restricted SIP shows red Recovery Mode guidance")
 
     // Idle standby
     st.sipOK = true
@@ -202,6 +232,20 @@ func testStatusFormatterMatrix() {
     stMixUnv.foreverState = "non_cn"
     let dMixUnv = StatusFormatter.format(stMixUnv)
     check(dMixUnv.tone == .orange && dMixUnv.trayMode == .ready && dMixUnv.text.contains("12.0未复核"), "mixed dual-box rpatch=5: \(dMixUnv.text)")
+
+    // R6 P2 #6: rpatch=6 (written, verifying) MUST NOT claim final 12.0 active / tray .active
+    var stVer = HelperState()
+    _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stVer)
+    _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0", into: &stVer)
+    check(stVer.retailPatchState == 6, "IPC rpatch=6 parsed into retailPatchState")
+    let dRVer = StatusFormatter.format(stVer)
+    check(dRVer.tone == .green && dRVer.trayMode == .ready, "rpatch=6 verifying keeps tray .ready (not .active)")
+    check(dRVer.text.contains("复核中") && dRVer.menuTitle != "已生效 · 反和谐运行中", "rpatch=6 text/menu: \(dRVer.text) | \(dRVer.menuTitle)")
+    var stMixVer = stVer
+    stMixVer.hasForever = true
+    stMixVer.foreverState = "non_cn"
+    let dMixVer = StatusFormatter.format(stMixVer)
+    check(dMixVer.trayMode == .ready && dMixVer.text.contains("12.0复核中"), "mixed dual-box rpatch=6: \(dMixVer.text)")
 
     // Same-flavor dual-box: need_restart outranks perm_denied in uncensor/rstate, but perm=1 keeps hasPermDenied=true (#12)
     var stPermFlag = HelperState()
@@ -2760,7 +2804,7 @@ func testHelperClientSecurityAndEofFraming() {
             let client = HelperClient()
             var daemonSession = DaemonLifecycleSession()
             var installed = true
-            var cachedLocalSIP: Bool? = true
+            var cachedLocalSIP: SIPDebugStatus? = .allowed
             var logs: [String] = []
             var disconnectedRenders = 0
             var bnetOpenCount = 0

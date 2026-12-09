@@ -308,6 +308,14 @@ final class HelperClient {
         }
     }
 
+    static func parseSIPStatusValue(_ raw: String) -> SIPDebugStatus {
+        switch raw {
+        case "1": return .allowed
+        case "0": return .restricted
+        default:  return .unknown
+        }
+    }
+
     /// Pure key-value protocol line parser shared between READY and STATE (directly unit-testable).
     static func parseProtocolLine(_ line: String, into state: inout HelperState) -> HelperProtocolEvent? {
         let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
@@ -325,7 +333,7 @@ final class HelperClient {
                 let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
                 guard pair.count == 2 else { continue }
                 switch pair[0] {
-                case "sip":     state.sipOK = (pair[1] == "1")
+                case "sip":     state.sipStatus = HelperClient.parseSIPStatusValue(pair[1])
                 case "daemon":  state.daemonMode = (pair[1] == "1")
                 case "ver":     state.helperVersion = pair[1]
                 case "enabled": state.enabled = (pair[1] == "1")
@@ -342,7 +350,7 @@ final class HelperClient {
                 let pair = kv.split(separator: "=", maxSplits: 1).map(String.init)
                 guard pair.count == 2 else { continue }
                 switch pair[0] {
-                case "sip":      state.sipOK = (pair[1] == "1")
+                case "sip":      state.sipStatus = HelperClient.parseSIPStatusValue(pair[1])
                 case "bnet":     state.bnetRunning = (pair[1] == "1")
                 case "game":     state.gameRunning = (pair[1] == "1")
                 case "forever":  state.hasForever = (pair[1] == "1")

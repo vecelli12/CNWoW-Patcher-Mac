@@ -62,6 +62,7 @@ struct DaemonControlsState: Equatable {
 
 struct DaemonDisconnectedIndicatorsState: Equatable {
     let sipText: String
+    let sipTone: StatusTone
     let needsSIPProbe: Bool
     let statusText: String
     let statusTone: StatusTone
@@ -408,32 +409,50 @@ struct DaemonLifecycleSession {
         )
     }
 
-    func disconnectedIndicatorsState(cachedLocalSIP: Bool?, installed: Bool) -> DaemonDisconnectedIndicatorsState {
+    func disconnectedIndicatorsState(cachedLocalSIP: SIPDebugStatus?, installed: Bool) -> DaemonDisconnectedIndicatorsState {
         let sipText: String
+        let sipTone: StatusTone
         let needsSIPProbe: Bool
         let statusText: String
         var statusTone: StatusTone = .orange
 
-        if let sipOK = cachedLocalSIP {
+        if let sipStatus = cachedLocalSIP {
             needsSIPProbe = false
-            sipText = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
-            if !sipOK {
+            switch sipStatus {
+            case .allowed:
+                sipText = "SIP 调试：已放行"
+                sipTone = .green
+                if daemonOpInProgress {
+                    statusText = "正在维护后台服务，请稍候…"
+                } else if pendingDaemonVerify {
+                    statusText = "正在连接并校验后台服务，请稍候…"
+                } else if daemonHandshakeTimedOut && installed {
+                    statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
+                } else if installed {
+                    statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
+                } else {
+                    statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
+                }
+            case .restricted:
+                sipText = "SIP 调试：未放行"
+                sipTone = .red
                 statusText = "请先在恢复模式执行 csrutil enable --without debug"
                 statusTone = .red
-            } else if daemonOpInProgress {
-                statusText = "正在维护后台服务，请稍候…"
-            } else if pendingDaemonVerify {
-                statusText = "正在连接并校验后台服务，请稍候…"
-            } else if daemonHandshakeTimedOut && installed {
-                statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
-            } else if installed {
-                statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
-            } else {
-                statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
+            case .unknown:
+                sipText = "SIP 状态：检测失败"
+                sipTone = .orange
+                if daemonOpInProgress {
+                    statusText = "正在维护后台服务，请稍候…"
+                } else if pendingDaemonVerify {
+                    statusText = "正在连接并校验后台服务，请稍候…"
+                } else {
+                    statusText = "SIP 状态检测失败，无法确认调试限制（可先安装后台服务复检）"
+                }
             }
         } else {
             needsSIPProbe = true
             sipText = "SIP：检测中…"
+            sipTone = .gray
             if daemonOpInProgress {
                 statusText = "正在维护后台服务，请稍候…"
             } else if pendingDaemonVerify {
@@ -458,6 +477,7 @@ struct DaemonLifecycleSession {
 
         return DaemonDisconnectedIndicatorsState(
             sipText: sipText,
+            sipTone: sipTone,
             needsSIPProbe: needsSIPProbe,
             statusText: statusText,
             statusTone: statusTone,
@@ -470,6 +490,25 @@ struct DaemonLifecycleSession {
 enum DaemonManager {
     static func shellSingleQuote(_ s: String) -> String {
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Parse local `csrutil status` exit code & stdout/stderr into tri-state SIPDebugStatus.
+    /// Command failure or unrecognized output yields `.unknown` instead of falsely claiming `.restricted`.
+    static func parseLocalSIPStatus(exitCode: Int32, output: String) -> SIPDebugStatus {
+        guard exitCode == 0 else { return .unknown }
+        if output.contains("Debugging Restrictions: disabled") {
+            return .allowed
+        }
+        if output.contains("Debugging Restrictions: enabled") {
+            return .restricted
+        }
+        if output.contains("status: disabled") {
+            return .allowed
+        }
+        if output.contains("status: enabled") {
+            return .restricted
+        }
+        return .unknown
     }
 
     static var isLaunchDaemonInstalled: Bool {

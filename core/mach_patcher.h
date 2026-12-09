@@ -29,8 +29,18 @@ typedef struct {
     uid_t uid;                  /* effective owner UID (e_ucred.cr_uid) for per-user isolation */
     uint64_t start_time_us;     /* process start timestamp (us since epoch) for PID-reuse & age checks */
     cnwow_flavor_t flavor;
+    bool path_unknown;          /* true if comm matched WoW candidate but proc_pidpath transiently failed */
     char path[4096];
 } cnwow_proc_t;
+
+typedef struct {
+    pid_t pid;
+    uid_t uid;
+    uint64_t start_time_us;
+    char comm[32];
+} cnwow_proc_entry_t;
+
+typedef int (*cnwow_pidpath_fn_t)(pid_t pid, void *buf, uint32_t bufsize);
 
 typedef struct {
     bool valid;
@@ -67,6 +77,19 @@ typedef struct {
 int cnwow_check_sip_debug_allowed(void);
 
 /* Process discovery (single-sysctl fast path): returns >= 0 on valid snapshot, -1 on enumeration error */
+int cnwow_collect_wow_candidates(
+    const cnwow_proc_entry_t *entries,
+    int entry_count,
+    cnwow_pidpath_fn_t pidpath_fn,
+    cnwow_proc_t *out,
+    int max_count,
+    bool *out_bnet_running,
+    bool filter_uid,
+    uid_t target_uid,
+    bool include_path_unknown
+);
+int cnwow_scan_processes_ex(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
+                            bool filter_uid, uid_t target_uid, bool include_path_unknown);
 int cnwow_scan_processes_for_uid(cnwow_proc_t *out, int max_count, bool *out_bnet_running,
                                  bool filter_uid, uid_t target_uid);
 int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running);
@@ -240,6 +263,8 @@ bool cnwow_pin_uncensor(
 
 typedef struct {
     int patched;
+    int raw_patched;
+    int parsed_patched;
     int raw_matched;
     int parsed_matched;
     int write_failed;

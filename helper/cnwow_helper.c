@@ -88,6 +88,7 @@ typedef struct {
     bool region_unknown;        /* Config.wtf missing or no valid portal: fail-closed skip */
     bool region_perm_denied;    /* Config.wtf unreadable due to EPERM/EACCES (macOS TCC on external/protected dir) */
     bool unsupported_flavor_skipped; /* flavor not in supported allowlist (Retail / Forever only) */
+    bool path_unknown_boot;     /* pre-existing candidate seen at boot with transient proc_pidpath failure */
     /* Retail locale patching (CN servers only, fixed target 12.0 Midnight) */
     uint64_t launch_ms;
     uint64_t last_retail_scan_ms;
@@ -103,7 +104,9 @@ typedef struct {
     bool retail_raw_seen;       /* true once raw common_data matched */
     bool retail_raw_ok;         /* true once raw common_data matched without write failure */
     bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
-    bool retail_unverified;     /* true if final confirmation pass saw 0 hits past completion limit */
+    bool retail_confirmed;      /* true ONLY once confirmation pass or verified single-copy completion confirms stability */
+    bool retail_single_verified;/* true once 1-copy build was observed clean on a subsequent rescan */
+    bool retail_unverified;     /* true if final confirmation/completion lacked stability evidence */
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
     bool retail_gave_up;
@@ -312,6 +315,12 @@ static const char *resolve_bucket_state(const state_bucket_t *b, bool is_global)
     return "idle";
 }
 
+static int encode_sip_ipc_status(int sip_rc) {
+    if (sip_rc == 0) return 1;  /* allowed (debugging restrictions disabled) */
+    if (sip_rc > 0)  return 0;  /* confirmed restricted (EPERM) */
+    return -1;                  /* detection failed / unknown */
+}
+
 static void build_state_line_locked(char *buf, size_t cap) {
     int active_proc_count = 0;
     state_bucket_t all_b, forever_b, retail_b;
@@ -319,6 +328,7 @@ static void build_state_line_locked(char *buf, size_t cap) {
     memset(&forever_b, 0, sizeof(forever_b));
     memset(&retail_b, 0, sizeof(retail_b));
     bool any_retail_confirmed = false;
+    bool any_retail_verifying = false;
     bool any_retail_unverified = false;
     bool any_retail_scanning = false;
     bool any_retail_gave_up = false;
@@ -335,38 +345,41 @@ static void build_state_line_locked(char *buf, size_t cap) {
             if (!g_procs[i].non_cn_skipped && !g_procs[i].region_perm_denied &&
                 !g_procs[i].region_unknown && !g_procs[i].paused_launch &&
                 !g_procs[i].need_restart && !g_procs[i].calibrating) {
-                if (g_procs[i].retail_patched) {
+                if (g_procs[i].retail_write_failed) {
+                    any_retail_write_failed = true;
+                } else if (g_procs[i].retail_patched) {
                     if (g_procs[i].retail_unverified) any_retail_unverified = true;
-                    else any_retail_confirmed = true;
-                }
-                if (g_procs[i].retail_gave_up) any_retail_gave_up = true;
-                if (g_procs[i].retail_write_failed) any_retail_write_failed = true;
-                if (!g_procs[i].retail_patched && !g_procs[i].retail_gave_up && !g_procs[i].retail_write_failed) {
+                    else if (g_procs[i].retail_confirmed) any_retail_confirmed = true;
+                    else any_retail_verifying = true;
+                } else if (g_procs[i].retail_gave_up) {
+                    any_retail_gave_up = true;
+                } else {
                     any_retail_scanning = true;
                 }
             }
         }
     }
     bool has_game = (active_proc_count > 0);
-    bool any_retail_patched = (any_retail_confirmed || any_retail_unverified);
+    bool any_retail_touched = (any_retail_confirmed || any_retail_verifying || any_retail_unverified);
 
     const char *uncensor_state = resolve_bucket_state(&all_b, true);
     const char *forever_state  = resolve_bucket_state(&forever_b, false);
     const char *retail_state   = resolve_bucket_state(&retail_b, false);
 
-    /* rpatch: 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified */
+    /* rpatch: 0=scanning, 1=confirmed_stable, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified, 6=written_verifying */
     int rpatch = 0;
     if (any_retail_write_failed) rpatch = 3;
-    else if (any_retail_patched && (any_retail_gave_up || any_retail_scanning)) rpatch = 4;
+    else if (any_retail_touched && (any_retail_gave_up || any_retail_scanning)) rpatch = 4;
     else if (any_retail_unverified) rpatch = 5;
+    else if (any_retail_verifying) rpatch = 6;
     else if (any_retail_confirmed) rpatch = 1;
     else if (any_retail_gave_up) rpatch = 2;
 
-    int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
+    int sip_ipc = encode_sip_ipc_status(cnwow_check_sip_debug_allowed());
 
     snprintf(buf, cap,
              "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\tfstate=%s\trstate=%s\tenabled=%d\tgear=%s\trpatch=%d\tperm=%d\n",
-             sip_ok, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
+             sip_ipc, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
              forever_b.present ? 1 : 0, retail_b.present ? 1 : 0, active_proc_count,
              uncensor_state, forever_state, retail_state,
              g_uncensor_enabled ? 1 : 0, g_fast_gear ? "fast" : "idle", rpatch,
@@ -1229,17 +1242,22 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     broadcast_state();
 }
 
-static void mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
+static bool mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
+    bool updated = false;
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
             g_procs[i].calibrating = false;
             g_procs[i].pin_done = true;
             g_procs[i].pin_ok = false;
+            updated = true;
         }
     }
     pthread_mutex_unlock(&g_lock);
-    broadcast_state();
+    if (updated) {
+        broadcast_state();
+    }
+    return updated;
 }
 
 static void run_uncensor_target_with_ops(
@@ -1252,7 +1270,10 @@ static void run_uncensor_target_with_ops(
     const char *cache_file,
     uid_t cache_uid
 ) {
-    if (!ops || start_time_us == 0 || !ops->verify_instance(pid, start_time_us)) {
+    if (!ops || !ops->verify_instance || start_time_us == 0 || !ops->verify_instance(pid, start_time_us)) {
+        if (mark_tracked_pin_failed(pid, start_time_us)) {
+            emit_log("PID %d 实例身份核验失败，已终止反和谐以避免误附加", pid);
+        }
         return;
     }
 
@@ -1438,17 +1459,68 @@ static bool real_spawn_uncensor_worker(pid_t pid, uint64_t start_time_us, cnwow_
     return true;
 }
 
+static int real_watch_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+    return cnwow_scan_processes_ex(out, max_count, out_bnet_running, false, 0, true);
+}
+
 static const watch_ops_t k_real_watch_ops = {
-    .scan_processes     = cnwow_scan_processes,
+    .scan_processes     = real_watch_scan_processes,
     .classify_region_fn = classify_region,
     .spawn_worker       = real_spawn_uncensor_worker,
 };
 
+static void init_boot_tracked_proc(
+    tracked_proc_t *tp,
+    const cnwow_proc_t *proc,
+    bool supported,
+    cnwow_region_t reg,
+    uint64_t boot_ms,
+    uint64_t boot_us,
+    int *need_restart_cnt
+) {
+    memset(tp, 0, sizeof(*tp));
+    tp->pid = proc->pid;
+    tp->start_time_us = proc->start_time_us;
+    tp->flavor = proc->flavor;
+    snprintf(tp->path, sizeof(tp->path), "%s", proc->path);
+    tp->cvar_val_after = -1;
+    if (proc->path_unknown) {
+        tp->path_unknown_boot = true;
+        tp->unsupported_flavor_skipped = true;
+        tp->retail_done = true;
+        return;
+    }
+    if (!supported) {
+        tp->unsupported_flavor_skipped = true;
+        tp->retail_done = true;
+        return;
+    }
+    tp->pin_started = true;
+    tp->pin_done = false;
+    tp->non_cn_skipped = (reg == REGION_NON_CN);
+    tp->region_perm_denied = (reg == REGION_PERM_DENIED);
+    tp->region_unknown = (reg == REGION_UNKNOWN);
+    tp->need_restart   = (reg == REGION_CN);
+    if (tp->need_restart && need_restart_cnt) (*need_restart_cnt)++;
+    uint64_t age_ms = (proc->start_time_us > 0 && boot_us > proc->start_time_us)
+                          ? ((boot_us - proc->start_time_us) / 1000ULL)
+                          : 0;
+    tp->launch_ms = (age_ms < boot_ms) ? (boot_ms - age_ms) : 0;
+    if (age_ms >= (uint64_t)RETAIL_ACTIVE_S * 1000ULL) {
+        /* Already running past 2-min window: hands off, do not scan old game process */
+        tp->retail_gave_up = true;
+        tp->retail_done = true;
+    }
+}
+
 /*
- * Single tick of the production process watcher (R6 P2 #4):
- *  - While !baseline_established, retries on scan failure (n < 0) WITHOUT establishing an empty baseline.
- *  - First valid snapshot (n >= 0) records pre-existing CN games as need_restart with ZERO worker dispatches.
- *  - Only after baseline_established == true are newly appearing (pid, start_time_us) instances dispatched.
+ * Single tick of the production process watcher:
+ *  - While !baseline_established, retries on whole-snapshot failure (n < 0) WITHOUT establishing an empty baseline.
+ *  - First valid snapshot (n >= 0) records pre-existing CN games as need_restart (and transient path-unknown
+ *    candidates as path_unknown_boot placeholders) with ZERO worker dispatches.
+ *  - After baseline, single-entry path_unknown keeps matching tracked instances alive (never pruned/re-dispatched),
+ *    upgrades resolved path_unknown_boot entries in-place as pre-existing processes, and defers brand-new
+ *    path_unknown candidates until their executable path can be read.
  */
 static void watch_step(
     watch_ctx_t *wctx,
@@ -1488,8 +1560,13 @@ static void watch_step(
         cnwow_region_t boot_reg[MAX_PROCS];
         bool boot_supported[MAX_PROCS];
         for (int i = 0; i < n; i++) {
-            boot_supported[i] = is_supported_flavor(cur[i].flavor);
-            boot_reg[i] = boot_supported[i] ? ops->classify_region_fn(cur[i].path, NULL, 0) : REGION_UNKNOWN;
+            if (cur[i].path_unknown) {
+                boot_supported[i] = false;
+                boot_reg[i] = REGION_UNKNOWN;
+            } else {
+                boot_supported[i] = is_supported_flavor(cur[i].flavor);
+                boot_reg[i] = boot_supported[i] ? ops->classify_region_fn(cur[i].path, NULL, 0) : REGION_UNKNOWN;
+            }
         }
 
         int boot_need_restart_cnt = 0;
@@ -1500,33 +1577,8 @@ static void watch_step(
         g_fast_gear = g_uncensor_enabled && (g_bnet_running || wake_burst);
         for (int i = 0; i < n && g_proc_count < MAX_PROCS; i++) {
             tracked_proc_t *tp = &g_procs[g_proc_count++];
-            memset(tp, 0, sizeof(*tp));
-            tp->pid = cur[i].pid;
-            tp->start_time_us = cur[i].start_time_us;
-            tp->flavor = cur[i].flavor;
-            snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
-            tp->cvar_val_after = -1;
-            if (!boot_supported[i]) {
-                tp->unsupported_flavor_skipped = true;
-                tp->retail_done = true;
-                continue;
-            }
-            tp->pin_started = true;
-            tp->pin_done = false;
-            tp->non_cn_skipped = (boot_reg[i] == REGION_NON_CN);
-            tp->region_perm_denied = (boot_reg[i] == REGION_PERM_DENIED);
-            tp->region_unknown = (boot_reg[i] == REGION_UNKNOWN);
-            tp->need_restart   = (boot_reg[i] == REGION_CN);
-            if (tp->need_restart) boot_need_restart_cnt++;
-            uint64_t age_ms = (cur[i].start_time_us > 0 && boot_us > cur[i].start_time_us)
-                                  ? ((boot_us - cur[i].start_time_us) / 1000ULL)
-                                  : 0;
-            tp->launch_ms = (age_ms < boot_ms) ? (boot_ms - age_ms) : 0;
-            if (age_ms >= (uint64_t)RETAIL_ACTIVE_S * 1000ULL) {
-                /* Already running past 2-min window: hands off, do not scan old game process */
-                tp->retail_gave_up = true;
-                tp->retail_done = true;
-            }
+            init_boot_tracked_proc(tp, &cur[i], boot_supported[i], boot_reg[i],
+                                   boot_ms, boot_us, &boot_need_restart_cnt);
         }
         bool is_fast = g_fast_gear;
         if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
@@ -1536,6 +1588,7 @@ static void watch_step(
         wctx->ms_since_heartbeat = 0;
 
         for (int i = 0; i < n; i++) {
+            if (cur[i].path_unknown) continue;
             if (!boot_supported[i]) {
                 emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
                          cur[i].pid, cnwow_flavor_name(cur[i].flavor));
@@ -1555,7 +1608,10 @@ static void watch_step(
     time_t now_s = time(NULL);
     bool changed = false;
 
-    /* Step 1: Under lock, prune exited/reused PIDs and collect newly launched indices */
+    /* Step 1: Under lock, prune genuinely exited/reused PIDs, record resolved boot placeholders,
+     * and collect newly launched indices (skipping transient path_unknown candidates). */
+    int resolve_boot_idx[MAX_PROCS];
+    int nresolve_boot = 0;
     int new_idx[MAX_PROCS];
     int nnew = 0;
     pthread_mutex_lock(&g_lock);
@@ -1572,24 +1628,28 @@ static void watch_step(
 
     int w = 0;
     for (int i = 0; i < g_proc_count; i++) {
-        bool alive = false;
+        int match_j = -1;
         for (int j = 0; j < n; j++) {
             if (g_procs[i].pid == cur[j].pid &&
                 g_procs[i].start_time_us == cur[j].start_time_us) {
-                alive = true;
+                match_j = j;
                 break;
             }
         }
-        if (alive) {
+        if (match_j >= 0) {
+            if (g_procs[i].path_unknown_boot && !cur[match_j].path_unknown && nresolve_boot < MAX_PROCS) {
+                resolve_boot_idx[nresolve_boot++] = match_j;
+            }
             if (w != i) g_procs[w] = g_procs[i];
             w++;
         } else {
-            changed = true;
+            if (!g_procs[i].path_unknown_boot) changed = true;
         }
     }
     g_proc_count = w;
 
     for (int i = 0; i < n; i++) {
+        if (cur[i].path_unknown) continue;
         bool known = false;
         for (int j = 0; j < g_proc_count; j++) {
             if (g_procs[j].pid == cur[i].pid &&
@@ -1604,14 +1664,23 @@ static void watch_step(
     }
     pthread_mutex_unlock(&g_lock);
 
-    /* Step 2: Outside lock, enforce flavor allowlist & Config.wtf portal gate only for newly launched PIDs.
-     * Fail-closed rule: only Retail/Forever with explicit portal="CN" are attached; everything else is skipped. */
+    /* Step 2: Outside lock, enforce flavor allowlist & Config.wtf portal gate for resolved boot placeholders
+     * and newly launched PIDs. Fail-closed: only Retail/Forever with explicit portal="CN" are attached. */
     typedef struct {
         bool supported;
         cnwow_region_t region;
         char portal[64];
         bool spawn_failed;
     } wtf_gate_t;
+    wtf_gate_t rboot_gates[MAX_PROCS];
+    for (int k = 0; k < nresolve_boot; k++) {
+        int i = resolve_boot_idx[k];
+        memset(&rboot_gates[k], 0, sizeof(rboot_gates[k]));
+        rboot_gates[k].supported = is_supported_flavor(cur[i].flavor);
+        if (rboot_gates[k].supported) {
+            rboot_gates[k].region = ops->classify_region_fn(cur[i].path, rboot_gates[k].portal, sizeof(rboot_gates[k].portal));
+        }
+    }
     wtf_gate_t gates[MAX_PROCS];
     for (int k = 0; k < nnew; k++) {
         int i = new_idx[k];
@@ -1622,10 +1691,25 @@ static void watch_step(
         }
     }
 
-    /* Step 3: Under lock, register new processes & launch anti-censorship workers */
+    /* Step 3: Under lock, finalize resolved boot placeholders (0 dispatches) and register/dispatch new processes */
     uint64_t now_ms = helper_monotonic_ms();
+    uint64_t now_us = wall_now_us();
+    int resolved_boot_need_restart_cnt = 0;
     bool wake_retail = false;
     pthread_mutex_lock(&g_lock);
+    for (int k = 0; k < nresolve_boot; k++) {
+        int i = resolve_boot_idx[k];
+        for (int m = 0; m < g_proc_count; m++) {
+            if (g_procs[m].pid == cur[i].pid &&
+                g_procs[m].start_time_us == cur[i].start_time_us &&
+                g_procs[m].path_unknown_boot) {
+                init_boot_tracked_proc(&g_procs[m], &cur[i], rboot_gates[k].supported, rboot_gates[k].region,
+                                       now_ms, now_us, &resolved_boot_need_restart_cnt);
+                changed = true;
+                break;
+            }
+        }
+    }
     for (int k = 0; k < nnew && g_proc_count < MAX_PROCS; k++) {
         int i = new_idx[k];
         tracked_proc_t *tp = &g_procs[g_proc_count++];
@@ -1671,6 +1755,19 @@ static void watch_step(
     if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
     pthread_mutex_unlock(&g_lock);
 
+    for (int k = 0; k < nresolve_boot; k++) {
+        int i = resolve_boot_idx[k];
+        if (!rboot_gates[k].supported) {
+            emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
+                     cur[i].pid, cnwow_flavor_name(cur[i].flavor));
+        } else if (rboot_gates[k].region == REGION_PERM_DENIED) {
+            emit_perm_denied_log(cur[i].pid, cur[i].flavor);
+        }
+    }
+    if (resolved_boot_need_restart_cnt > 0) {
+        emit_log("检测到已有 %d 个运行中的国服游戏进程（反和谐需在游戏启动前开启本工具，请重启游戏）",
+                 resolved_boot_need_restart_cnt);
+    }
     for (int k = 0; k < nnew; k++) {
         int i = new_idx[k];
         if (!gates[k].supported) {
@@ -1849,6 +1946,48 @@ static retail_plan_t retail_plan_next(
     return (now_ms >= p->parsed_confirm_at_ms) ? RETAIL_PLAN_SCAN_CONFIRM : RETAIL_PLAN_WAIT;
 }
 
+static int retail_stats_parsed_patched(const cnwow_retail_scan_t *stats) {
+    if (!stats) return 0;
+    if (stats->parsed_patched > 0 || stats->raw_patched > 0) {
+        return stats->parsed_patched;
+    }
+    /* Legacy caller compatibility when only aggregate stats->patched was populated */
+    if (stats->patched > 0 && stats->parsed_matched > 0) {
+        return stats->patched;
+    }
+    return 0;
+}
+
+static int retail_stats_raw_patched(const cnwow_retail_scan_t *stats) {
+    if (!stats) return 0;
+    if (stats->parsed_patched > 0 || stats->raw_patched > 0) {
+        return stats->raw_patched;
+    }
+    if (stats->patched > 0 && stats->raw_matched > 0 && stats->parsed_matched == 0) {
+        return stats->patched;
+    }
+    return 0;
+}
+
+static bool retail_finish_single_copy(tracked_proc_t *p, bool *out_broadcast) {
+    if (out_broadcast) *out_broadcast = false;
+    if (!p) return false;
+    p->retail_done = true;
+    if (p->retail_write_failed) {
+        p->retail_confirmed = false;
+        return false;
+    }
+    if (p->retail_patched && p->retail_single_verified) {
+        p->retail_confirmed = true;
+        p->retail_unverified = false;
+    } else {
+        p->retail_confirmed = false;
+        p->retail_unverified = true;
+    }
+    if (out_broadcast) *out_broadcast = true;
+    return p->retail_confirmed;
+}
+
 static retail_evt_t retail_apply_scan_result(
     tracked_proc_t *p,
     retail_plan_t plan,
@@ -1873,6 +2012,9 @@ static retail_evt_t retail_apply_scan_result(
     }
     merge_retail_t2_addrs(p, stats, done_ms);
 
+    int parsed_writes = retail_stats_parsed_patched(stats);
+    int raw_writes = retail_stats_raw_patched(stats);
+
     uint64_t since_first = (p->retail_first_parsed_ms > 0 && done_ms >= p->retail_first_parsed_ms)
                                ? (done_ms - p->retail_first_parsed_ms)
                                : 0;
@@ -1880,6 +2022,8 @@ static retail_evt_t retail_apply_scan_result(
     if (stats->parsed_write_failed > 0) {
         bool was_wf = p->retail_write_failed;
         p->retail_write_failed = true;
+        p->retail_confirmed = false;
+        p->retail_single_verified = false;
         if (plan == RETAIL_PLAN_SCAN_CONFIRM ||
             (p->retail_patched && since_first >= RETAIL_COMPLETION_LIMIT_MS)) {
             p->retail_done = true;
@@ -1892,30 +2036,33 @@ static retail_evt_t retail_apply_scan_result(
     }
 
     if (plan == RETAIL_PLAN_SCAN_CONFIRM) {
-        /* A zero-hit confirmation pass (e.g., transient read failure) must NOT report confirmed stability (#07) */
-        if (stats->parsed_matched == 0) {
+        if (stats->parsed_matched > p->retail_parsed_peak) {
+            p->retail_parsed_peak = stats->parsed_matched;
+        }
+        bool missing_copies = (stats->parsed_matched == 0 || stats->parsed_matched < p->retail_parsed_peak);
+        bool still_writing = (parsed_writes > 0);
+        if (missing_copies || still_writing) {
+            p->retail_confirmed = false;
             if (since_first < RETAIL_COMPLETION_LIMIT_MS) {
+                if (p->retail_write_failed && !missing_copies) {
+                    p->retail_write_failed = false;
+                    if (out_broadcast) *out_broadcast = true;
+                }
                 p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
-                return RETAIL_EVT_NONE;
+                return still_writing ? RETAIL_EVT_CONFIRM_REARMED : RETAIL_EVT_NONE;
             }
             p->retail_unverified = true;
             p->retail_done = true;
             if (out_broadcast) *out_broadcast = true;
             return RETAIL_EVT_CONFIRM_UNVERIFIED;
         }
-        if (p->retail_write_failed || p->retail_unverified) {
-            p->retail_write_failed = false;
-            p->retail_unverified = false;
-            if (out_broadcast) *out_broadcast = true;
-        }
-        if (stats->parsed_matched > p->retail_parsed_peak) {
-            p->retail_parsed_peak = stats->parsed_matched;
-        }
-        if (stats->patched > 0 && since_first < RETAIL_COMPLETION_LIMIT_MS) {
-            p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
-            return RETAIL_EVT_CONFIRM_REARMED;
-        }
+
+        /* All previously observed parsed tables (>= retail_parsed_peak) are present and clean (parsed_writes == 0). */
+        p->retail_write_failed = false;
+        p->retail_unverified = false;
+        p->retail_confirmed = true;
         p->retail_done = true;
+        if (out_broadcast) *out_broadcast = true;
         return RETAIL_EVT_CONFIRM_DONE;
     }
 
@@ -1924,9 +2071,15 @@ static retail_evt_t retail_apply_scan_result(
         bool was_wf = p->retail_write_failed;
         p->retail_patched = true;
         p->retail_write_failed = false;
+        p->retail_confirmed = false;
         if (p->retail_first_parsed_ms == 0) p->retail_first_parsed_ms = done_ms;
         if (stats->parsed_matched > p->retail_parsed_peak) {
             p->retail_parsed_peak = stats->parsed_matched;
+        }
+        if (was_patched && stats->parsed_matched >= p->retail_parsed_peak && parsed_writes == 0) {
+            p->retail_single_verified = true;
+        } else {
+            p->retail_single_verified = false;
         }
         if (p->retail_parsed_peak >= RETAIL_EXPECTED_PARSED) {
             p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
@@ -1936,11 +2089,12 @@ static retail_evt_t retail_apply_scan_result(
             return RETAIL_EVT_FIRST_PARSED;
         }
         if (was_wf && out_broadcast) *out_broadcast = true;
-        return (stats->patched > 0) ? RETAIL_EVT_EXTRA_PARSED : RETAIL_EVT_NONE;
+        return (parsed_writes > 0) ? RETAIL_EVT_EXTRA_PARSED : RETAIL_EVT_NONE;
     }
 
-    if (stats->raw_matched > 0 && stats->patched > 0) {
-        return p->retail_patched ? RETAIL_EVT_EXTRA_PARSED : RETAIL_EVT_RAW_ONLY;
+    p->retail_single_verified = false;
+    if (!p->retail_patched && stats->raw_matched > 0 && raw_writes > 0) {
+        return RETAIL_EVT_RAW_ONLY;
     }
     return RETAIL_EVT_NONE;
 }
@@ -2004,6 +2158,8 @@ static void *retail_thread(void *arg) {
         pid_t single_done_pids[MAX_PROCS];
         int single_done_peak[MAX_PROCS];
         bool single_done_wf[MAX_PROCS];
+        bool single_done_confirmed[MAX_PROCS];
+        bool single_need_broadcast = false;
         int nsingle = 0;
 
         bool any_urgent = false;
@@ -2036,10 +2192,13 @@ static void *retail_thread(void *arg) {
                     gave_up_raw_ok[ngave] = g_procs[i].retail_raw_ok;
                     ngave++;
                 } else if (plan == RETAIL_PLAN_DONE_SINGLE) {
-                    g_procs[i].retail_done = true;
+                    bool bcast_one = false;
+                    bool confirmed = retail_finish_single_copy(&g_procs[i], &bcast_one);
+                    if (bcast_one) single_need_broadcast = true;
                     single_done_pids[nsingle] = g_procs[i].pid;
                     single_done_peak[nsingle] = g_procs[i].retail_parsed_peak;
                     single_done_wf[nsingle] = g_procs[i].retail_write_failed;
+                    single_done_confirmed[nsingle] = confirmed;
                     nsingle++;
                 } else if (plan == RETAIL_PLAN_SCAN_INITIAL ||
                            plan == RETAIL_PLAN_SCAN_CONFIRM ||
@@ -2087,10 +2246,16 @@ static void *retail_thread(void *arg) {
             if (single_done_wf[i]) {
                 emit_log("正式服载入界面 (PID %d): 已监听 25 秒，仍存在写入失败（运行时=%d 处），已停止扫描",
                          single_done_pids[i], single_done_peak[i]);
+            } else if (single_done_confirmed[i]) {
+                emit_log("正式服载入界面 (PID %d): 已持续监听 25 秒（运行时=%d 处，无新增副本且复核稳定），扫描完成",
+                         single_done_pids[i], single_done_peak[i]);
             } else {
-                emit_log("正式服载入界面 (PID %d): 已持续监听 25 秒（运行时=%d 处，无新增副本），扫描完成",
+                emit_log("正式服载入界面 (PID %d): 已监听 25 秒，但未能确认单副本稳定（运行时峰值=%d 处），已停止扫描",
                          single_done_pids[i], single_done_peak[i]);
             }
+        }
+        if (single_need_broadcast) {
+            broadcast_state();
         }
 
         const int disp_ver = RETAIL_TARGET_EXP + 1;
@@ -2179,24 +2344,19 @@ static void *retail_thread(void *arg) {
 
                 case RETAIL_EVT_CONFIRM_REARMED:
                     emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，继续复核…)",
-                             todo_pid[i], stats.patched, disp_ver,
+                             todo_pid[i], retail_stats_parsed_patched(&stats), disp_ver,
                              stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
                     break;
 
                 case RETAIL_EVT_CONFIRM_DONE:
-                    if (stats.patched > 0) {
-                        emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
-                                 todo_pid[i], stats.patched, disp_ver,
-                                 stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
-                    } else {
-                        emit_log("正式服载入界面 (PID %d): 复核稳定 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
-                                 todo_pid[i], stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
-                    }
+                    emit_log("正式服载入界面 (PID %d): 复核稳定 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
+                             todo_pid[i], stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
                     break;
 
                 case RETAIL_EVT_CONFIRM_UNVERIFIED:
-                    emit_log("正式服载入界面 (PID %d): 末轮复核未再检测到运行时解析表 (耗时 %llums)，已停止扫描",
-                             todo_pid[i], (unsigned long long)scan_ms);
+                    emit_log("正式服载入界面 (PID %d): 末轮复核未能确认全部稳定 (运行时=%d/峰值=%d, 补写=%d, 耗时 %llums)，已停止扫描",
+                             todo_pid[i], stats.parsed_matched, peak_now,
+                             retail_stats_parsed_patched(&stats), (unsigned long long)scan_ms);
                     break;
 
                 case RETAIL_EVT_RAW_ONLY:
@@ -2450,12 +2610,12 @@ int main(int argc, char **argv) {
                 } else {
                     fcntl(cfd, F_SETFL, O_NONBLOCK);
                     char ready[256], st[512];
-                    int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
+                    int sip_ipc = encode_sip_ipc_status(cnwow_check_sip_debug_allowed());
                     bool accepted = false;
                     pthread_mutex_lock(&g_lock);
                     snprintf(ready, sizeof(ready),
                              "READY\tpid=%d\tsip=%d\tdaemon=1\tver=%s\tenabled=%d\n",
-                             (int)getpid(), sip_ok, HELPER_VER,
+                             (int)getpid(), sip_ipc, HELPER_VER,
                              g_uncensor_enabled ? 1 : 0);
                     if (g_client_count < MAX_CLIENTS) {
                         int nosig = 1;

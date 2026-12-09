@@ -185,18 +185,36 @@ static void test_state_matrix(void) {
     g_procs[1].retail_write_failed = true;
     assert_states("active", "idle", "active", "3", "2x retail rpatch write_failed");
 
-    /* Same-flavor dual Retail: 1 patched + 1 need_restart or calibrating MUST NOT degrade rpatch to 4 */
+    /* Same-flavor dual Retail: 1 patched/verifying + 1 need_restart -> rpatch=6; 1 confirmed + 1 need_restart -> rpatch=1 */
     memset(g_procs, 0, sizeof(g_procs));
     g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
     g_procs[0].pin_done = true; g_procs[0].pin_ok = true; g_procs[0].cvar_val_after = 0;
     g_procs[0].retail_patched = true;
     g_procs[1].flavor = CNWOW_FLAVOR_RETAIL;
     g_procs[1].need_restart = true;
-    assert_states("need_restart", "idle", "need_restart", "1", "2x retail 1 patched + 1 need_restart -> rpatch=1");
+    assert_states("need_restart", "idle", "need_restart", "6", "2x retail 1 verifying + 1 need_restart -> rpatch=6");
+
+    g_procs[0].retail_confirmed = true;
+    assert_states("need_restart", "idle", "need_restart", "1", "2x retail 1 confirmed + 1 need_restart -> rpatch=1");
 
     g_procs[1].need_restart = false;
     g_procs[1].calibrating = true;
-    assert_states("calibrating", "idle", "calibrating", "1", "2x retail 1 patched + 1 calibrating -> rpatch=1");
+    assert_states("calibrating", "idle", "calibrating", "1", "2x retail 1 confirmed + 1 calibrating -> rpatch=1");
+
+    /* Dual Retail: 1 confirmed + 1 verifying MUST report rpatch=6, not prematurely rpatch=1 */
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[0].pin_done = true; g_procs[0].pin_ok = true; g_procs[0].cvar_val_after = 0;
+    g_procs[0].retail_patched = true; g_procs[0].retail_confirmed = true;
+    g_procs[1].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[1].pin_done = true; g_procs[1].pin_ok = true; g_procs[1].cvar_val_after = 0;
+    g_procs[1].retail_patched = true; g_procs[1].retail_confirmed = false;
+    assert_states("active", "idle", "active", "6", "2x retail 1 confirmed + 1 verifying -> rpatch=6");
+
+    /* Tri-state SIP IPC encoder: allowed=1, confirmed restricted=0, detection failed=-1 (R6 P3 #16) */
+    assert(encode_sip_ipc_status(0) == 1);
+    assert(encode_sip_ipc_status(1) == 0);
+    assert(encode_sip_ipc_status(-1) == -1);
 
     /* Same-flavor dual Retail: need_restart + perm_denied MUST still report perm=1 (#12) */
     memset(g_procs, 0, sizeof(g_procs));
@@ -849,11 +867,71 @@ static void test_retail_state_machine(void) {
             tracked_proc_t p_ok = p_unv;
             p_ok.pid = 7702;
             p_ok.retail_unverified = false;
+            p_ok.retail_confirmed = true;
             g_proc_count = 2;
             g_procs[0] = p_ok;
             g_procs[1] = p_unv;
             build_state_line_locked(sline, sizeof(sline));
             assert(strstr(sline, "rpatch=5") != NULL);
+            g_proc_count = 0;
+            pthread_mutex_unlock(&g_lock);
+        }
+
+        /* R6 P2 #6: Written/verifying vs confirmed vs unverified, peak drop 2->1, deadline rewrite, raw vs parsed split */
+        {
+            tracked_proc_t p6;
+            memset(&p6, 0, sizeof(p6));
+            p6.pid = 7710;
+            p6.start_time_us = 200000ULL;
+            p6.flavor = CNWOW_FLAVOR_RETAIL;
+            p6.launch_ms = 1000;
+            p6.pin_started = true; p6.pin_done = true; p6.pin_ok = true; p6.cvar_val_after = 0;
+
+            /* First match of 2 parsed tables MUST report rpatch=6 (verifying), NOT rpatch=1 */
+            cnwow_retail_scan_t s2 = { .patched = 2, .raw_patched = 0, .parsed_patched = 2, .raw_matched = 1, .parsed_matched = 2 };
+            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_INITIAL, &s2, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
+            assert(p6.retail_patched && !p6.retail_confirmed && !p6.retail_unverified && !p6.retail_done && bcast);
+            pthread_mutex_lock(&g_lock);
+            g_uncensor_enabled = true;
+            g_proc_count = 1;
+            g_procs[0] = p6;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "6", "retail first parsed match -> rpatch=6 verifying");
+
+            /* Confirm sees only 1 of 2 previously seen parsed tables (peak=2 -> matched=1) before deadline -> re-arm, NOT CONFIRM_DONE */
+            cnwow_retail_scan_t drop1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
+            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1, 4600, &bcast) == RETAIL_EVT_NONE);
+            assert(!p6.retail_done && !p6.retail_confirmed && !p6.retail_unverified);
+            assert(p6.parsed_confirm_at_ms == 4600 + RETAIL_CONFIRM_DELAY_MS);
+
+            /* Confirm still sees only 1 of 2 tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
+            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1,
+                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+            assert(p6.retail_done && !p6.retail_confirmed && p6.retail_unverified && bcast);
+            pthread_mutex_lock(&g_lock);
+            g_procs[0] = p6;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "5", "retail peak drop 2->1 at deadline -> rpatch=5");
+
+            /* Confirm still rewriting parsed tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
+            tracked_proc_t p_rw = p6;
+            p_rw.retail_done = false; p_rw.retail_confirmed = false; p_rw.retail_unverified = false;
+            cnwow_retail_scan_t still_p = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 2 };
+            assert(retail_apply_scan_result(&p_rw, RETAIL_PLAN_SCAN_CONFIRM, &still_p,
+                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+            assert(p_rw.retail_done && !p_rw.retail_confirmed && p_rw.retail_unverified && bcast);
+
+            /* Separated raw vs parsed counts: raw_patched=1, parsed_patched=0 with parsed_matched==peak -> CONFIRM_DONE (rpatch=1)! */
+            tracked_proc_t p_raw_only_write = p6;
+            p_raw_only_write.retail_done = false; p_raw_only_write.retail_confirmed = false; p_raw_only_write.retail_unverified = false;
+            cnwow_retail_scan_t raw_wr = { .patched = 1, .raw_patched = 1, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 2 };
+            assert(retail_apply_scan_result(&p_raw_only_write, RETAIL_PLAN_SCAN_CONFIRM, &raw_wr, 6200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+            assert(p_raw_only_write.retail_done && p_raw_only_write.retail_confirmed && !p_raw_only_write.retail_unverified && bcast);
+            pthread_mutex_lock(&g_lock);
+            g_procs[0] = p_raw_only_write;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "1", "retail confirm clean parsed + raw write -> rpatch=1");
+            pthread_mutex_lock(&g_lock);
             g_proc_count = 0;
             pthread_mutex_unlock(&g_lock);
         }
@@ -889,6 +967,54 @@ static void test_retail_state_machine(void) {
 
         /* At since_first=25s (28000ms) -> clean single-copy completion */
         assert(retail_plan_next(&p, 28000, &urgent, NULL) == RETAIL_PLAN_DONE_SINGLE);
+
+        /* Without a clean rescan after the initial write, single-copy completion MUST mark unverified (rpatch=5) */
+        {
+            tracked_proc_t p_no_rescan = p;
+            p_no_rescan.pin_done = true; p_no_rescan.pin_ok = true; p_no_rescan.cvar_val_after = 0;
+            bool sb = false;
+            assert(!retail_finish_single_copy(&p_no_rescan, &sb) && sb);
+            assert(p_no_rescan.retail_done && !p_no_rescan.retail_confirmed && p_no_rescan.retail_unverified);
+            pthread_mutex_lock(&g_lock);
+            g_proc_count = 1; g_procs[0] = p_no_rescan;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "5", "1-copy without clean rescan -> rpatch=5");
+        }
+
+        /* Legitimate 1-table build: subsequent clean rescan verifies stability -> RETAIL_PLAN_DONE_SINGLE reaches rpatch=1 */
+        {
+            tracked_proc_t p_single = p;
+            p_single.pin_done = true; p_single.pin_ok = true; p_single.cvar_val_after = 0;
+            cnwow_retail_scan_t clean1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
+            assert(retail_apply_scan_result(&p_single, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
+            assert(p_single.retail_single_verified && !p_single.retail_confirmed);
+            pthread_mutex_lock(&g_lock);
+            g_proc_count = 1; g_procs[0] = p_single;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "6", "1-copy verifying before 25s -> rpatch=6");
+            bool sb = false;
+            assert(retail_finish_single_copy(&p_single, &sb) && sb);
+            assert(p_single.retail_done && p_single.retail_confirmed && !p_single.retail_unverified);
+            pthread_mutex_lock(&g_lock);
+            g_procs[0] = p_single;
+            pthread_mutex_unlock(&g_lock);
+            assert_states("active", "idle", "active", "1", "1-copy verified clean -> rpatch=1");
+
+            /* If the 1 table later vanishes before 25s, single-copy MUST fall back to unverified (rpatch=5) */
+            tracked_proc_t p_gone = p;
+            p_gone.pin_done = true; p_gone.pin_ok = true; p_gone.cvar_val_after = 0;
+            assert(retail_apply_scan_result(&p_gone, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
+            assert(p_gone.retail_single_verified);
+            cnwow_retail_scan_t gone = { .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
+            assert(retail_apply_scan_result(&p_gone, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
+            assert(!p_gone.retail_single_verified);
+            sb = false;
+            assert(!retail_finish_single_copy(&p_gone, &sb) && sb);
+            assert(p_gone.retail_done && !p_gone.retail_confirmed && p_gone.retail_unverified);
+            pthread_mutex_lock(&g_lock);
+            g_proc_count = 0;
+            pthread_mutex_unlock(&g_lock);
+        }
     }
 
     /* 4. 2nd parsed copy arrives already matching 12.0 (patched=0, parsed=2): arms confirm without 25s wait */
@@ -1335,10 +1461,54 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
     }
 
+    /* 7. R6 P2 #8: Initial verify_instance failure ends pinning on matching live entry without polluting reused PID */
+    {
+        g_id_test.pin_calls = 0;
+        g_id_test.calibrate_calls = 0;
+        /* Live instance identity check fails (e.g., transient query error) while (6099, 111111) is still tracked */
+        g_id_test.live_pid = 9999;
+        g_id_test.live_start_us = 999999ULL;
+
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6099;
+        g_procs[0].start_time_us = 111111ULL;
+        g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("pinning", "idle", "pinning", "0", "before initial verify failure -> pinning");
+
+        run_uncensor_target_with_ops(6099, 111111ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+        assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(g_procs[0].pin_done && !g_procs[0].pin_ok);
+        pthread_mutex_unlock(&g_lock);
+        assert_states("failed", "idle", "failed", "0", "initial verify failure ends pinning -> failed");
+
+        /* Late failure from old (6099, 111111) MUST NOT pollute new instance (6099, 222222) reusing same PID */
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6099;
+        g_procs[0].start_time_us = 222222ULL;
+        g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(6099, 111111ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+        assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_procs[0].pin_done && g_procs[0].pin_started);
+        pthread_mutex_unlock(&g_lock);
+        assert_states("pinning", "idle", "pinning", "0", "late failure from old start_us must not pollute new instance");
+    }
+
     g_proc_count = 0;
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix_a, fix_b);
     assert(system(cmd) == 0);
-    printf("  [OK] running Mach-O UUID identity gate (2 fixtures) & Retail pre-op (pid, start_time_us) reuse rejection\n");
+    printf("  [OK] running Mach-O UUID identity gate (2 fixtures), initial verify fail & Retail pre-op (pid, start_time_us) reuse rejection\n");
 }
 
 /* ---- R7 P2 #1 & P3 #10: Concurrent calibration publish ordering & recovery hit dirty flush ---- */
@@ -1742,6 +1912,180 @@ static void test_watcher_boot_snapshot_retry(void) {
     printf("  [OK] watcher boot snapshot retry: deferred baseline on initial scan failure (0 false worker dispatches)\n");
 }
 
+static struct {
+    int entry_count;
+    cnwow_proc_entry_t entries[4];
+    pid_t fail_pid;
+    bool force_scan_fail;
+    int spawn_count;
+    pid_t last_spawn_pid;
+    uint64_t last_spawn_start_us;
+} g_pidpath_test;
+
+static int mock_pidpath_lookup(pid_t pid, void *buf, uint32_t bufsize) {
+    if (g_pidpath_test.fail_pid != 0 && pid == g_pidpath_test.fail_pid) {
+        return 0; /* simulate transient proc_pidpath failure while sysctl still sees the process */
+    }
+    const char *p = NULL;
+    if (pid == 4242) {
+        p = "/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    } else if (pid == 5005) {
+        p = "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    } else if (pid == 7007) {
+        p = "/Applications/Battle.net.app/Contents/MacOS/Battle.net";
+    }
+    if (!p || bufsize == 0) return 0;
+    int n = snprintf((char *)buf, bufsize, "%s", p);
+    return (n > 0 && (uint32_t)n < bufsize) ? n : 0;
+}
+
+static int mock_prod_candidate_scan(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+    if (g_pidpath_test.force_scan_fail) return -1;
+    return cnwow_collect_wow_candidates(
+        g_pidpath_test.entries,
+        g_pidpath_test.entry_count,
+        mock_pidpath_lookup,
+        out,
+        max_count,
+        out_bnet_running,
+        false,
+        0,
+        true
+    );
+}
+
+static bool mock_pidpath_spawn(pid_t pid, uint64_t start_time_us, cnwow_flavor_t flavor, const char *path) {
+    (void)flavor;
+    (void)path;
+    g_pidpath_test.spawn_count++;
+    g_pidpath_test.last_spawn_pid = pid;
+    g_pidpath_test.last_spawn_start_us = start_time_us;
+    return true;
+}
+
+static void test_watcher_transient_pidpath_and_lifecycle(void) {
+    const watch_ops_t ops = {
+        .scan_processes     = mock_prod_candidate_scan,
+        .classify_region_fn = mock_watch_classify_cn,
+        .spawn_worker       = mock_pidpath_spawn,
+    };
+
+    /* 1. Steady-state single-PID proc_pidpath failure MUST NOT prune & re-dispatch pre-existing need_restart game */
+    {
+        memset(&g_pidpath_test, 0, sizeof(g_pidpath_test));
+        g_pidpath_test.entry_count = 2;
+        g_pidpath_test.entries[0] = (cnwow_proc_entry_t){ .pid = 4242, .uid = 501, .start_time_us = 1000000ULL, .comm = "World of Warcra" };
+        g_pidpath_test.entries[1] = (cnwow_proc_entry_t){ .pid = 7007, .uid = 501, .start_time_us = 900000ULL,  .comm = "Battle.net" };
+
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_uncensor_enabled = true;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        uint32_t sleep_ms = 0;
+        uint64_t seq = 0;
+
+        /* Boot tick: pre-existing CN Retail marked need_restart, 0 worker dispatches */
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(wctx.baseline_established && g_pidpath_test.spawn_count == 0);
+        assert_states("need_restart", "idle", "need_restart", "0", "pidpath boot existing retail");
+
+        /* Tick 2: sysctl succeeds, ONLY proc_pidpath(4242) transiently fails -> MUST stay tracked (need_restart), NOT pruned */
+        g_pidpath_test.fail_pid = 4242;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && g_procs[0].need_restart);
+        pthread_mutex_unlock(&g_lock);
+        assert_states("need_restart", "idle", "need_restart", "0", "pidpath transient fail keeps need_restart");
+
+        /* Tick 3: proc_pidpath(4242) recovers -> STILL 0 worker dispatches! */
+        g_pidpath_test.fail_pid = 0;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 0);
+        assert_states("need_restart", "idle", "need_restart", "0", "pidpath recovery never re-dispatches old game");
+
+        /* Tick 4: whole-snapshot failure in steady state preserves tracked games */
+        g_pidpath_test.force_scan_fail = true;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && g_procs[0].need_restart);
+        pthread_mutex_unlock(&g_lock);
+        g_pidpath_test.force_scan_fail = false;
+
+        /* Tick 5: brand-new Forever (5005) appears with transient proc_pidpath failure -> deferred, 0 dispatches */
+        g_pidpath_test.entry_count = 3;
+        g_pidpath_test.entries[2] = (cnwow_proc_entry_t){ .pid = 5005, .uid = 501, .start_time_us = 2000000ULL, .comm = "World of Warcra" };
+        g_pidpath_test.fail_pid = 5005;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 0);
+
+        /* Tick 6: proc_pidpath(5005) succeeds -> dispatched ONCE */
+        g_pidpath_test.fail_pid = 0;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 1 && g_pidpath_test.last_spawn_pid == 5005 && g_pidpath_test.last_spawn_start_us == 2000000ULL);
+
+        /* Tick 7: steady-state proc_pidpath(5005) failure + recovery -> STILL dispatched only once */
+        g_pidpath_test.fail_pid = 5005;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        g_pidpath_test.fail_pid = 0;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 1);
+
+        /* Tick 8: genuine exit of 4242 -> pruned cleanly; 5005 stays tracked */
+        g_pidpath_test.entries[0] = g_pidpath_test.entries[1];
+        g_pidpath_test.entries[1] = g_pidpath_test.entries[2];
+        g_pidpath_test.entry_count = 2;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 5005);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Tick 9: genuine new instance reusing PID 5005 with new start_time_us -> dispatched once more */
+        g_pidpath_test.entries[1].start_time_us = 3000000ULL;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 2 && g_pidpath_test.last_spawn_pid == 5005 && g_pidpath_test.last_spawn_start_us == 3000000ULL);
+    }
+
+    /* 2. Boot-time single-PID proc_pidpath failure -> placeholder upgraded in-place to need_restart with 0 dispatches */
+    {
+        memset(&g_pidpath_test, 0, sizeof(g_pidpath_test));
+        g_pidpath_test.entry_count = 1;
+        g_pidpath_test.entries[0] = (cnwow_proc_entry_t){ .pid = 4242, .uid = 501, .start_time_us = 1000000ULL, .comm = "World of Warcra" };
+        g_pidpath_test.fail_pid = 4242;
+
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_uncensor_enabled = true;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        uint32_t sleep_ms = 0;
+        uint64_t seq = 0;
+
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(wctx.baseline_established && g_pidpath_test.spawn_count == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && g_procs[0].path_unknown_boot);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Path recovers on next tick -> upgraded in-place to pre-existing need_restart with ZERO worker dispatches */
+        g_pidpath_test.fail_pid = 0;
+        watch_step(&wctx, &ops, &sleep_ms, &seq);
+        assert(g_pidpath_test.spawn_count == 0);
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && !g_procs[0].path_unknown_boot && g_procs[0].need_restart);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    printf("  [OK] watcher single-PID proc_pidpath transient failure (boot & steady-state), exit & PID reuse lifecycle\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -1773,6 +2117,7 @@ int main(int argc, char **argv) {
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_concurrent_calibration_and_recovery_flush(argv[1]);
     test_watcher_boot_snapshot_retry();
+    test_watcher_transient_pidpath_and_lifecycle();
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");
     return 0;

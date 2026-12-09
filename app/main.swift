@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         set { daemonSession.daemonOpInProgress = newValue }
     }
     private var logLines: [String] = []
-    private var cachedLocalSIP: Bool? = nil
+    private var cachedLocalSIP: SIPDebugStatus? = nil
     private var probingLocalSIP = false
     private var uncensorEnabled = true
     private var pollTimer: Timer?
@@ -488,20 +488,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
-            var ok = false
+            var status: SIPDebugStatus = .unknown
             do {
                 try p.run()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let text = String(data: data, encoding: .utf8) ?? ""
-                ok = text.contains("Debugging Restrictions: disabled") || text.contains("status: disabled")
+                status = DaemonManager.parseLocalSIPStatus(exitCode: p.terminationStatus, output: text)
             } catch {
-                ok = false
+                status = .unknown
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.probingLocalSIP = false
-                self.cachedLocalSIP = ok
+                self.cachedLocalSIP = status
                 if !self.client.isSocketOpen {
                     self.refreshLocalIndicators()
                 }
@@ -523,11 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             cachedLocalSIP: cachedLocalSIP,
             installed: isDaemonInstalled()
         )
-        if let sipOK = cachedLocalSIP {
-            dotSIP.color = sipOK ? .dotGreen : .dotRed
-        } else {
-            dotSIP.color = .dotGray
-        }
+        dotSIP.color = .forTone(ind.sipTone)
         lblSIP.stringValue = ind.sipText
         if ind.needsSIPProbe {
             probeLocalSIPOnce()
@@ -581,7 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if st.phase == .ready {
-            cachedLocalSIP = st.sipOK
+            cachedLocalSIP = st.sipStatus
             let readyPlan = daemonSession.applyReadyState(st)
             for msg in readyPlan.logs { appendLog(msg) }
             if readyPlan.shouldOpenBattleNet {
@@ -596,8 +592,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         lblSwitch.stringValue = st.enabled ? "反和谐" : "已暂停"
         lblSwitch.textColor = st.enabled ? .dotGreen : .dotOrange
 
-        dotSIP.color = st.sipOK ? .dotGreen : .dotRed
-        lblSIP.stringValue = st.sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
+        switch st.sipStatus {
+        case .allowed:
+            dotSIP.color = .dotGreen
+            lblSIP.stringValue = "SIP 调试：已放行"
+        case .restricted:
+            dotSIP.color = .dotRed
+            lblSIP.stringValue = "SIP 调试：未放行"
+        case .unknown:
+            dotSIP.color = .dotOrange
+            lblSIP.stringValue = "SIP 状态：检测失败"
+        }
 
         dotHelper.color = st.isConnected ? (st.isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
         if !st.isConnected {
