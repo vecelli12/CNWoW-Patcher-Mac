@@ -940,14 +940,31 @@ static void test_retail_state_machine(void) {
             pthread_mutex_unlock(&g_lock);
         }
 
-        /* Raw-only match with write failure MUST NOT set retail_raw_ok (#14) */
+        /* Read-only raw beacon + runtime table write failure -> timeout log MUST blame runtime write failure, NOT raw copy! */
         tracked_proc_t p_rawf;
         memset(&p_rawf, 0, sizeof(p_rawf));
         p_rawf.flavor = CNWOW_FLAVOR_RETAIL;
         p_rawf.launch_ms = 1000;
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 0, .write_failed = 1 };
-        (void)retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 2000, &bcast);
-        assert(p_rawf.retail_raw_seen && !p_rawf.retail_raw_ok);
+        st = (cnwow_retail_scan_t){
+            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
+            .raw_matched = 1, .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1
+        };
+        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
+        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
+        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 5000, &bcast) == RETAIL_EVT_NONE);
+        assert(p_rawf.retail_raw_seen && p_rawf.retail_write_failed);
+        {
+            char gmsg[256] = {0};
+            retail_format_give_up_log(1234, p_rawf.retail_raw_seen, p_rawf.retail_write_failed, gmsg, sizeof(gmsg));
+            assert(strstr(gmsg, "原始信标") != NULL && strstr(gmsg, "运行时表写入失败") != NULL &&
+                   strstr(gmsg, "原始副本但写入失败") == NULL);
+            retail_format_give_up_log(1234, false, true, gmsg, sizeof(gmsg));
+            assert(strstr(gmsg, "运行时解析表写入失败") != NULL);
+            retail_format_give_up_log(1234, true, false, gmsg, sizeof(gmsg));
+            assert(strstr(gmsg, "曾检测到原始信标") != NULL && strstr(gmsg, "写入失败") == NULL);
+            retail_format_give_up_log(1234, false, false, gmsg, sizeof(gmsg));
+            assert(strstr(gmsg, "未匹配到 DB2 特征") != NULL);
+        }
     }
 
     /* 3. Single-copy build fallback: drops to low-power 1s cadence after 12s, stops cleanly at 25s */
@@ -1334,6 +1351,35 @@ static bool mock_id_calibrate_running(
     return true;
 }
 
+static const uint32_t *g_ctor_cal_insns = NULL;
+static int g_ctor_cal_count = 0;
+
+static bool mock_ctor_calibrate_running(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    memset(out, 0, sizeof(*out));
+    cnwow_binary_info_t live;
+    char err[128] = {0};
+    if (!mock_id_inspect_running(pid, expected_start_us, bin->binary_path, false, &live, err, sizeof(err)) ||
+        !cnwow_verify_running_binary_identity(bin, &live, out->error, sizeof(out->error))) {
+        return false;
+    }
+    g_id_test.calibrate_calls++;
+    uint32_t field_off = cnwow_ctor_find_default_field(g_ctor_cal_insns, g_ctor_cal_count);
+    if (field_off == 0) {
+        snprintf(out->error, sizeof(out->error), "未能匹配预期的 CVarBool 构造模式");
+        return false;
+    }
+    out->found = true;
+    out->field_offset = field_off;
+    out->uncensor_rva = bin->data_rva_start + field_off;
+    out->cvar_ptr_rva = bin->data_rva_start + 0x10ULL;
+    return true;
+}
+
 static bool mock_id_pin_target(
     pid_t pid,
     uint64_t expected_start_us,
@@ -1533,6 +1579,94 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(!g_procs[0].pin_done && g_procs[0].pin_started);
         pthread_mutex_unlock(&g_lock);
         assert_states("pinning", "idle", "pinning", "0", "late failure from old start_us must not pollute new instance");
+    }
+
+    /* 8. Unproven / ambiguous post-BL X0 ctor MUST fail calibration and NEVER enter dynamic cache,
+     *    while the real Retail 12.1.7 CVarBool ctor (vtable-proven post-BL X0) calibrates & caches cleanly. */
+    {
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        uint64_t rva = 0, cptr = 0;
+        assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
+        assert(read_file_bytes(cfile, before_tsv, sizeof(before_tsv), &before_len));
+
+        uncensor_target_ops_t ctor_ops = mock_ops;
+        ctor_ops.calibrate_running = mock_ctor_calibrate_running;
+        g_id_test.live_pid = 6100;
+        g_id_test.live_start_us = 333333ULL;
+        g_id_test.running_readable = true;
+        snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_a);
+
+        /* 8a: Ordinary helper returning another object (no vtable proof) -> rejected, cache untouched */
+        static const uint32_t k_unproven[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x39010013u, 0xd65f03c0u
+        };
+        g_ctor_cal_insns = k_unproven;
+        g_ctor_cal_count = (int)(sizeof(k_unproven) / sizeof(k_unproven[0]));
+        g_id_test.calibrate_calls = 0;
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6100; g_procs[0].start_time_us = 333333ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
+        assert(g_id_test.calibrate_calls == 1);
+        assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
+        assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+        assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+        assert_states("failed", "idle", "failed", "0", "unproven BL X0 ctor -> failed & not cached");
+
+        /* 8b: Ambiguous dual-offset stores on vtable-proven X0 -> rejected, cache untouched */
+        static const uint32_t k_ambig[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
+            0xd001c388u, 0x910f0108u, 0xf9000008u,
+            0x39010013u, 0x39032013u, 0xd65f03c0u
+        };
+        g_ctor_cal_insns = k_ambig;
+        g_ctor_cal_count = (int)(sizeof(k_ambig) / sizeof(k_ambig[0]));
+        g_id_test.calibrate_calls = 0;
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6100; g_procs[0].start_time_us = 333333ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
+        assert(g_id_test.calibrate_calls == 1);
+        assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
+        assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+        assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+        assert_states("failed", "idle", "failed", "0", "ambiguous ctor -> failed & not cached");
+
+        /* 8c: Real Retail 12.1.7.71319 CVarBool ctor -> accepted (+0xC8) and persisted to dynamic cache */
+        static const uint32_t k_retail_ctor[] = {
+            0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
+            0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
+            0xf90003e7u, 0xd2800003u, 0xaa0803e7u, 0x97ffea28u,
+            0x39032013u, 0xd001c388u, 0x910f0108u, 0xf9000008u,
+            0x97ffff4bu, 0xaa0003e1u, 0xaa1403e0u, 0x97ffe9e9u,
+            0xaa1403e0u, 0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu,
+            0xd65f03c0u
+        };
+        g_ctor_cal_insns = k_retail_ctor;
+        g_ctor_cal_count = (int)(sizeof(k_retail_ctor) / sizeof(k_retail_ctor[0]));
+        g_id_test.calibrate_calls = 0;
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6100; g_procs[0].start_time_us = 333333ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
+        assert(g_id_test.calibrate_calls == 1);
+        assert(lookup_offset_locked(info_a.uuid_str, &rva, &cptr) &&
+               rva == info_a.data_rva_start + 0xC8ULL && cptr == info_a.data_rva_start + 0x10ULL);
+        assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+        assert(strstr(after_tsv, info_a.uuid_str) != NULL);
+        assert_states("need_restart", "idle", "need_restart", "0", "real Retail ctor -> cached & need_restart");
+        g_ctor_cal_insns = NULL;
+        g_ctor_cal_count = 0;
     }
 
     g_proc_count = 0;

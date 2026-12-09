@@ -102,8 +102,7 @@ typedef struct {
     uint64_t retail_last_write_ms;
     uint64_t parsed_confirm_at_ms;
     int retail_parsed_peak;     /* max stats.parsed_matched observed so far */
-    bool retail_raw_seen;       /* true once raw common_data matched */
-    bool retail_raw_ok;         /* true once raw common_data matched without write failure */
+    bool retail_raw_seen;       /* true once read-only raw common_data beacon matched */
     bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
     bool retail_confirmed;      /* true ONLY once confirmation pass or verified single-copy completion confirms stability */
     bool retail_single_verified;/* true once 1-copy build stayed clean >= RETAIL_CONFIRM_DELAY_MS after last write */
@@ -2009,9 +2008,6 @@ static retail_evt_t retail_apply_scan_result(
     bool was_raw_seen = p->retail_raw_seen;
     if (stats->raw_matched > 0) {
         p->retail_raw_seen = true;
-        if (stats->write_failed == 0) {
-            p->retail_raw_ok = true;
-        }
     }
     merge_retail_t2_addrs(p, stats, done_ms);
 
@@ -2150,6 +2146,33 @@ static bool retail_execute_todo_item(
     return true;
 }
 
+static void retail_format_give_up_log(
+    pid_t pid,
+    bool raw_seen,
+    bool parsed_write_failed,
+    char *buf,
+    size_t cap
+) {
+    if (!buf || cap == 0) return;
+    if (parsed_write_failed && raw_seen) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未完成运行时解析表写入（曾检测到原始信标且运行时表写入失败），已停止扫描",
+                 pid);
+    } else if (parsed_write_failed) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内运行时解析表写入失败且未能恢复，已停止扫描",
+                 pid);
+    } else if (raw_seen) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（曾检测到原始信标），已停止扫描",
+                 pid);
+    } else {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未匹配到 DB2 特征（反和谐不受影响），已停止扫描",
+                 pid);
+    }
+}
+
 static void *retail_thread(void *arg) {
     (void)arg;
     bool cur_urgent_qos = false;
@@ -2163,7 +2186,7 @@ static void *retail_thread(void *arg) {
 
         pid_t gave_up_pids[MAX_PROCS];
         bool gave_up_raw_seen[MAX_PROCS];
-        bool gave_up_raw_ok[MAX_PROCS];
+        bool gave_up_write_failed[MAX_PROCS];
         int ngave = 0;
 
         pid_t single_done_pids[MAX_PROCS];
@@ -2200,7 +2223,7 @@ static void *retail_thread(void *arg) {
                     g_procs[i].retail_done = true;
                     gave_up_pids[ngave] = g_procs[i].pid;
                     gave_up_raw_seen[ngave] = g_procs[i].retail_raw_seen;
-                    gave_up_raw_ok[ngave] = g_procs[i].retail_raw_ok;
+                    gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
                     ngave++;
                 } else if (plan == RETAIL_PLAN_DONE_SINGLE) {
                     bool bcast_one = false;
@@ -2240,16 +2263,10 @@ static void *retail_thread(void *arg) {
 
         if (ngave > 0) {
             for (int i = 0; i < ngave; i++) {
-                if (gave_up_raw_ok[i]) {
-                    emit_log("正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（曾检测到原始副本），已停止扫描",
-                             gave_up_pids[i]);
-                } else if (gave_up_raw_seen[i]) {
-                    emit_log("正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（已匹配原始副本但写入失败），已停止扫描",
-                             gave_up_pids[i]);
-                } else {
-                    emit_log("正式服载入界面 (PID %d): 2分钟内未匹配到 DB2 特征（反和谐不受影响），已停止扫描",
-                             gave_up_pids[i]);
-                }
+                char msg[256];
+                retail_format_give_up_log(gave_up_pids[i], gave_up_raw_seen[i],
+                                          gave_up_write_failed[i], msg, sizeof(msg));
+                emit_log("%s", msg);
             }
             broadcast_state();
         }

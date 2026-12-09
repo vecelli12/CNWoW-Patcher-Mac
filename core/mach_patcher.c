@@ -1320,30 +1320,64 @@ static bool is_arm64_ret(uint32_t insn) {
     return (insn == 0xd65f03c0u || insn == 0xd65f0bffu || insn == 0xd65f0fffu);
 }
 
-static void ctor_clobber_reg(int r, uint32_t *this_regs, uint32_t *def_regs, uint32_t *arg_regs) {
+static void ctor_clobber_reg(
+    int r,
+    uint32_t *this_regs,
+    uint32_t *spec_this_regs,
+    uint32_t *def_regs,
+    uint32_t *arg_regs,
+    uint32_t *adrp_regs,
+    uint32_t *vtable_regs
+) {
     if (r >= 0 && r < 31) {
         uint32_t mask = ~(1u << r);
-        *this_regs &= mask;
-        *def_regs  &= mask;
-        *arg_regs  &= mask;
+        *this_regs      &= mask;
+        *spec_this_regs &= mask;
+        *def_regs       &= mask;
+        *arg_regs       &= mask;
+        *adrp_regs      &= mask;
+        *vtable_regs    &= mask;
+    }
+}
+
+static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
+    if (*slot == 0) {
+        *slot = off;
+    } else if (*slot != off) {
+        *ambig = true;
     }
 }
 
 /*
- * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool (R7 P2 #4):
- * tracks live register provenance of `this` (x0), primary `defaultVal` (w2), and alternate incoming
- * ABI arguments (w1, w3..w7) across MOV, bool normalization (AND #1 / UXTB), BL/BLR, and every
- * ARM64 instruction that writes a GPR. Stops at RET / unconditional branch and NEVER accepts a store
- * whose base (`this`) or value register has lost provenance.
+ * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
+ * tracks live register provenance of certain `this` (x0 & callee-saved copies), speculative post-BL
+ * `this` (x0 returned by the first direct BL invoked with certain x0==this), primary `defaultVal` (w2),
+ * alternate ABI arguments (w1, w3..w7), and static image addresses (ADRP+ADD) across every GPR-writing
+ * ARM64 instruction. Stops at RET / unconditional branch and settles after scanning the full linear body:
+ *  - Certain `this` stores ALWAYS take precedence over speculative post-BL X0 stores.
+ *  - A speculative post-BL X0 store is ONLY accepted if the same post-BL X0 register (or its copy)
+ *    independently receives a derived vtable store (`ADRP+ADD -> STR/STUR Xk, [X0, #0]`) proving
+ *    the direct BL was a base-class constructor returning `this`, rather than an ordinary helper
+ *    returning a different object.
+ *  - Ambiguous multi-offset stores or unproven speculative stores return 0 (rejected before caching).
  */
 uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
     if (!insns || n <= 0) return 0;
 
-    uint32_t this_regs = 1u << 0; /* x0 holds `this` */
-    uint32_t def_regs  = 1u << 2; /* w2 holds primary bool default */
-    uint32_t arg_regs  = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
-    uint32_t fallback_off = 0;
-    bool base_ctor_called = false;
+    uint32_t this_regs      = 1u << 0; /* certain `this` */
+    uint32_t spec_this_regs = 0u;      /* speculative `this` returned in x0 from 1st direct BL */
+    uint32_t def_regs       = 1u << 2; /* w2 holds primary bool default */
+    uint32_t arg_regs       = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
+    uint32_t adrp_regs      = 0u;      /* regs holding an ADRP page base */
+    uint32_t vtable_regs    = 0u;      /* regs holding an ADRP+ADD static image address */
+
+    bool base_ctor_called   = false;
+    bool spec_vtable_proven = false;
+
+    uint32_t certain_def_off = 0, certain_arg_off = 0;
+    bool certain_def_ambig   = false, certain_arg_ambig = false;
+    uint32_t spec_def_off    = 0, spec_arg_off    = 0;
+    bool spec_def_ambig      = false, spec_arg_ambig    = false;
 
     for (int i = 0; i < n; i++) {
         uint32_t insn = insns[i];
@@ -1360,16 +1394,53 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             int rt = (int)(insn & 0x1fu);
             int rn = (int)((insn >> 5) & 0x1fu);
             uint32_t imm12 = (insn >> 10) & 0xfffu;
-            if (rn < 31 && rt < 31 &&
-                (this_regs & (1u << rn)) &&
-                imm12 >= 0x20 && imm12 <= 0x400) {
-                if (def_regs & (1u << rt)) {
-                    return imm12;
-                }
-                if (fallback_off == 0 && (arg_regs & (1u << rt))) {
-                    fallback_off = imm12;
+            if (rn < 31 && rt < 31 && imm12 >= 0x20 && imm12 <= 0x400) {
+                if (this_regs & (1u << rn)) {
+                    if (def_regs & (1u << rt)) {
+                        record_ctor_off(&certain_def_off, &certain_def_ambig, imm12);
+                    } else if (arg_regs & (1u << rt)) {
+                        record_ctor_off(&certain_arg_off, &certain_arg_ambig, imm12);
+                    }
+                } else if (spec_this_regs & (1u << rn)) {
+                    if (def_regs & (1u << rt)) {
+                        record_ctor_off(&spec_def_off, &spec_def_ambig, imm12);
+                    } else if (arg_regs & (1u << rt)) {
+                        record_ctor_off(&spec_arg_off, &spec_arg_ambig, imm12);
+                    }
                 }
             }
+            continue;
+        }
+
+        /* Derived vtable store: STR Xt, [Xn, #0] or STUR Xt, [Xn, #0] with static ADRP+ADD address
+         * independently proves speculative post-BL X0 is the derived object under construction. */
+        if (((insn & 0xffc00000u) == 0xf9000000u && (((insn >> 10) & 0xfffu) == 0u)) ||
+            ((insn & 0xffe00c00u) == 0xf8000000u && (((insn >> 12) & 0x1ffu) == 0u))) {
+            int rt = (int)(insn & 0x1fu);
+            int rn = (int)((insn >> 5) & 0x1fu);
+            if (rn < 31 && rt < 31 &&
+                (spec_this_regs & (1u << rn)) &&
+                (vtable_regs & (1u << rt))) {
+                spec_vtable_proven = true;
+            }
+            continue;
+        }
+
+        /* ADRP Xd, page */
+        if ((insn & 0x9f000000u) == 0x90000000u) {
+            int rd = (int)(insn & 0x1fu);
+            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+            if (rd < 31) adrp_regs |= (1u << rd);
+            continue;
+        }
+
+        /* 64-bit ADD Xd, Xn, #imm12 (sh=0 or sh=1): completes ADRP+ADD static address (or adjusts vtable offset) */
+        if ((insn & 0xff800000u) == 0x91000000u) {
+            int rd = (int)(insn & 0x1fu);
+            int rn = (int)((insn >> 5) & 0x1fu);
+            bool is_vtable = (rn < 31) && (((adrp_regs | vtable_regs) & (1u << rn)) != 0);
+            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+            if (rd < 31 && is_vtable) vtable_regs |= (1u << rd);
             continue;
         }
 
@@ -1378,13 +1449,20 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             int rd = (int)(insn & 0x1fu);
             int rm = (int)((insn >> 16) & 0x1fu);
             if (rd >= 31) continue;
-            bool is_this = (rm < 31) && ((this_regs >> rm) & 1u) && ((insn & 0x80000000u) != 0);
-            bool is_def  = (rm < 31) && ((def_regs >> rm) & 1u);
-            bool is_arg  = (rm < 31) && ((arg_regs >> rm) & 1u);
-            ctor_clobber_reg(rd, &this_regs, &def_regs, &arg_regs);
-            if (is_this) this_regs |= (1u << rd);
-            if (is_def)  def_regs  |= (1u << rd);
-            if (is_arg)  arg_regs  |= (1u << rd);
+            bool is_64     = ((insn & 0x80000000u) != 0);
+            bool is_this   = (rm < 31) && ((this_regs >> rm) & 1u) && is_64;
+            bool is_spec   = (rm < 31) && ((spec_this_regs >> rm) & 1u) && is_64;
+            bool is_def    = (rm < 31) && ((def_regs >> rm) & 1u);
+            bool is_arg    = (rm < 31) && ((arg_regs >> rm) & 1u);
+            bool is_adrp   = (rm < 31) && ((adrp_regs >> rm) & 1u) && is_64;
+            bool is_vtable = (rm < 31) && ((vtable_regs >> rm) & 1u) && is_64;
+            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+            if (is_this)   this_regs      |= (1u << rd);
+            if (is_spec)   spec_this_regs |= (1u << rd);
+            if (is_def)    def_regs       |= (1u << rd);
+            if (is_arg)    arg_regs       |= (1u << rd);
+            if (is_adrp)   adrp_regs      |= (1u << rd);
+            if (is_vtable) vtable_regs    |= (1u << rd);
             continue;
         }
 
@@ -1398,32 +1476,33 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             if (rd >= 31) continue;
             bool is_def = (rn < 31) && ((def_regs >> rn) & 1u);
             bool is_arg = (rn < 31) && ((arg_regs >> rn) & 1u);
-            ctor_clobber_reg(rd, &this_regs, &def_regs, &arg_regs);
+            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             if (is_def) def_regs |= (1u << rd);
             if (is_arg) arg_regs |= (1u << rd);
             continue;
         }
 
         /* BL / BLR: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved.
-         * Under the ARM64 Darwin/Itanium C++ ABI, the first direct base-class constructor call
-         * `BL Base::Base(this, ...)` invoked with x0 == `this` returns `this` in x0 (verified on
-         * Retail 12.1.7 CVarBool::CVarBool: MOV X19,X2; MOV X20,X0; BL Base; STRB W19,[X0,#0xC8]).
-         * Indirect BLR, subsequent BLs, and BLs where x0 is no longer `this` clobber x0 as usual. */
+         * Only the first direct BL invoked with certain x0==this populates speculative X0,
+         * which still requires independent vtable-store proof before being accepted. */
         if ((insn & 0xfc000000u) == 0x94000000u || (insn & 0xfffffc1fu) == 0xd63f0000u) {
             bool is_direct_bl = ((insn & 0xfc000000u) == 0x94000000u);
-            bool keep_ret_this = (is_direct_bl && !base_ctor_called && (this_regs & 1u) != 0);
+            bool track_ret_this = (is_direct_bl && !base_ctor_called && (this_regs & 1u) != 0);
             base_ctor_called = true;
-            this_regs &= 0x1ff80000u;
-            if (keep_ret_this) this_regs |= 1u;
-            def_regs  &= 0x1ff80000u;
-            arg_regs  &= 0x1ff80000u;
+            this_regs      &= 0x1ff80000u;
+            spec_this_regs &= 0x1ff80000u;
+            if (track_ret_this) spec_this_regs |= 1u;
+            def_regs       &= 0x1ff80000u;
+            arg_regs       &= 0x1ff80000u;
+            adrp_regs      &= 0x1ff80000u;
+            vtable_regs    &= 0x1ff80000u;
             continue;
         }
 
         /* Branches, exceptions, hints & system instructions (op0 == 101x): only MRS writes GPR Rt */
         if ((insn & 0x1c000000u) == 0x14000000u) {
             if ((insn & 0xfff00000u) == 0xd5300000u) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             }
             continue;
         }
@@ -1434,11 +1513,11 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             bool is_simd = ((insn & (1u << 26)) != 0);
             uint32_t addr_mode = (insn >> 23) & 3u;
             if (is_load && !is_simd) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
-                ctor_clobber_reg((int)((insn >> 10) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+                ctor_clobber_reg((int)((insn >> 10) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             }
             if (addr_mode == 1u || addr_mode == 3u) {
-                ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             }
             continue;
         }
@@ -1448,12 +1527,12 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             bool is_simd = ((insn & (1u << 26)) != 0);
             uint32_t opc = (insn >> 22) & 3u;
             if (!is_simd && opc != 0u) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             }
             if ((insn & (1u << 24)) == 0 && (insn & (1u << 21)) == 0) {
                 uint32_t idx_mode = (insn >> 10) & 3u;
                 if (idx_mode == 1u || idx_mode == 3u) {
-                    ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                    ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
                 }
             }
             continue;
@@ -1461,7 +1540,7 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
 
         /* Remaining Load/Store (e.g. LDR literal, atomics) -> conservatively clobber Rt */
         if ((insn & 0x0a000000u) == 0x08000000u) {
-            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             continue;
         }
 
@@ -1469,12 +1548,33 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
         if ((insn & 0x1c000000u) == 0x10000000u ||
             (insn & 0x0e000000u) == 0x0a000000u ||
             (insn & 0x5f200000u) == 0x1e200000u) {
-            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
             continue;
         }
     }
 
-    return fallback_off;
+    if (certain_def_ambig) return 0;
+    if (certain_def_off != 0) {
+        if (spec_vtable_proven && (spec_def_ambig || (spec_def_off != 0 && spec_def_off != certain_def_off))) {
+            return 0;
+        }
+        return certain_def_off;
+    }
+    if (spec_vtable_proven) {
+        if (spec_def_ambig) return 0;
+        if (spec_def_off != 0) return spec_def_off;
+    }
+    if (certain_arg_ambig) return 0;
+    if (certain_arg_off != 0) {
+        if (spec_vtable_proven && (spec_arg_ambig || (spec_arg_off != 0 && spec_arg_off != certain_arg_off))) {
+            return 0;
+        }
+        return certain_arg_off;
+    }
+    if (spec_vtable_proven && !spec_arg_ambig && spec_arg_off != 0) {
+        return spec_arg_off;
+    }
+    return 0;
 }
 
 bool cnwow_auto_calibrate(

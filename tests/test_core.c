@@ -1341,8 +1341,8 @@ int main(int argc, char **argv) {
         uint32_t r6g_uxtb = cnwow_ctor_find_default_field(t6g_uxtb, 3);
 
         /* Live Retail 12.1.7.71319 (arm64, UUID 511EEEFB) CVarBool::CVarBool @0xBBFA8..0xBC008:
-         * saves X2->X19, X0->X20, calls direct base ctor BL 0xBBFD4 (ARM64 C++ ABI returns `this` in X0),
-         * then stores STRB W19, [X0, #0xC8] (0x39032013) right after BL! */
+         * saves X2->X19, X0->X20, calls direct base ctor BL 0xBBFD4, writes STRB W19, [X0, #0xC8],
+         * and proves post-BL X0 is `this` via derived vtable install ADRP+ADD X8; STR X8, [X0, #0]! */
         uint32_t t6h_retail[] = {
             0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
             0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
@@ -1354,10 +1354,58 @@ int main(int argc, char **argv) {
         };
         uint32_t r6h_retail = cnwow_ctor_find_default_field(t6h_retail, (int)(sizeof(t6h_retail) / sizeof(t6h_retail[0])));
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X 6h_retail=0x%X\n",
-               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb, r6h_retail);
+        /* Ordinary helper returning another object in X0, writing [X0, #0x40] BEFORE writing [X20, #0xC8]:
+         * MUST prefer certain `this` (X20 -> 0xC8) and NEVER mis-select returned object's +0x40! */
+        uint32_t t6i_other_then_this[] = {
+            0xaa0203f3u, /* MOV X19, X2 */
+            0xaa0003f4u, /* MOV X20, X0 */
+            0x94000010u, /* BL SomeHelper (returns another object in X0) */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0x39032293u, /* STRB W19, [X20, #0xC8] */
+            0xd65f03c0u  /* RET */
+        };
+        uint32_t r6i_other = cnwow_ctor_find_default_field(t6i_other_then_this, 6);
+
+        /* Unproven post-BL X0 (no vtable ADRP+ADD+STR [X0, #0]), non-vtable STR [X0], ambiguous dual offsets,
+         * and vtable after 2nd BL MUST ALL be rejected (return 0)! */
+        uint32_t t6j_unproven_bl[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x39010013u, 0xd65f03c0u
+        };
+        uint32_t t6j_non_vtable_str0[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
+            0xaa0303e8u, /* MOV X8, X3 (not ADRP+ADD) */
+            0xf9000008u, /* STR X8, [X0] */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0xd65f03c0u
+        };
+        uint32_t t6j_ambig_spec[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
+            0xd001c388u, 0x910f0108u, 0xf9000008u, /* ADRP+ADD+STR [X0] */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0x39032013u, /* STRB W19, [X0, #0xC8] */
+            0xd65f03c0u
+        };
+        uint32_t t6j_ambig_certain[] = {
+            0x39010002u, /* STRB W2, [X0, #0x40] */
+            0x39032002u, /* STRB W2, [X0, #0xC8] */
+            0xd65f03c0u
+        };
+        uint32_t t6j_bl2_vtable[] = {
+            0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x94000020u,
+            0x39032013u, 0xd001c388u, 0x910f0108u, 0xf9000008u, 0xd65f03c0u
+        };
+        uint32_t r6j_reject =
+            cnwow_ctor_find_default_field(t6j_unproven_bl, 5) |
+            cnwow_ctor_find_default_field(t6j_non_vtable_str0, 7) |
+            cnwow_ctor_find_default_field(t6j_ambig_spec, 9) |
+            cnwow_ctor_find_default_field(t6j_ambig_certain, 3) |
+            cnwow_ctor_find_default_field(t6j_bl2_vtable, 9);
+
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X 6h_retail=0x%X 6i_other=0x%X 6j_rej=0x%X\n",
+               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb, r6h_retail, r6i_other, r6j_reject);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
-            r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 || r6h_retail != 0xC8) {
+            r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
+            r6h_retail != 0xC8 || r6i_other != 0xC8 || r6j_reject != 0) {
             printf("  FAIL Test 6!\n");
             fails++;
         }
