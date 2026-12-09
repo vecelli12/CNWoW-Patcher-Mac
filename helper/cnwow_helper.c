@@ -701,6 +701,20 @@ static cache_load_status_t read_offsets_stage_from_dir(
     return CACHE_LOAD_OK;
 }
 
+static size_t format_offsets_tsv_locked(char *buf, size_t cap) {
+    size_t pos = 0;
+    for (int i = 0; i < g_offset_count; i++) {
+        int n = snprintf(buf + pos, cap - pos, "%s\t0x%llX\t0x%llX\n",
+                         g_offsets[i].uuid,
+                         (unsigned long long)g_offsets[i].uncensor_rva,
+                         (unsigned long long)g_offsets[i].cvar_ptr_rva);
+        if (n < 0 || (size_t)n >= cap - pos) return (size_t)-1;
+        pos += (size_t)n;
+    }
+    return pos;
+}
+
+#ifdef CNWOW_HELPER_TEST
 static cache_load_status_t load_offsets_from_dir_ex_locked(
     const char *dir,
     const char *path,
@@ -721,10 +735,6 @@ static cache_load_status_t load_offsets_from_dir_ex_locked(
     return CACHE_LOAD_OK;
 }
 
-/*
- * If an earlier load failed (EIO / transient unreadable file), recover & merge the full on-disk
- * dynamic entries before allowing any in-memory lookup miss or subsequent save to overwrite disk.
- */
 static bool recover_degraded_cache_locked(
     const char *dir,
     const char *path,
@@ -738,7 +748,6 @@ static bool recover_degraded_cache_locked(
     cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, disk_staged, &ndisk);
     if (st == CACHE_LOAD_FAILED) return false;
 
-    /* Preserve built-in entries first, then recovered disk entries, then any session-calibrated entries */
     offset_entry_t session_dyn[MAX_OFFSETS];
     int nsession = 0;
     int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
@@ -764,19 +773,6 @@ static bool recover_degraded_cache_locked(
     return true;
 }
 
-static size_t format_offsets_tsv_locked(char *buf, size_t cap) {
-    size_t pos = 0;
-    for (int i = 0; i < g_offset_count; i++) {
-        int n = snprintf(buf + pos, cap - pos, "%s\t0x%llX\t0x%llX\n",
-                         g_offsets[i].uuid,
-                         (unsigned long long)g_offsets[i].uncensor_rva,
-                         (unsigned long long)g_offsets[i].cvar_ptr_rva);
-        if (n < 0 || (size_t)n >= cap - pos) return (size_t)-1;
-        pos += (size_t)n;
-    }
-    return pos;
-}
-
 static bool save_offsets_to_path_ex_locked(
     const char *dir,
     const char *path,
@@ -795,10 +791,7 @@ static bool save_offsets_to_path_ex_locked(
 static bool save_offsets_to_path_locked(const char *dir, const char *path) {
     return save_offsets_to_path_ex_locked(dir, path, default_cache_required_uid(), NULL);
 }
-
-static bool save_offsets_locked(void) {
-    return save_offsets_to_path_locked(CACHE_DIR, CACHE_FILE);
-}
+#endif /* CNWOW_HELPER_TEST */
 
 static cache_load_status_t load_offsets_at_ex(
     const char *dir,
@@ -877,21 +870,39 @@ static void emit_perm_denied_log(pid_t pid, cnwow_flavor_t flavor) {
              pid, cnwow_flavor_name(flavor));
 }
 
-static bool inspect_wow_binary_with_fallback(
+typedef struct {
+    bool (*verify_instance)(pid_t pid, uint64_t expected_start_us);
+    bool (*inspect_disk)(const char *path, bool scan_strings, cnwow_binary_info_t *out, char *err, size_t errcap);
+    bool (*inspect_running)(pid_t pid, uint64_t expected_start_us, const char *path, bool scan_strings,
+                            cnwow_binary_info_t *out, char *err, size_t errcap);
+    bool (*calibrate_running)(pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+                              cnwow_calibration_t *out);
+    bool (*pin_target)(pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+                       uint64_t rva, uint64_t cvar_ptr_rva, cnwow_pin_phase1_cb_t on_phase1,
+                       void *cb_ctx, cnwow_pin_report_t *rep);
+} uncensor_target_ops_t;
+
+static bool real_inspect_running_binary(
     pid_t pid,
+    uint64_t expected_start_us,
     const char *path,
     bool scan_strings,
     cnwow_binary_info_t *out,
     char *err,
     size_t errcap
 ) {
-    if (cnwow_inspect_binary_ex(path, scan_strings, out, err, errcap)) {
-        return true;
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        if (err) snprintf(err, errcap, "目标进程已退出或 PID 已复用");
+        return false;
     }
-    /* Fallback: if disk fopen() failed (e.g., EPERM on external SSD / protected folder),
-     * read the arm64 Mach-O header & __cstring directly from the running process's memory. */
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        if (err) snprintf(err, errcap, "无法附加到运行中进程 %d 校验镜像身份", (int)pid);
+        return false;
+    }
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        if (err) snprintf(err, errcap, "目标进程已退出或 PID 已复用");
         return false;
     }
     uint64_t base = 0;
@@ -903,9 +914,127 @@ static bool inspect_wow_binary_with_fallback(
     bool ok = false;
     if (base != 0) {
         ok = cnwow_inspect_binary_from_task(task, base, path, scan_strings, out, err, errcap);
+    } else if (err) {
+        snprintf(err, errcap, "未获取到运行中进程 %d 的主镜像基址", (int)pid);
     }
     mach_port_deallocate(mach_task_self(), task);
     return ok;
+}
+
+static bool real_calibrate_running_binary(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    memset(out, 0, sizeof(*out));
+    for (int attempt = 0; attempt < 60 && helper_is_running(); attempt++) {
+        usleep(500000);
+        if ((kill(pid, 0) != 0 && errno == ESRCH) ||
+            (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))) {
+            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+            return false;
+        }
+        mach_port_t task = MACH_PORT_NULL;
+        if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) continue;
+        if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+            mach_port_deallocate(mach_task_self(), task);
+            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+            return false;
+        }
+        uint64_t base = 0;
+        char m[32] = {0};
+        if (cnwow_get_main_base(task, &base, m, sizeof(m))) {
+            cnwow_binary_info_t live_bin;
+            char id_err[192] = {0};
+            if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+                !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+                snprintf(out->error, sizeof(out->error), "%s",
+                         id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
+                mach_port_deallocate(mach_task_self(), task);
+                return false;
+            }
+            if (cnwow_auto_calibrate(task, base, bin, out)) {
+                mach_port_deallocate(mach_task_self(), task);
+                return true;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), task);
+    }
+    return false;
+}
+
+static bool real_pin_target_binary(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    return cnwow_pin_uncensor_inst_ex(
+        pid, expected_start_us, bin, rva, cvar_ptr_rva, PIN_WINDOW_MS, PATCH_GUARD_MS,
+        &g_running, on_phase1, cb_ctx, rep
+    );
+}
+
+static const uncensor_target_ops_t k_real_uncensor_ops = {
+    .verify_instance   = cnwow_verify_proc_start_us,
+    .inspect_disk      = cnwow_inspect_binary_ex,
+    .inspect_running   = real_inspect_running_binary,
+    .calibrate_running = real_calibrate_running_binary,
+    .pin_target        = real_pin_target_binary,
+};
+
+/*
+ * Resolve & confirm the running process's Mach-O identity (R6 P1 #2):
+ *  - Always reads the running process's live in-memory Mach-O header/UUID; fails closed if unreadable.
+ *  - If the disk binary is readable, confirms disk UUID & segment layout match the running image;
+ *    if disk was replaced while an older image is still running, stops immediately with zero writes/saves.
+ *  - If disk fopen() failed (e.g. external SSD TCC EPERM), uses the verified running in-memory image.
+ */
+static bool resolve_verified_client_binary(
+    pid_t pid,
+    uint64_t start_time_us,
+    const char *path,
+    bool scan_strings,
+    const uncensor_target_ops_t *ops,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    memset(out, 0, sizeof(*out));
+    if (err && errcap > 0) err[0] = '\0';
+    if (!ops || !ops->inspect_disk || !ops->inspect_running) return false;
+
+    cnwow_binary_info_t disk_bin;
+    char disk_err[192] = {0};
+    bool disk_ok = ops->inspect_disk(path, scan_strings, &disk_bin, disk_err, sizeof(disk_err));
+
+    cnwow_binary_info_t live_bin;
+    char live_err[192] = {0};
+    bool live_ok = ops->inspect_running(pid, start_time_us, path, (!disk_ok && scan_strings),
+                                        &live_bin, live_err, sizeof(live_err));
+    if (!live_ok) {
+        if (err) {
+            snprintf(err, errcap, "无法确认运行中客户端镜像身份: %s",
+                     live_err[0] ? live_err : (disk_err[0] ? disk_err : "读取失败"));
+        }
+        return false;
+    }
+
+    if (disk_ok) {
+        if (!cnwow_verify_running_binary_identity(&disk_bin, &live_bin, err, errcap)) {
+            return false;
+        }
+        *out = disk_bin;
+        return true;
+    }
+
+    *out = live_bin;
+    return true;
 }
 
 /* ---- Per-PID Anti-Censorship Worker Thread ---- */
@@ -961,48 +1090,92 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     broadcast_state();
 }
 
-static void *uncensor_worker(void *arg) {
-    worker_arg_t *wa = (worker_arg_t *)arg;
-    pid_t pid = wa->pid;
-    uint64_t start_time_us = wa->start_time_us;
-    cnwow_flavor_t flavor = wa->flavor;
-    char path[4096];
-    snprintf(path, sizeof(path), "%s", wa->path);
-    free(wa);
-
-    cnwow_binary_info_t bin;
-    char err[256] = {0};
-    /* Fast header-only parse first (skips 4MB __cstring read on cached launches; falls back to VM on EPERM) */
-    if (!inspect_wow_binary_with_fallback(pid, path, false, &bin, err, sizeof(err))) {
-        emit_log("PID %d 二进制解析失败: %s", pid, err);
-        pthread_mutex_lock(&g_lock);
-        for (int i = 0; i < g_proc_count; i++) {
-            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
-                g_procs[i].pin_done = true;
-                g_procs[i].pin_ok = false;
-            }
-        }
-        pthread_mutex_unlock(&g_lock);
-        broadcast_state();
-        return NULL;
-    }
-
-    uint64_t rva = 0, cvar_ptr_rva = 0;
+static void mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
     pthread_mutex_lock(&g_lock);
-    bool cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
-    if (!cached && g_cache_load_degraded) {
-        if (recover_degraded_cache_locked(CACHE_DIR, CACHE_FILE, default_cache_required_uid(), NULL)) {
-            cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            g_procs[i].calibrating = false;
+            g_procs[i].pin_done = true;
+            g_procs[i].pin_ok = false;
         }
     }
     pthread_mutex_unlock(&g_lock);
+    broadcast_state();
+}
+
+static void run_uncensor_target_with_ops(
+    pid_t pid,
+    uint64_t start_time_us,
+    cnwow_flavor_t flavor,
+    const char *path,
+    const uncensor_target_ops_t *ops,
+    const char *cache_dir,
+    const char *cache_file,
+    uid_t cache_uid
+) {
+    if (!ops || start_time_us == 0 || !ops->verify_instance(pid, start_time_us)) {
+        return;
+    }
+
+    cnwow_binary_info_t bin;
+    char err[256] = {0};
+    if (!resolve_verified_client_binary(pid, start_time_us, path, false, ops, &bin, err, sizeof(err))) {
+        emit_log("PID %d 二进制身份核验失败: %s", pid, err);
+        mark_tracked_pin_failed(pid, start_time_us);
+        return;
+    }
+
+    uint64_t rva = 0, cvar_ptr_rva = 0;
+    bool need_recover = false;
+    pthread_mutex_lock(&g_lock);
+    bool cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+    if (!cached && g_cache_load_degraded) need_recover = true;
+    pthread_mutex_unlock(&g_lock);
+
+    if (need_recover) {
+        offset_entry_t disk_staged[MAX_OFFSETS];
+        int ndisk = 0;
+        cache_load_status_t rst = read_offsets_stage_from_dir(cache_dir, cache_file, cache_uid, NULL,
+                                                              disk_staged, &ndisk);
+        if (rst != CACHE_LOAD_FAILED) {
+            pthread_mutex_lock(&g_lock);
+            if (g_cache_load_degraded) {
+                offset_entry_t session_dyn[MAX_OFFSETS];
+                int nsession = 0;
+                int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
+                for (int i = bn; i < g_offset_count; i++) session_dyn[nsession++] = g_offsets[i];
+                g_offset_count = bn;
+                if (rst == CACHE_LOAD_OK) {
+                    for (int i = 0; i < ndisk; i++) {
+                        if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
+                            (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
+                                                    disk_staged[i].cvar_ptr_rva, NULL);
+                        }
+                    }
+                }
+                for (int i = 0; i < nsession; i++) {
+                    if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
+                        (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                                session_dyn[i].cvar_ptr_rva, NULL);
+                    }
+                }
+                g_cache_load_degraded = false;
+            }
+            cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
 
     if (!cached) {
-        /* Full parse including __cstring scan for overrideArchive calibration */
+        /* Full parse including __cstring scan, re-confirming running image identity matches bin */
         cnwow_binary_info_t full_bin;
-        if (inspect_wow_binary_with_fallback(pid, path, true, &full_bin, err, sizeof(err))) {
-            bin = full_bin;
+        if (!resolve_verified_client_binary(pid, start_time_us, path, true, ops, &full_bin, err, sizeof(err)) ||
+            !cnwow_verify_running_binary_identity(&bin, &full_bin, err, sizeof(err))) {
+            emit_log("PID %d 校准前镜像身份核验失败: %s", pid, err);
+            mark_tracked_pin_failed(pid, start_time_us);
+            return;
         }
+        bin = full_bin;
 
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
@@ -1013,36 +1186,61 @@ static void *uncensor_worker(void *arg) {
         emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
 
-        /* Allow up to 30s for slow cold-boot __text decryption (exits early if process dies) */
-        bool cal_ok = false;
         cnwow_calibration_t cal;
         memset(&cal, 0, sizeof(cal));
-        for (int attempt = 0; attempt < 60 && helper_is_running(); attempt++) {
-            usleep(500000);
-            if (kill(pid, 0) != 0 && errno == ESRCH) {
-                snprintf(cal.error, sizeof(cal.error), "目标进程在校准完成前已退出");
-                break;
-            }
-            mach_port_t task = MACH_PORT_NULL;
-            if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) continue;
-            uint64_t base = 0;
-            char m[32] = {0};
-            if (cnwow_get_main_base(task, &base, m, sizeof(m))) {
-                if (cnwow_auto_calibrate(task, base, &bin, &cal)) {
-                    cal_ok = true;
-                    mach_port_deallocate(mach_task_self(), task);
-                    break;
-                }
-            }
-            mach_port_deallocate(mach_task_self(), task);
+        bool cal_ok = ops->calibrate_running(pid, start_time_us, &bin, &cal);
+        if (cal_ok && !ops->verify_instance(pid, start_time_us)) {
+            cal_ok = false;
+            snprintf(cal.error, sizeof(cal.error), "目标进程在校准提交前已退出或 PID 已复用");
         }
 
         bool cache_saved = false;
         bool evicted_old = false;
-        pthread_mutex_lock(&g_lock);
+        char save_buf[MAX_OFFSETS * 96];
+        size_t save_len = 0;
+        bool can_write_disk = false;
+
         if (cal_ok) {
-            if (add_offset_locked(bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva, &evicted_old)) {
-                cache_saved = save_offsets_locked();
+            /* If degraded, recover disk entries outside g_lock before formatting save_buf */
+            bool was_degraded = false;
+            pthread_mutex_lock(&g_lock);
+            was_degraded = g_cache_load_degraded;
+            pthread_mutex_unlock(&g_lock);
+
+            offset_entry_t disk_staged[MAX_OFFSETS];
+            int ndisk = 0;
+            cache_load_status_t rst = CACHE_LOAD_OK;
+            if (was_degraded) {
+                rst = read_offsets_stage_from_dir(cache_dir, cache_file, cache_uid, NULL, disk_staged, &ndisk);
+            }
+
+            pthread_mutex_lock(&g_lock);
+            if (g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
+                offset_entry_t session_dyn[MAX_OFFSETS];
+                int nsession = 0;
+                int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
+                for (int i = bn; i < g_offset_count; i++) session_dyn[nsession++] = g_offsets[i];
+                g_offset_count = bn;
+                if (rst == CACHE_LOAD_OK) {
+                    for (int i = 0; i < ndisk; i++) {
+                        if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
+                            (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
+                                                    disk_staged[i].cvar_ptr_rva, NULL);
+                        }
+                    }
+                }
+                for (int i = 0; i < nsession; i++) {
+                    if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
+                        (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                                session_dyn[i].cvar_ptr_rva, NULL);
+                    }
+                }
+                g_cache_load_degraded = false;
+            }
+            if (add_offset_locked(bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva, &evicted_old) &&
+                !g_cache_load_degraded) {
+                save_len = format_offsets_tsv_locked(save_buf, sizeof(save_buf));
+                can_write_disk = (save_len != (size_t)-1);
             }
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
@@ -1050,7 +1248,13 @@ static void *uncensor_worker(void *arg) {
                     g_procs[i].need_restart = true;
                 }
             }
+            pthread_mutex_unlock(&g_lock);
+
+            if (can_write_disk) {
+                cache_saved = atomic_write_file_in_dir(cache_dir, cache_file, save_buf, save_len, cache_uid);
+            }
         } else {
+            pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
                     g_procs[i].calibrating = false;
@@ -1058,8 +1262,8 @@ static void *uncensor_worker(void *arg) {
                     g_procs[i].pin_ok = false;
                 }
             }
+            pthread_mutex_unlock(&g_lock);
         }
-        pthread_mutex_unlock(&g_lock);
 
         if (cal_ok) {
             if (evicted_old) {
@@ -1076,19 +1280,32 @@ static void *uncensor_worker(void *arg) {
             emit_log("新版本自动校准失败: %s", cal.error[0] ? cal.error : "未知错误");
         }
         broadcast_state();
-        return NULL;
+        return;
     }
 
     phase1_ctx_t pctx = { pid, start_time_us, flavor, rva };
     cnwow_pin_report_t rep;
-    cnwow_pin_uncensor_ex(
-        pid, &bin, rva, cvar_ptr_rva, PIN_WINDOW_MS, PATCH_GUARD_MS,
-        &g_running, on_uncensor_phase1, &pctx, &rep
-    );
+    memset(&rep, 0, sizeof(rep));
+    ops->pin_target(pid, start_time_us, &bin, rva, cvar_ptr_rva, on_uncensor_phase1, &pctx, &rep);
     if (rep.late_intercepts > 0) {
         emit_log("登录阶段补充拦截 [%s] (PID %d): 重新压回 %llu 次",
                  cnwow_flavor_name(flavor), pid, (unsigned long long)rep.late_intercepts);
     }
+}
+
+static void *uncensor_worker(void *arg) {
+    worker_arg_t *wa = (worker_arg_t *)arg;
+    pid_t pid = wa->pid;
+    uint64_t start_time_us = wa->start_time_us;
+    cnwow_flavor_t flavor = wa->flavor;
+    char path[4096];
+    snprintf(path, sizeof(path), "%s", wa->path);
+    free(wa);
+
+    run_uncensor_target_with_ops(
+        pid, start_time_us, flavor, path, &k_real_uncensor_ops,
+        CACHE_DIR, CACHE_FILE, default_cache_required_uid()
+    );
     return NULL;
 }
 
@@ -1585,6 +1802,46 @@ static retail_evt_t retail_apply_scan_result(
     return RETAIL_EVT_NONE;
 }
 
+typedef struct {
+    bool (*verify_instance)(pid_t pid, uint64_t expected_start_us);
+    int (*patch_full)(pid_t pid, uint64_t expected_start_us, int target_expansion, cnwow_retail_scan_t *out_stats);
+    int (*patch_near)(pid_t pid, uint64_t expected_start_us, int target_expansion,
+                      const uint64_t *centers, int center_count, uint64_t radius,
+                      cnwow_retail_scan_t *out_stats);
+} retail_patch_ops_t;
+
+static const retail_patch_ops_t k_real_retail_ops = {
+    .verify_instance = cnwow_verify_proc_start_us,
+    .patch_full      = cnwow_patch_retail_locale_ex,
+    .patch_near      = cnwow_patch_retail_locale_near_ex,
+};
+
+/*
+ * Confirm live (pid, expected_start_us) BEFORE performing any Retail memory scan/patch (R6 P2 #5).
+ * Returns false immediately without invoking patch callbacks if the original process exited or PID was reused.
+ */
+static bool retail_execute_todo_item(
+    pid_t pid,
+    uint64_t expected_start_us,
+    retail_plan_t plan,
+    const uint64_t *t2_addrs,
+    int t2_count,
+    const retail_patch_ops_t *ops,
+    cnwow_retail_scan_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ops || !ops->verify_instance || expected_start_us == 0) return false;
+    if (!ops->verify_instance(pid, expected_start_us)) return false;
+
+    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+        ops->patch_near(pid, expected_start_us, RETAIL_TARGET_EXP,
+                        t2_addrs, t2_count, CNWOW_RETAIL_NEAR_RADIUS, out_stats);
+    } else {
+        ops->patch_full(pid, expected_start_us, RETAIL_TARGET_EXP, out_stats);
+    }
+    return true;
+}
+
 static void *retail_thread(void *arg) {
     (void)arg;
     bool cur_urgent_qos = false;
@@ -1697,14 +1954,10 @@ static void *retail_thread(void *arg) {
         for (int i = 0; i < ntodo && helper_is_running(); i++) {
             uint64_t scan_t0 = helper_monotonic_ms();
             cnwow_retail_scan_t stats;
-            if (todo_plan[i] == RETAIL_PLAN_SCAN_NEAR_T2) {
-                cnwow_patch_retail_locale_near(
-                    todo_pid[i], RETAIL_TARGET_EXP,
-                    todo_t2_addrs[i], todo_t2_count[i],
-                    CNWOW_RETAIL_NEAR_RADIUS, &stats
-                );
-            } else {
-                cnwow_patch_retail_locale(todo_pid[i], RETAIL_TARGET_EXP, &stats);
+            if (!retail_execute_todo_item(todo_pid[i], todo_start[i], todo_plan[i],
+                                          todo_t2_addrs[i], todo_t2_count[i],
+                                          &k_real_retail_ops, &stats)) {
+                continue;
             }
             uint64_t done_ms = helper_monotonic_ms();
             uint64_t scan_ms = (done_ms >= scan_t0) ? (done_ms - scan_t0) : 0;

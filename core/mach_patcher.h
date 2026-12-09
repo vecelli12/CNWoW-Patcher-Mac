@@ -101,6 +101,17 @@ bool cnwow_inspect_binary_from_task(
     size_t errcap
 );
 
+/* Verify that a running image's Mach-O UUID and segment bounds match expected_bin (fail-closed). */
+bool cnwow_verify_running_binary_identity(
+    const cnwow_binary_info_t *expected_bin,
+    const cnwow_binary_info_t *running_bin,
+    char *errbuf,
+    size_t errcap
+);
+
+/* Verify that live PID currently exists with kernel p_starttime == expected_start_us (>0). */
+bool cnwow_verify_proc_start_us(pid_t pid, uint64_t expected_start_us);
+
 /* Mach task attachment & ASLR __TEXT base address resolution */
 kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task);
 bool cnwow_get_main_base(mach_port_t task, uint64_t *out_base, char *method_buf, size_t method_cap);
@@ -181,6 +192,20 @@ typedef struct {
 
 typedef void (*cnwow_pin_phase1_cb_t)(const cnwow_pin_report_t *report, void *ctx);
 
+bool cnwow_pin_uncensor_inst_ex(
+    pid_t pid,
+    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,      /* optional (0 to skip post-pin CVar* verification) */
+    uint32_t duration_ms,
+    uint32_t guard_total_ms,    /* 0 = exit after startup; e.g. 20000 = 20s low-power login/hotfix guard */
+    const volatile sig_atomic_t *running_flag,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *report
+);
+
 bool cnwow_pin_uncensor_ex(
     pid_t pid,
     const cnwow_binary_info_t *bin,
@@ -220,7 +245,22 @@ typedef struct {
     uint64_t raw_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
 } cnwow_retail_scan_t;
 
+int cnwow_patch_retail_locale_ex(
+    pid_t pid,
+    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
+    int target_expansion,
+    cnwow_retail_scan_t *out_stats
+);
 int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats);
+int cnwow_patch_retail_locale_near_ex(
+    pid_t pid,
+    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
+    int target_expansion,
+    const uint64_t *centers,
+    int center_count,
+    uint64_t radius,
+    cnwow_retail_scan_t *out_stats
+);
 int cnwow_patch_retail_locale_near(
     pid_t pid,
     int target_expansion,

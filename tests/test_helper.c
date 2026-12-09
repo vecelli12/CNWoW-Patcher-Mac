@@ -992,6 +992,306 @@ static void test_client_uid_policy(void) {
     printf("  [OK] client UID policy table (14 cases: root, system, normal, nobody 65534/-2, invalid -1, high AD UIDs)\n");
 }
 
+/* ---- Portable arm64 Mach-O 64-bit fixture writer (zero <mach-o/loader.h> dependency) ---- */
+static void put_u32_le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_u64_le(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static void write_arm64_macho_fixture(
+    const char *path,
+    const uint8_t uuid_bytes[16],
+    uint64_t data_rva_off,
+    uint64_t data_vmsize
+) {
+    /* Layout (total 4096 bytes):
+     *   0x000: mach_header_64 (32 B): ncmds=3, sizeofcmds=328
+     *   0x020: LC_SEGMENT_64 "__TEXT" (72 B) + 2 section_64 ("__text", "__cstring", 2*80=160 B) = 232 B
+     *   0x108: LC_SEGMENT_64 "__DATA" (72 B)
+     *   0x150: LC_UUID (24 B)
+     *   0x400..0x4FF: __text (256 B)
+     *   0x500..0x57F: __cstring ("overrideArchive\0Whether or not the client loads alternate data\0")
+     */
+    uint8_t img[4096];
+    memset(img, 0, sizeof(img));
+
+    /* mach_header_64 */
+    put_u32_le(img + 0,  0xFEEDFACFu); /* MH_MAGIC_64 */
+    put_u32_le(img + 4,  0x0100000Cu); /* CPU_TYPE_ARM64 */
+    put_u32_le(img + 8,  0u);
+    put_u32_le(img + 12, 2u);          /* MH_EXECUTE */
+    put_u32_le(img + 16, 3u);          /* ncmds */
+    put_u32_le(img + 20, 232u + 72u + 24u);
+    put_u32_le(img + 24, 0u);
+
+    /* LC_SEGMENT_64 "__TEXT" at 0x20 */
+    uint8_t *tseg = img + 0x20;
+    put_u32_le(tseg + 0,  0x19u);      /* LC_SEGMENT_64 */
+    put_u32_le(tseg + 4,  232u);
+    memcpy(tseg + 8, "__TEXT", 6);
+    put_u64_le(tseg + 24, 0x100000000ULL);
+    put_u64_le(tseg + 32, 0x1000ULL);
+    put_u64_le(tseg + 40, 0ULL);
+    put_u64_le(tseg + 48, 0x1000ULL);
+    put_u32_le(tseg + 56, 5u);
+    put_u32_le(tseg + 60, 5u);
+    put_u32_le(tseg + 64, 2u);         /* nsects = 2 */
+
+    /* section_64 "__text" at 0x20 + 72 = 0x68 */
+    uint8_t *s_text = img + 0x68;
+    memcpy(s_text + 0, "__text", 6);
+    memcpy(s_text + 16, "__TEXT", 6);
+    put_u64_le(s_text + 32, 0x100000400ULL);
+    put_u64_le(s_text + 40, 0x100ULL);
+    put_u32_le(s_text + 48, 0x400u);
+
+    /* section_64 "__cstring" at 0x68 + 80 = 0xB8 */
+    uint8_t *s_cstr = img + 0xB8;
+    memcpy(s_cstr + 0, "__cstring", 9);
+    memcpy(s_cstr + 16, "__TEXT", 6);
+    put_u64_le(s_cstr + 32, 0x100000500ULL);
+    put_u64_le(s_cstr + 40, 0x80ULL);
+    put_u32_le(s_cstr + 48, 0x500u);
+
+    /* LC_SEGMENT_64 "__DATA" at 0x108 */
+    uint8_t *dseg = img + 0x108;
+    put_u32_le(dseg + 0,  0x19u);
+    put_u32_le(dseg + 4,  72u);
+    memcpy(dseg + 8, "__DATA", 6);
+    put_u64_le(dseg + 24, 0x100000000ULL + data_rva_off);
+    put_u64_le(dseg + 32, data_vmsize);
+    put_u32_le(dseg + 56, 3u);
+    put_u32_le(dseg + 60, 3u);
+
+    /* LC_UUID at 0x150 */
+    uint8_t *ulc = img + 0x150;
+    put_u32_le(ulc + 0, 0x1Bu);        /* LC_UUID */
+    put_u32_le(ulc + 4, 24u);
+    memcpy(ulc + 8, uuid_bytes, 16);
+
+    const char sig[] = "overrideArchive\0Whether or not the client loads alternate data";
+    memcpy(img + 0x500, sig, sizeof(sig));
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(img, 1, sizeof(img), fp) == sizeof(img));
+    fclose(fp);
+}
+
+static struct {
+    pid_t live_pid;
+    uint64_t live_start_us;
+    char running_fixture_path[512];
+    bool running_readable;
+    int pin_calls;
+    int calibrate_calls;
+    uint64_t last_pinned_rva;
+    char last_pinned_uuid[40];
+} g_id_test;
+
+static bool mock_id_verify_instance(pid_t pid, uint64_t expected_start_us) {
+    return (pid == g_id_test.live_pid && expected_start_us > 0 && expected_start_us == g_id_test.live_start_us);
+}
+
+static bool mock_id_inspect_running(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const char *path,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    (void)path;
+    if (!mock_id_verify_instance(pid, expected_start_us) || !g_id_test.running_readable) {
+        if (err) snprintf(err, errcap, "mock running image unavailable");
+        return false;
+    }
+    return cnwow_inspect_binary_ex(g_id_test.running_fixture_path, scan_strings, out, err, errcap);
+}
+
+static bool mock_id_calibrate_running(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    memset(out, 0, sizeof(*out));
+    cnwow_binary_info_t live;
+    char err[128] = {0};
+    if (!mock_id_inspect_running(pid, expected_start_us, bin->binary_path, false, &live, err, sizeof(err)) ||
+        !cnwow_verify_running_binary_identity(bin, &live, out->error, sizeof(out->error))) {
+        return false;
+    }
+    g_id_test.calibrate_calls++;
+    out->found = true;
+    out->uncensor_rva = bin->data_rva_start + 0x100ULL;
+    out->cvar_ptr_rva = bin->data_rva_start + 0x10ULL;
+    return true;
+}
+
+static bool mock_id_pin_target(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    (void)cvar_ptr_rva;
+    memset(rep, 0, sizeof(*rep));
+    cnwow_binary_info_t live;
+    char err[128] = {0};
+    if (!mock_id_inspect_running(pid, expected_start_us, bin->binary_path, false, &live, err, sizeof(err)) ||
+        !cnwow_verify_running_binary_identity(bin, &live, rep->error, sizeof(rep->error))) {
+        if (on_phase1) on_phase1(rep, cb_ctx);
+        return false;
+    }
+    g_id_test.pin_calls++;
+    g_id_test.last_pinned_rva = rva;
+    snprintf(g_id_test.last_pinned_uuid, sizeof(g_id_test.last_pinned_uuid), "%s", bin->uuid_str);
+    rep->ok = true;
+    rep->writes_ok = 1;
+    rep->cvar_val_after = 0;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static int g_mock_retail_op_calls = 0;
+static int mock_retail_patch_full(pid_t p, uint64_t st_us, int exp, cnwow_retail_scan_t *o) {
+    (void)p; (void)st_us; (void)exp;
+    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
+    g_mock_retail_op_calls++;
+    return 1;
+}
+static int mock_retail_patch_near(pid_t p, uint64_t st_us, int exp,
+                                  const uint64_t *c, int n, uint64_t r, cnwow_retail_scan_t *o) {
+    (void)p; (void)st_us; (void)exp; (void)c; (void)n; (void)r;
+    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
+    g_mock_retail_op_calls++;
+    return 1;
+}
+
+static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
+    char cdir[512], cfile[560], fix_a[512], fix_b[512], missing_disk[512], cmd[640];
+    snprintf(cdir, sizeof(cdir), "%s/id_cache", tmpdir);
+    snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", cdir);
+    snprintf(fix_a, sizeof(fix_a), "%s/wow_image_a.macho", tmpdir);
+    snprintf(fix_b, sizeof(fix_b), "%s/wow_image_b.macho", tmpdir);
+    snprintf(missing_disk, sizeof(missing_disk), "%s/unreadable_disk.macho", tmpdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s' '%s'", cdir, fix_a, fix_b, missing_disk);
+    assert(system(cmd) == 0);
+
+    const uint8_t uuid_a[16] = { 0x11,0x11,0x11,0x11, 0x22,0x22, 0x33,0x33, 0x44,0x44, 0x55,0x55,0x55,0x55,0x55,0x55 };
+    const uint8_t uuid_b[16] = { 0xAA,0xAA,0xAA,0xAA, 0xBB,0xBB, 0xCC,0xCC, 0xDD,0xDD, 0xEE,0xEE,0xEE,0xEE,0xEE,0xEE };
+    write_arm64_macho_fixture(fix_a, uuid_a, 0x6000000ULL, 0x200000ULL);
+    write_arm64_macho_fixture(fix_b, uuid_b, 0x6400000ULL, 0x200000ULL);
+
+    cnwow_binary_info_t info_a, info_b;
+    char err[128] = {0};
+    assert(cnwow_inspect_binary_ex(fix_a, true, &info_a, err, sizeof(err)) && info_a.valid && info_a.has_override_str);
+    assert(cnwow_inspect_binary_ex(fix_b, true, &info_b, err, sizeof(err)) && info_b.valid && info_b.has_override_str);
+    assert(strcmp(info_a.uuid_str, info_b.uuid_str) != 0);
+    assert(!cnwow_verify_running_binary_identity(&info_b, &info_a, err, sizeof(err)));
+    assert(cnwow_verify_running_binary_identity(&info_a, &info_a, err, sizeof(err)));
+
+    uid_t my_uid = default_cache_required_uid();
+    bool save_ok = false;
+    assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+    /* Seed disk image B's UUID in cache, while running process is image A! */
+    assert(add_offset_locked(info_b.uuid_str, 0x6400128ULL, 0x6400010ULL, NULL));
+    assert(save_offsets_to_path_ex_locked(cdir, cfile, my_uid, NULL));
+
+    char before_tsv[4096] = {0}, after_tsv[4096] = {0};
+    size_t before_len = 0, after_len = 0;
+    assert(read_file_bytes(cfile, before_tsv, sizeof(before_tsv), &before_len));
+
+    const uncensor_target_ops_t mock_ops = {
+        .verify_instance   = mock_id_verify_instance,
+        .inspect_disk      = cnwow_inspect_binary_ex,
+        .inspect_running   = mock_id_inspect_running,
+        .calibrate_running = mock_id_calibrate_running,
+        .pin_target        = mock_id_pin_target,
+    };
+
+    /* 1. R6 P1 #2 (cached path): Disk has Image B (cached), running process is Image A -> 0 writes, 0 pin calls! */
+    memset(&g_id_test, 0, sizeof(g_id_test));
+    g_id_test.live_pid = 6001;
+    g_id_test.live_start_us = 100000ULL;
+    snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_a);
+    g_id_test.running_readable = true;
+
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 6001;
+    g_procs[0].start_time_us = 100000ULL;
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[0].pin_started = true;
+
+    run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+    assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0);
+    assert(g_procs[0].pin_done && !g_procs[0].pin_ok);
+    assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len) &&
+           after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+
+    /* 2. R6 P1 #2 (uncached calibration path): Disk has Image A (uncached), running process is Image B -> 0 calibrates, 0 cache saves! */
+    g_id_test.pin_calls = 0;
+    g_id_test.calibrate_calls = 0;
+    snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
+    run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, fix_a, &mock_ops, cdir, cfile, my_uid);
+    assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0);
+    uint64_t tmp_rva = 0, tmp_cptr = 0;
+    assert(!lookup_offset_locked(info_a.uuid_str, &tmp_rva, &tmp_cptr));
+    assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len) &&
+           after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+
+    /* 3. R6 P1 #2 (running image identity unreadable while disk is readable & cached): 0 writes! */
+    g_id_test.running_readable = false;
+    run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+    assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0);
+
+    /* 4. Matching disk & running image (Image B == Image B) -> succeeds cleanly */
+    g_id_test.running_readable = true;
+    snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
+    run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+    assert(g_id_test.pin_calls == 1 && strcmp(g_id_test.last_pinned_uuid, info_b.uuid_str) == 0);
+
+    /* 5. External-drive fallback (disk unreadable, running Image B confirmed from VM) -> succeeds cleanly */
+    g_id_test.pin_calls = 0;
+    run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, missing_disk, &mock_ops, cdir, cfile, my_uid);
+    assert(g_id_test.pin_calls == 1 && strcmp(g_id_test.last_pinned_uuid, info_b.uuid_str) == 0);
+
+    /* 6. R6 P2 #5: Queued Retail task with reused PID (same PID, different start_time_us) MUST reject BEFORE operation! */
+    {
+        const retail_patch_ops_t mock_retail_ops = {
+            .verify_instance = mock_id_verify_instance,
+            .patch_full      = mock_retail_patch_full,
+            .patch_near      = mock_retail_patch_near,
+        };
+        g_mock_retail_op_calls = 0;
+        g_id_test.live_pid = 8888;
+        g_id_test.live_start_us = 2000000ULL; /* New instance #2 now owns PID 8888! */
+
+        cnwow_retail_scan_t rstats;
+        uint64_t t2_center = 0x120000000ULL;
+        /* Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) MUST be rejected with 0 ops */
+        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_CONFIRM, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 0ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 0);
+
+        /* Current live instance #2 (pid=8888, start=2000000ULL) proceeds cleanly */
+        assert(retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
+    }
+
+    g_proc_count = 0;
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix_a, fix_b);
+    assert(system(cmd) == 0);
+    printf("  [OK] running Mach-O UUID identity gate (2 fixtures) & Retail pre-op (pid, start_time_us) reuse rejection\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -1020,6 +1320,7 @@ int main(int argc, char **argv) {
     test_socket_framing_and_outbuf();
     test_client_uid_policy();
     test_offset_cache(argv[1]);
+    test_running_binary_identity_and_pid_reuse(argv[1]);
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");
     return 0;

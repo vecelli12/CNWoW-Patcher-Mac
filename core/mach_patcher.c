@@ -744,6 +744,51 @@ bool cnwow_inspect_binary_from_task(
     return true;
 }
 
+bool cnwow_verify_running_binary_identity(
+    const cnwow_binary_info_t *expected_bin,
+    const cnwow_binary_info_t *running_bin,
+    char *errbuf,
+    size_t errcap
+) {
+    if (errbuf && errcap > 0) errbuf[0] = '\0';
+    if (!expected_bin || !running_bin || !expected_bin->valid || !running_bin->valid ||
+        !expected_bin->uuid_str[0] || !running_bin->uuid_str[0]) {
+        if (errbuf) snprintf(errbuf, errcap, "缺少有效的客户端镜像 UUID，已拒绝操作");
+        return false;
+    }
+    if (strcasecmp(expected_bin->uuid_str, running_bin->uuid_str) != 0) {
+        if (errbuf) {
+            snprintf(errbuf, errcap,
+                     "运行中客户端镜像 UUID (%s) 与目标二进制 UUID (%s) 不一致，已安全中止",
+                     running_bin->uuid_str, expected_bin->uuid_str);
+        }
+        return false;
+    }
+    if (expected_bin->text_vmaddr != running_bin->text_vmaddr ||
+        expected_bin->text_vmsize != running_bin->text_vmsize ||
+        expected_bin->text_sect_rva != running_bin->text_sect_rva ||
+        expected_bin->text_sect_size != running_bin->text_sect_size ||
+        expected_bin->data_rva_start != running_bin->data_rva_start ||
+        expected_bin->data_rva_end != running_bin->data_rva_end) {
+        if (errbuf) snprintf(errbuf, errcap, "运行中客户端镜像段布局与目标二进制不一致，已安全中止");
+        return false;
+    }
+    return true;
+}
+
+bool cnwow_verify_proc_start_us(pid_t pid, uint64_t expected_start_us) {
+    if (pid <= 1 || expected_start_us == 0) return false;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    struct kinfo_proc kp;
+    size_t sz = sizeof(kp);
+    memset(&kp, 0, sizeof(kp));
+    if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0 || sz < sizeof(kp)) return false;
+    if (kp.kp_proc.p_pid != pid) return false;
+    uint64_t actual_us = (uint64_t)kp.kp_proc.p_starttime.tv_sec * 1000000ULL +
+                         (uint64_t)kp.kp_proc.p_starttime.tv_usec;
+    return (actual_us > 0 && actual_us == expected_start_us);
+}
+
 kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task) {
     *out_task = MACH_PORT_NULL;
     return task_for_pid(mach_task_self(), pid, out_task);
@@ -1249,9 +1294,19 @@ bool cnwow_auto_calibrate(
     memset(out, 0, sizeof(*out));
     out->cur_cvar_val = -1;
 
-    if (!bin || !bin->valid || !bin->has_override_str) {
+    if (!bin || !bin->valid || !bin->has_override_str || !bin->uuid_str[0]) {
         snprintf(out->error, sizeof(out->error), "二进制信息无效或未找到 overrideArchive 字符串");
         return false;
+    }
+    {
+        cnwow_binary_info_t live_bin;
+        char id_err[192] = {0};
+        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+            !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "无法确认运行中客户端镜像身份，已拒绝校准");
+            return false;
+        }
     }
 
     cnwow_str_ref_t refs[16];
@@ -1365,8 +1420,9 @@ static bool is_running_flag(const volatile sig_atomic_t *flag) {
     return !flag || __atomic_load_n(flag, __ATOMIC_RELAXED) != 0;
 }
 
-bool cnwow_pin_uncensor_ex(
+bool cnwow_pin_uncensor_inst_ex(
     pid_t pid,
+    uint64_t expected_start_us,
     const cnwow_binary_info_t *bin,
     uint64_t rva,
     uint64_t cvar_ptr_rva,
@@ -1383,9 +1439,9 @@ bool cnwow_pin_uncensor_ex(
     /* Elevate this worker thread to P-core interactive QoS so launchd daemon throttling never stalls us */
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    /* Hard safety guardrail: NEVER write outside __DATA */
-    if (!bin || !bin->valid) {
-        snprintf(report->error, sizeof(report->error), "无效的二进制段信息，拒绝写入");
+    /* Hard safety guardrail: NEVER write outside __DATA or without a valid image UUID */
+    if (!bin || !bin->valid || !bin->uuid_str[0]) {
+        snprintf(report->error, sizeof(report->error), "无效的二进制段或 UUID 信息，拒绝写入");
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
@@ -1398,6 +1454,11 @@ bool cnwow_pin_uncensor_ex(
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        snprintf(report->error, sizeof(report->error), "目标进程实例已退出或 PID 已复用，已中止操作");
+        if (on_phase1) on_phase1(report, cb_ctx);
+        return false;
+    }
 
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = cnwow_attach_task(pid, &task);
@@ -1405,6 +1466,12 @@ bool cnwow_pin_uncensor_ex(
         report->last_kr = kr;
         snprintf(report->error, sizeof(report->error),
                  "task_for_pid(%d) 失败: %s (kr=%d)", pid, mach_error_string(kr), kr);
+        if (on_phase1) on_phase1(report, cb_ctx);
+        return false;
+    }
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        snprintf(report->error, sizeof(report->error), "目标进程实例已退出或 PID 已复用，已中止操作");
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
@@ -1422,6 +1489,20 @@ bool cnwow_pin_uncensor_ex(
         snprintf(report->error, sizeof(report->error), "等待 5 秒仍未获取到进程 %d 的 __TEXT 基址", pid);
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
+    }
+
+    /* Confirm running in-memory Mach-O UUID & segment bounds match bin BEFORE any read/write/remap */
+    {
+        cnwow_binary_info_t live_bin;
+        char id_err[192] = {0};
+        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+            !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+            mach_port_deallocate(mach_task_self(), task);
+            snprintf(report->error, sizeof(report->error), "%s",
+                     id_err[0] ? id_err : "无法确认运行中客户端镜像身份，已安全中止写入");
+            if (on_phase1) on_phase1(report, cb_ctx);
+            return false;
+        }
     }
 
     uint64_t target_addr = base + rva;
@@ -1666,6 +1747,24 @@ bool cnwow_pin_uncensor_ex(
     }
     mach_port_deallocate(mach_task_self(), task);
     return report->ok;
+}
+
+bool cnwow_pin_uncensor_ex(
+    pid_t pid,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    uint32_t duration_ms,
+    uint32_t guard_total_ms,
+    const volatile sig_atomic_t *running_flag,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *report
+) {
+    return cnwow_pin_uncensor_inst_ex(
+        pid, 0, bin, rva, cvar_ptr_rva, duration_ms, guard_total_ms,
+        running_flag, on_phase1, cb_ctx, report
+    );
 }
 
 bool cnwow_pin_uncensor(
@@ -2267,11 +2366,21 @@ static int run_retail_slices(
     return total;
 }
 
-int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats) {
+int cnwow_patch_retail_locale_ex(
+    pid_t pid,
+    uint64_t expected_start_us,
+    int target_expansion,
+    cnwow_retail_scan_t *out_stats
+) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION) return 0;
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) return 0;
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        return 0;
+    }
 
     int cap = 512, ns = 0;
     retail_slice_t *slices = (retail_slice_t *)malloc(sizeof(retail_slice_t) * (size_t)cap);
@@ -2310,13 +2419,18 @@ int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan
     return total;
 }
 
+int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats) {
+    return cnwow_patch_retail_locale_ex(pid, 0, target_expansion, out_stats);
+}
+
 typedef struct {
     uint64_t lo;
     uint64_t hi;
 } retail_window_t;
 
-int cnwow_patch_retail_locale_near(
+int cnwow_patch_retail_locale_near_ex(
     pid_t pid,
+    uint64_t expected_start_us,
     int target_expansion,
     const uint64_t *centers,
     int center_count,
@@ -2326,6 +2440,7 @@ int cnwow_patch_retail_locale_near(
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION) return 0;
     if (!centers || center_count <= 0 || radius == 0) return 0;
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) return 0;
 
     retail_window_t wins[CNWOW_RETAIL_MAX_RAW_ADDRS];
     int nw = 0;
@@ -2360,6 +2475,10 @@ int cnwow_patch_retail_locale_near(
 
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        return 0;
+    }
 
     int cap = 64, ns = 0;
     retail_slice_t *slices = (retail_slice_t *)malloc(sizeof(retail_slice_t) * (size_t)cap);
@@ -2400,4 +2519,15 @@ int cnwow_patch_retail_locale_near(
     free(slices);
     mach_port_deallocate(mach_task_self(), task);
     return total;
+}
+
+int cnwow_patch_retail_locale_near(
+    pid_t pid,
+    int target_expansion,
+    const uint64_t *centers,
+    int center_count,
+    uint64_t radius,
+    cnwow_retail_scan_t *out_stats
+) {
+    return cnwow_patch_retail_locale_near_ex(pid, 0, target_expansion, centers, center_count, radius, out_stats);
 }

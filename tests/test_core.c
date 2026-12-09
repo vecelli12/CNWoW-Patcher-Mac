@@ -1165,6 +1165,58 @@ int main(int argc, char **argv) {
                         }
                         munmap(pages, psz * 2);
                     }
+
+                    /* 5g (R6 P1 #2 & P2 #5): Running Mach-O UUID mismatch & stale start_time_us MUST abort BEFORE any write! */
+                    {
+                        cnwow_binary_info_t wrong_uuid_bin = self_bin;
+                        snprintf(wrong_uuid_bin.uuid_str, sizeof(wrong_uuid_bin.uuid_str),
+                                 "00112233-4455-6677-8899-AABBCCDDEEFF");
+                        atomic_store(&g_fake_default_byte, 1);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        running = 1;
+                        bool ok_mismatch = cnwow_pin_uncensor_ex(
+                            getpid(), &wrong_uuid_bin, def_rva, slot_rva,
+                            400, 0, &running, NULL, NULL, &rep
+                        );
+                        if (ok_mismatch || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1) {
+                            printf("  FAIL Test 5g UUID mismatch must not write (ok=%d writes=%llu byte=%u)!\n",
+                                   ok_mismatch, (unsigned long long)rep.writes_ok,
+                                   (unsigned)atomic_load(&g_fake_default_byte));
+                            fails++;
+                        }
+
+                        cnwow_binary_info_t wrong_full = self_bin;
+                        wrong_full.has_override_str = true;
+                        wrong_full.override_str_rva = wrong_full.text_sect_rva;
+                        snprintf(wrong_full.uuid_str, sizeof(wrong_full.uuid_str),
+                                 "00112233-4455-6677-8899-AABBCCDDEEFF");
+                        cnwow_calibration_t cal_mm;
+                        if (cnwow_auto_calibrate(mach_task_self(), self_base, &wrong_full, &cal_mm) || cal_mm.found) {
+                            printf("  FAIL Test 5g auto_calibrate must reject mismatched running UUID!\n");
+                            fails++;
+                        }
+
+                        /* Stale start_time_us on valid UUID MUST also abort before writing */
+                        bool ok_stale = cnwow_pin_uncensor_inst_ex(
+                            getpid(), 1ULL, &self_bin, def_rva, slot_rva,
+                            400, 0, &running, NULL, NULL, &rep
+                        );
+                        if (ok_stale || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1) {
+                            printf("  FAIL Test 5g stale start_time_us must not write!\n");
+                            fails++;
+                        }
+
+                        cnwow_retail_scan_t rstats_stale;
+                        int rp_stale = cnwow_patch_retail_locale_ex(getpid(), 1ULL, 11, &rstats_stale);
+                        uint64_t dummy_center = self_base;
+                        int rpn_stale = cnwow_patch_retail_locale_near_ex(getpid(), 1ULL, 11, &dummy_center, 1, 0x10000ULL, &rstats_stale);
+                        if (rp_stale != 0 || rpn_stale != 0 || rstats_stale.patched != 0) {
+                            printf("  FAIL Test 5g stale start_time_us retail patch must not scan/write!\n");
+                            fails++;
+                        }
+                        printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0)\n",
+                               (unsigned long long)rep.writes_ok, (unsigned long long)rstats_stale.patched);
+                    }
                 }
             }
         }
