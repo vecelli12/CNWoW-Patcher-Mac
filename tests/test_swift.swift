@@ -455,7 +455,16 @@ func testTransactionalUpgradeAndRollback() {
     check(rc7a != 0, "Case 7a partial-old-bin bootstrap fail must exit non-zero")
     check((try? String(contentsOfFile: dstBin)) == "ONLY_OLD_BIN", "Case 7a MUST preserve surviving old binary")
     check(!fm.fileExists(atPath: dstPlist), "Case 7a newly staged plist removed")
-    check(!fm.fileExists(atPath: maintLock) && err7a.contains("已还原原有残余后台文件"), "Case 7a lock cleaned & clear msg: \(err7a)")
+    check(!fm.fileExists(atPath: maintLock) && err7a.contains("已自动回滚并还原原有残余后台文件"), "Case 7a lock cleaned & clear msg: \(err7a)")
+    do {
+        var sess7a = DaemonLifecycleSession()
+        _ = sess7a.beginInstall(openBattleNetOnReady: false)
+        let p7a = sess7a.applyInstallCompletion(ok: false, stderr: err7a)
+        if case .rolledBack = p7a.outcome { } else {
+            check(false, "Case 7a clean restore of partial old files MUST classify as .rolledBack, got \(p7a.outcome)")
+        }
+        check(!p7a.shouldReconnectOnly, "Case 7a pre-incomplete state does not reconnect")
+    }
 
     // Case 7a-fail: Only old binary exists, bootstrap fails AND restoring old binary fails -> honest error!
     try! "ONLY_OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
@@ -539,6 +548,7 @@ func testTransactionalUpgradeAndRollback() {
         let failRmNewFlag   = "\(root)/fail_rm_new"
         let failRmBakFlag   = "\(root)/fail_rm_bak"
         let failRmLockFlag  = "\(root)/fail_rm_lock"
+        let failOldFlag     = "\(root)/fail_old_bootstrap"
 
         writeExec("../crit_mock_bin/mv", """
         #!/bin/sh
@@ -598,6 +608,9 @@ func testTransactionalUpgradeAndRollback() {
             plist="$3"
             echo "bootstrap:$plist" >> "\(bootstrapLog)"
             if [ -f "\(failNewFlag)" ] && grep -q "NEW_PLIST" "$plist"; then
+              exit 1
+            fi
+            if [ -f "\(failOldFlag)" ] && grep -q "OLD_PLIST" "$plist"; then
               exit 1
             fi
             cat "$plist" > "\(stateFile)"
@@ -729,7 +742,22 @@ func testTransactionalUpgradeAndRollback() {
         check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" && (try? String(contentsOfFile: dstPlist)) == oldPlistContent,
               "Case 7g files restored")
         check(!fm.fileExists(atPath: stateFile), "Case 7g MUST NOT start service that was not running initially")
-        check(err7g.contains("原服务未运行") && !fm.fileExists(atPath: maintLock), "Case 7g msg & lock: \(err7g)")
+        check(err7g.contains("已自动回滚并还原原有后台文件") && err7g.contains("原服务在操作前未运行") && !fm.fileExists(atPath: maintLock),
+              "Case 7g msg & lock: \(err7g)")
+        do {
+            var sess7g = DaemonLifecycleSession()
+            _ = sess7g.beginInstall(openBattleNetOnReady: true)
+            let p7g = sess7g.applyInstallCompletion(ok: false, stderr: err7g)
+            if case .rolledBack(let m) = p7g.outcome {
+                check(m.contains("原服务在操作前未运行"), "Case 7g caller preserves pre-stopped message")
+            } else {
+                check(false, "Case 7g clean restore of pre-stopped state MUST classify as .rolledBack (NOT incompleteRecovery), got \(p7g.outcome)")
+            }
+            check(!p7g.shouldVerifyHandshake && !p7g.shouldReconnectOnly && !sess7g.pendingOpenBattleNet,
+                  "Case 7g caller cancels Battle.net and does not report incomplete recovery")
+            check(p7g.logs.contains(where: { $0.contains("已回滚") && !$0.contains("恢复不完整") }),
+                  "Case 7g caller log text clearly states rolledBack, not incompleteRecovery: \(p7g.logs)")
+        }
 
         // Case 7h: Fresh install (no old files) interrupted after 1st mv -> cleans newly placed helper & lock
         try? fm.removeItem(atPath: dstBin)
@@ -1012,6 +1040,90 @@ func testTransactionalUpgradeAndRollback() {
             }
         }
         try? fm.removeItem(atPath: maintLock)
+
+        // Case 7m (negative test): Old service WAS running, files restored OK, but restarting old service FAILS -> .incompleteRecovery!
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failNewFlag, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failOldFlag, atomically: true, encoding: .utf8)
+        let (rc7m, err7m) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failNewFlag)
+        try? fm.removeItem(atPath: failOldFlag)
+        check(rc7m != 0 && (try? String(contentsOfFile: dstBin)) == "OLD_BIN" && !fm.fileExists(atPath: stateFile),
+              "Case 7m files restored but old service failed to restart (err=\(err7m))")
+        check(err7m.contains("已还原旧版文件但未能自动拉起旧服务") && !fm.fileExists(atPath: maintLock),
+              "Case 7m explicit restart-failed message & lock released: \(err7m)")
+        do {
+            var sess7m = DaemonLifecycleSession()
+            _ = sess7m.beginInstall(openBattleNetOnReady: true)
+            let p7m = sess7m.applyInstallCompletion(ok: false, stderr: err7m)
+            if case .incompleteRecovery(let m) = p7m.outcome {
+                check(m.contains("未能自动拉起旧服务"), "Case 7m caller preserves restart-failed detail")
+            } else {
+                check(false, "Case 7m failed restart of previously running service MUST classify as .incompleteRecovery, got \(p7m.outcome)")
+            }
+            check(!p7m.shouldVerifyHandshake && !sess7m.pendingOpenBattleNet, "Case 7m cancels Battle.net")
+        }
+
+        // Case 7p: Verify-window repeated-click protection (after deploy, before READY):
+        // main button & menu MUST share busy state, reject duplicate install/uninstall, preserve pendingOpenBattleNet,
+        // and re-enable cleanly after READY (match or mismatch) or timeout!
+        do {
+            var sess7p = DaemonLifecycleSession()
+            var startedOps = 0
+            if sess7p.beginInstall(openBattleNetOnReady: true) { startedOps += 1 }
+            let plan7p = sess7p.applyInstallCompletion(ok: true, stderr: "")
+            check(startedOps == 1 && plan7p.shouldVerifyHandshake && sess7p.pendingDaemonVerify && sess7p.pendingOpenBattleNet,
+                  "Case 7p entered verify window with pending Battle.net")
+            check(sess7p.isMaintenanceBusy, "Case 7p isMaintenanceBusy is true during verify window")
+
+            let ctlBusy = sess7p.controlsState(installed: true)
+            check(ctlBusy.primaryAction == .busy && !ctlBusy.buttonEnabled && ctlBusy.buttonTitle == "握手校验中…" &&
+                  !ctlBusy.menuDaemonEnabled && ctlBusy.menuDaemonTitle == "后台服务握手校验中…" &&
+                  ctlBusy.menuUninstallHidden && !ctlBusy.menuUninstallEnabled,
+                  "Case 7p main button & menu unified as disabled .busy during verify window")
+
+            // Repeated clicks on main button & menu (install or uninstall) MUST all be rejected!
+            for _ in 0..<3 {
+                if sess7p.beginInstall(openBattleNetOnReady: false) { startedOps += 1 }
+                if sess7p.beginUninstall() { startedOps += 1 }
+            }
+            check(startedOps == 1, "Case 7p repeated clicks during verify window MUST start only 1 maintenance (got \(startedOps))")
+            check(sess7p.pendingDaemonVerify && sess7p.pendingOpenBattleNet && sess7p.daemonVerifyGen == plan7p.verifyGen,
+                  "Case 7p rejected clicks MUST NOT clobber pendingDaemonVerify or pendingOpenBattleNet")
+
+            // Path A: Matching READY completes verify, triggers Battle.net & unlocks controls to .uninstall
+            var readyOk = HelperState(); readyOk.phase = .ready; readyOk.daemonMode = true
+            readyOk.helperVersion = kExpectedHelperVer; readyOk.sipOK = true
+            let rpA = sess7p.applyReadyState(readyOk)
+            check(!sess7p.isMaintenanceBusy && rpA.shouldOpenBattleNet, "Case 7p Path A READY unlocks & opens Battle.net")
+            let ctlA = sess7p.controlsState(installed: true)
+            check(ctlA.primaryAction == .uninstall && ctlA.buttonEnabled && ctlA.menuDaemonEnabled,
+                  "Case 7p Path A controls restored to enabled .uninstall")
+
+            // Path B: Version-mismatch READY unlocks controls to .update & does NOT open Battle.net
+            var sess7pB = DaemonLifecycleSession()
+            _ = sess7pB.beginInstall(openBattleNetOnReady: true)
+            _ = sess7pB.applyInstallCompletion(ok: true, stderr: "")
+            check(sess7pB.controlsState(installed: true).primaryAction == .busy, "Case 7p Path B busy before READY")
+            var readyOld = readyOk; readyOld.helperVersion = "2.3.0"
+            let rpB = sess7pB.applyReadyState(readyOld)
+            check(!sess7pB.isMaintenanceBusy && !rpB.shouldOpenBattleNet, "Case 7p Path B mismatch unlocks without Battle.net")
+            check(sess7pB.controlsState(installed: true).primaryAction == .update && sess7pB.controlsState(installed: true).buttonEnabled,
+                  "Case 7p Path B controls restored to enabled .update")
+
+            // Path C: Handshake timeout unlocks controls to .reinstall & clears pendingOpenBattleNet
+            var sess7pC = DaemonLifecycleSession()
+            _ = sess7pC.beginInstall(openBattleNetOnReady: true)
+            let pC = sess7pC.applyInstallCompletion(ok: true, stderr: "")
+            check(sess7pC.controlsState(installed: true).primaryAction == .busy, "Case 7p Path C busy before timeout")
+            let toMsgC = sess7pC.handleVerifyTimeout(expectedGen: pC.verifyGen)
+            check(toMsgC != nil && !sess7pC.isMaintenanceBusy && !sess7pC.pendingOpenBattleNet,
+                  "Case 7p Path C timeout unlocks & clears Battle.net")
+            check(sess7pC.controlsState(installed: true).primaryAction == .reinstall && sess7pC.controlsState(installed: true).buttonEnabled,
+                  "Case 7p Path C controls restored to enabled .reinstall")
+        }
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used

@@ -692,7 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func performUninstallDaemon() {
         guard daemonSession.beginUninstall() else {
-            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
             return
         }
         updateDaemonButtonTitle()
@@ -713,7 +713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func installOrUpdateDaemon(openBattleNetOnReady: Bool = false) {
         guard daemonSession.beginInstall(openBattleNetOnReady: openBattleNetOnReady) else {
-            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
             return
         }
         updateDaemonButtonTitle()
@@ -756,7 +756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         switch daemonSession.controlsState(installed: installed).primaryAction {
         case .busy:
-            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
         case .uninstall:
             performUninstallDaemon()
         case .install, .update, .reinstall:

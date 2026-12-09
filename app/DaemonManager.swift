@@ -58,8 +58,13 @@ struct DaemonLifecycleSession {
     var daemonVerifyGen: UInt64 = 0
     var daemonHandshakeTimedOut = false
 
+    /// Unified busy predicate shared by UI controls, install entry, and uninstall entry.
+    var isMaintenanceBusy: Bool {
+        daemonOpInProgress || pendingDaemonVerify
+    }
+
     mutating func beginInstall(openBattleNetOnReady: Bool) -> Bool {
-        guard !daemonOpInProgress else { return false }
+        guard !isMaintenanceBusy else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
         pendingOpenBattleNet = openBattleNetOnReady
@@ -99,7 +104,7 @@ struct DaemonLifecycleSession {
                 logs: logs,
                 shouldVerifyHandshake: false,
                 verifyGen: daemonVerifyGen,
-                shouldReconnectOnly: true
+                shouldReconnectOnly: msg.contains("已自动回滚并恢复旧版服务")
             )
         case .incompleteRecovery(let msg):
             pendingOpenBattleNet = false
@@ -142,13 +147,13 @@ struct DaemonLifecycleSession {
         }
         daemonHandshakeTimedOut = false
         var logs: [String] = []
-        if pendingDaemonVerify && st.daemonMode {
+        if pendingDaemonVerify {
             pendingDaemonVerify = false
             daemonVerifyGen &+= 1
-            if st.helperVersion == kExpectedHelperVer {
+            if st.daemonMode && st.helperVersion == kExpectedHelperVer {
                 logs.append("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
             } else {
-                let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
+                let actual = st.daemonMode ? (st.helperVersion.isEmpty ? "未知版本" : st.helperVersion) : "旧按需模式"
                 logs.append("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
             }
         }
@@ -163,7 +168,7 @@ struct DaemonLifecycleSession {
     }
 
     mutating func beginUninstall() -> Bool {
-        guard !daemonOpInProgress else { return false }
+        guard !isMaintenanceBusy else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
         pendingOpenBattleNet = false
@@ -228,12 +233,14 @@ struct DaemonLifecycleSession {
     }
 
     func controlsState(installed: Bool) -> DaemonControlsState {
-        if daemonOpInProgress {
+        if isMaintenanceBusy {
+            let btnTitle = daemonOpInProgress ? "处理中…" : "握手校验中…"
+            let menuTitle = daemonOpInProgress ? "后台服务维护进行中…" : "后台服务握手校验中…"
             return DaemonControlsState(
                 primaryAction: .busy,
-                buttonTitle: "处理中…",
+                buttonTitle: btnTitle,
                 buttonEnabled: false,
-                menuDaemonTitle: "后台服务维护进行中…",
+                menuDaemonTitle: menuTitle,
                 menuDaemonEnabled: false,
                 menuUninstallHidden: true,
                 menuUninstallEnabled: false
@@ -326,12 +333,12 @@ enum DaemonManager {
         }
         if trimmed.contains("未能完整还原")
             || trimmed.contains("未能自动拉起旧服务")
-            || trimmed.contains("未能清理")
-            || trimmed.contains("原服务未运行")
-            || trimmed.contains("原服务不完整") {
+            || trimmed.contains("未能清理") {
             return .incompleteRecovery(message: trimmed)
         }
         if trimmed.contains("已自动回滚并恢复旧版服务")
+            || trimmed.contains("已自动回滚并还原原有后台文件")
+            || trimmed.contains("已自动回滚并还原原有残余后台文件")
             || trimmed.contains("已清理未完成的安装文件") {
             return .rolledBack(message: trimmed)
         }
@@ -531,7 +538,7 @@ enum DaemonManager {
                             echo "${rb_prefix}已还原旧版文件但未能自动拉起旧服务" >&2; \
                         fi; \
                     else \
-                        echo "${rb_prefix}已还原原有后台文件（原服务未运行，请点击「重装后台服务」或卸载后重装）" >&2; \
+                        echo "${rb_prefix}已自动回滚并还原原有后台文件（原服务在操作前未运行）" >&2; \
                     fi; \
                 else \
                     echo "${rb_prefix}且旧版文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
@@ -541,7 +548,7 @@ enum DaemonManager {
                 if [ "$had_old_bin" -eq 1 ]; then mv -f "$cur_bak_bin" \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
                 if [ "$had_old_plist" -eq 1 ]; then mv -f "$cur_bak_plist" \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
                 if [ "$rb_ok" -eq 1 ]; then \
-                    echo "${rb_prefix}已还原原有残余后台文件（原服务不完整，请点击「重装后台服务」或卸载后重装）" >&2; \
+                    echo "${rb_prefix}已自动回滚并还原原有残余后台文件（原服务在操作前不完整）" >&2; \
                 else \
                     echo "${rb_prefix}且原有残余后台文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
                 fi; \
