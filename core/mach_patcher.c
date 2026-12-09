@@ -1633,26 +1633,56 @@ static bool decode_stack_canary_slot(
     return false;
 }
 
+static bool is_arm64_trap(uint32_t insn) {
+    /* Hardware trap: BRK #imm16 (0xd4200000) or UDF #imm16 (0x0000xxxx) */
+    return ((insn & 0xffe0001fu) == 0xd4200000u ||
+            (insn & 0xffff0000u) == 0x00000000u);
+}
+
+bool cnwow_insn_block_is_noreturn_trap(const uint32_t *insns, int n) {
+    if (!insns || n <= 0) return false;
+    for (int i = 0; i < n; i++) {
+        uint32_t insn = insns[i];
+        if (is_arm64_trap(insn)) {
+            return true; /* Straight-line path unconditionally terminates in BRK / UDF */
+        }
+        if (is_arm64_ret(insn) || is_arm64_indirect_br(insn)) {
+            return false;
+        }
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insn, i, &tgt, NULL)) {
+            return false; /* Reject B, B.cond, CBZ/CBNZ, TBZ/TBNZ before trap */
+        }
+        bool is_direct_bl = ((insn & 0xfc000000u) == 0x94000000u);
+        if (is_arm64_call(insn) && !is_direct_bl) {
+            return false; /* Reject indirect BLR / BLRAA */
+        }
+        if (!is_direct_bl && arm64_written_gpr_mask(insn) == 0x7fffffffu) {
+            return false; /* Fail closed on unknown / exception encodings */
+        }
+    }
+    return false;
+}
+
 /*
  * Verify Apple Clang's standard arm64 stack-protector epilogue check:
  *  - Prologue (linear before first branch/call) loaded *GOT[guard] and stored to [SP+#off] (or [X29+#off])
  *  - Epilogue immediately before bne_idx reloads the exact same slot & exact same GOT[guard], compares
  *    them with CMP (SUBS XZR, Xn, Xm), and branches via B.NE to ret_idx + 1
- *  - insns[ret_idx + 1] is a noreturn failure call/trap (BL ___stack_chk_fail / BRK / UDF)
+ *  - insns[ret_idx + 1] is EITHER a hardware trap (BRK / UDF) OR a direct BL whose target block
+ *    (`cold_target_insns`) is independently proven noreturn via cnwow_insn_block_is_noreturn_trap().
  */
 static bool is_stack_canary_epilogue_guard(
     const uint32_t *insns,
     int n,
     uint64_t callee_rva,
     int bne_idx,
-    int ret_idx
+    int ret_idx,
+    const uint32_t *cold_target_insns,
+    int cold_target_n,
+    uint64_t *out_cold_target_rva
 ) {
     if (bne_idx < 5 || ret_idx + 1 >= n) return false;
-    uint32_t cold = insns[ret_idx + 1];
-    bool cold_is_fail = ((cold & 0xfc000000u) == 0x94000000u || /* BL ___stack_chk_fail */
-                         (cold & 0xffe0001fu) == 0xd4200000u || /* BRK */
-                         (cold & 0xffff0000u) == 0x00000000u);  /* UDF */
-    if (!cold_is_fail) return false;
 
     /* insns[bne_idx - 1]: 64-bit CMP Xn, Xm (SUBS XZR, Xn, Xm, LSL #0) */
     uint32_t cmp = insns[bne_idx - 1];
@@ -1691,6 +1721,7 @@ static bool is_stack_canary_epilogue_guard(
             break;
         }
     }
+    bool prologue_matched = false;
     for (int p = 0; p + 3 < linear_end; p++) {
         int pro_got_reg = -1, pro_slot_reg = -1, pro_base = -1;
         uint64_t pro_page = 0;
@@ -1703,13 +1734,38 @@ static bool is_stack_canary_epilogue_guard(
             pro_got_off == epi_got_off &&
             pro_base == epi_base &&
             pro_off == epi_off) {
-            return true;
+            prologue_matched = true;
+            break;
         }
+    }
+    if (!prologue_matched) return false;
+
+    /* Independently prove insns[ret_idx + 1] cannot return to a second epilogue */
+    uint32_t cold = insns[ret_idx + 1];
+    if (is_arm64_trap(cold)) {
+        return true;
+    }
+    if ((cold & 0xfc000000u) == 0x94000000u) {
+        int32_t imm26 = (int32_t)(cold & 0x03ffffffu);
+        if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
+        uint64_t cold_pc = callee_rva + (uint64_t)(ret_idx + 1) * 4ULL;
+        uint64_t target_rva = cold_pc + ((uint64_t)(int64_t)imm26 << 2);
+        if (out_cold_target_rva) *out_cold_target_rva = target_rva;
+        return (cold_target_insns != NULL && cold_target_n > 0 &&
+                cnwow_insn_block_is_noreturn_trap(cold_target_insns, cold_target_n));
     }
     return false;
 }
 
-bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva) {
+bool cnwow_callee_returns_arg0_ex(
+    const uint32_t *insns,
+    int n,
+    uint64_t callee_rva,
+    const uint32_t *cold_target_insns,
+    int cold_target_n,
+    uint64_t *out_cold_target_rva
+) {
+    if (out_cold_target_rva) *out_cold_target_rva = 0;
     if (!insns || n <= 0) return false;
 
     /* 1. Locate first RET within [0 .. n) */
@@ -1728,7 +1784,7 @@ bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva
     }
 
     /* 2. Case A: Leaf passthrough — zero calls, zero writes to X0 before RET, and all branches
-     *    stay inside [0 .. ret_idx] (or verified Apple Clang stack-canary guard -> ret_idx + 1). */
+     *    stay inside [0 .. ret_idx] (or verified noreturn stack-canary guard -> ret_idx + 1). */
     bool has_call = false;
     bool writes_x0 = false;
     for (int i = 0; i < ret_idx; i++) {
@@ -1749,7 +1805,8 @@ bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva
             if (!arm64_decode_branch_target(insns[i], i, &target, &is_bne)) continue;
             if (target >= 0 && target <= (int64_t)ret_idx) continue;
             if (is_bne && target == (int64_t)ret_idx + 1 &&
-                is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx)) {
+                is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx,
+                                               cold_target_insns, cold_target_n, out_cold_target_rva)) {
                 continue;
             }
             all_branches_ok = false;
@@ -1817,7 +1874,7 @@ bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva
 
     /* 6. Verify every branch in [0 .. ret_idx) lies inside (save_idx .. mov_x0_idx) and targets
      *    strictly inside (save_idx .. mov_x0_idx], so save_idx runs once and mov_x0_idx cannot
-     *    be bypassed — with the single verified exception of the stack-canary abort guard. */
+     *    be bypassed — with the single verified exception of a proven-noreturn stack-canary guard. */
     for (int i = 0; i < ret_idx; i++) {
         int64_t target = 0;
         bool is_bne = false;
@@ -1825,13 +1882,18 @@ bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva
         if (i <= save_idx || i >= mov_x0_idx) return false;
         if (target > (int64_t)save_idx && target <= (int64_t)mov_x0_idx) continue;
         if (i == mov_x0_idx - 1 && is_bne && target == (int64_t)ret_idx + 1 &&
-            is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx)) {
+            is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx,
+                                           cold_target_insns, cold_target_n, out_cold_target_rva)) {
             continue;
         }
         return false;
     }
 
     return true;
+}
+
+bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva) {
+    return cnwow_callee_returns_arg0_ex(insns, n, callee_rva, NULL, 0, NULL);
 }
 
 static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
@@ -1844,11 +1906,13 @@ static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
 
 /*
  * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
- * tracks live register provenance of proven `this` (X0 & callee-saved copies), primary `defaultVal` (W2),
- * and alternate ABI arguments (W1, W3..W7) across every ARM64 instruction (failing closed on unknown
- * opcodes). Post-BL X0 is NEVER trusted unless `first_bl_returns_this` has been independently proven via
- * cnwow_callee_returns_arg0() on the exact first direct BL invoked with proven X0 == this.
- * Stops at RET / unconditional B / indirect BR and rejects ambiguous multi-offset stores (returns 0).
+ * requires a complete, strictly straight-line basic block ending at RET or unconditional tail B
+ * (any conditional branch B.cond/CBZ/CBNZ/TBZ/TBNZ, indirect BR, or missing terminator fails closed
+ * and returns 0, guaranteeing a single unambiguous path for every register). Tracks live register
+ * provenance of proven `this` (X0 & callee-saved copies), primary `defaultVal` (W2), and alternate
+ * ABI arguments (W1, W3..W7) across every ARM64 instruction (failing closed on unknown opcodes).
+ * Post-BL X0 is NEVER trusted unless `first_bl_returns_this` has been independently proven via
+ * cnwow_callee_returns_arg0_ex() on the exact first direct BL invoked with proven X0 == this.
  */
 uint32_t cnwow_ctor_find_default_field_ex(
     const uint32_t *insns,
@@ -1864,18 +1928,26 @@ uint32_t cnwow_ctor_find_default_field_ex(
     uint32_t arg_regs  = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
 
     bool first_call_seen = false;
+    bool saw_term        = false;
 
     uint32_t def_off = 0, arg_off = 0;
     bool def_ambig   = false, arg_ambig = false;
 
     for (int i = 0; i < n; i++) {
         uint32_t insn = insns[i];
-        if (is_arm64_ret(insn)) {
+        if (is_arm64_ret(insn) || (insn & 0xfc000000u) == 0x14000000u) {
+            /* Clean end of strictly straight-line constructor block (RET or unconditional tail B) */
+            saw_term = true;
             break;
         }
-        /* Unconditional B or indirect BR ends linear fall-through */
-        if ((insn & 0xfc000000u) == 0x14000000u || is_arm64_indirect_br(insn)) {
-            break;
+        /* Reject any indirect jump BR or conditional branch (B.cond / CBZ / CBNZ / TBZ / TBNZ):
+         * multi-path caller control flow can bypass register restores/clobbers and is not accepted. */
+        if (is_arm64_indirect_br(insn) ||
+            (insn & 0xff000010u) == 0x54000000u ||
+            (insn & 0x7e000000u) == 0x34000000u ||
+            (insn & 0x7e000000u) == 0x36000000u) {
+            if (out_first_bl_idx) *out_first_bl_idx = -1;
+            return 0;
         }
 
         /* STRB Wt, [Xn, #imm12] (unsigned offset) */
@@ -1934,7 +2006,7 @@ uint32_t cnwow_ctor_find_default_field_ex(
 
         /* BL / BLR: caller-saved X0..X18 clobbered; callee-saved X19..X28 preserved.
          * Only the first direct BL invoked with proven X0 == this may preserve X0, and ONLY when
-         * the caller has independently proven via cnwow_callee_returns_arg0() that callee returns arg0. */
+         * the caller has independently proven via cnwow_callee_returns_arg0_ex() that callee returns arg0. */
         if (is_arm64_call(insn)) {
             bool is_direct_bl = ((insn & 0xfc000000u) == 0x94000000u);
             bool preserve_x0 = false;
@@ -1959,10 +2031,33 @@ uint32_t cnwow_ctor_find_default_field_ex(
         arg_regs  &= ~wmask;
     }
 
+    if (!saw_term) {
+        if (out_first_bl_idx) *out_first_bl_idx = -1;
+        return 0;
+    }
     if (def_ambig) return 0;
     if (def_off != 0) return def_off;
     if (arg_ambig) return 0;
     return arg_off;
+}
+
+uint32_t cnwow_ctor_find_default_field_with_callee_ex(
+    const uint32_t *ctor_insns,
+    int ctor_n,
+    const uint32_t *callee_insns,
+    int callee_n,
+    uint64_t callee_rva,
+    const uint32_t *cold_target_insns,
+    int cold_target_n
+) {
+    int first_bl_idx = -1;
+    uint32_t direct_off = cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, false, &first_bl_idx);
+    if (first_bl_idx >= 0 && callee_insns && callee_n > 0 &&
+        cnwow_callee_returns_arg0_ex(callee_insns, callee_n, callee_rva,
+                                     cold_target_insns, cold_target_n, NULL)) {
+        return cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, true, NULL);
+    }
+    return direct_off;
 }
 
 uint32_t cnwow_ctor_find_default_field_with_callee(
@@ -1972,13 +2067,9 @@ uint32_t cnwow_ctor_find_default_field_with_callee(
     int callee_n,
     uint64_t callee_rva
 ) {
-    int first_bl_idx = -1;
-    uint32_t direct_off = cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, false, &first_bl_idx);
-    if (first_bl_idx >= 0 && callee_insns && callee_n > 0 &&
-        cnwow_callee_returns_arg0(callee_insns, callee_n, callee_rva)) {
-        return cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, true, NULL);
-    }
-    return direct_off;
+    return cnwow_ctor_find_default_field_with_callee_ex(
+        ctor_insns, ctor_n, callee_insns, callee_n, callee_rva, NULL, 0
+    );
 }
 
 uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
@@ -2098,11 +2189,12 @@ bool cnwow_auto_calibrate(
         last_ctor_rva = ctor_rva;
         last_callee_rva = 0;
 
-        /* 4. Read first up to 32 instructions of ctor, and if it makes a direct first BL with
-         *    proven X0 == this, read up to 512 instructions of that callee to verify object identity. */
+        /* 4. Read up to 64 instructions of ctor; if it makes a direct first BL with proven X0 == this,
+         *    read up to 512 instructions of that callee (and up to 32 instructions of any stack-canary
+         *    cold BL target) to independently verify object identity & noreturn termination. */
         uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
-        int ctor_n = (ctor_avail > 32ULL) ? 32 : (int)ctor_avail;
-        uint32_t ctor_insns[32];
+        int ctor_n = (ctor_avail > 64ULL) ? 64 : (int)ctor_avail;
+        uint32_t ctor_insns[64];
         if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
             !cnwow_vm_read(task, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
             continue;
@@ -2124,9 +2216,27 @@ bool cnwow_auto_calibrate(
                 uint32_t callee_insns[512];
                 if (callee_n > 0 &&
                     cnwow_vm_read(task, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
-                    field_off = cnwow_ctor_find_default_field_with_callee(
-                        ctor_insns, ctor_n, callee_insns, callee_n, callee_rva
-                    );
+                    uint64_t cold_target_rva = 0;
+                    if (cnwow_callee_returns_arg0_ex(callee_insns, callee_n, callee_rva,
+                                                     NULL, 0, &cold_target_rva)) {
+                        field_off = cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, true, NULL);
+                    } else if (cold_target_rva != 0 &&
+                               cold_target_rva >= bin->text_sect_rva &&
+                               cold_target_rva < text_end &&
+                               (cold_target_rva & 3ULL) == 0 &&
+                               UINT64_MAX - base >= cold_target_rva) {
+                        uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
+                        int cold_n = (cold_avail > 32ULL) ? 32 : (int)cold_avail;
+                        uint32_t cold_insns[32];
+                        if (cold_n > 0 &&
+                            cnwow_vm_read(task, base + cold_target_rva, cold_insns,
+                                          (size_t)cold_n * sizeof(uint32_t))) {
+                            field_off = cnwow_ctor_find_default_field_with_callee_ex(
+                                ctor_insns, ctor_n, callee_insns, callee_n, callee_rva,
+                                cold_insns, cold_n
+                            );
+                        }
+                    }
                 }
             }
         }

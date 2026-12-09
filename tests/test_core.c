@@ -1408,21 +1408,33 @@ int main(int argc, char **argv) {
             0x94c7a000u /* cold BL ___stack_chk_fail at ret_idx + 1 */
         };
 
+        /* Real WoW Retail custom ___stack_chk_fail @0x4000..0x4024: straight-line setup + BL + BRK #1 */
+        static const uint32_t k_wow_noreturn_trap[] = {
+            0xa9bf7bfdu, 0x910003fdu, 0xd0019703u, 0x911cfc63u,
+            0x528010c0u, 0x72b0a200u, 0xd2800001u, 0x52800002u,
+            0x94b5672cu, 0xd4200020u /* BRK #1 */
+        };
+        int n_trap      = (int)(sizeof(k_wow_noreturn_trap) / sizeof(k_wow_noreturn_trap[0]));
         int n_ret_ctor  = (int)(sizeof(k_retail_ctor) / sizeof(k_retail_ctor[0]));
         int n_ret_base  = (int)(sizeof(k_retail_base) / sizeof(k_retail_base[0]));
         int n_for_ctor  = (int)(sizeof(k_forever_ctor) / sizeof(k_forever_ctor[0]));
         int n_for_base  = (int)(sizeof(k_forever_base) / sizeof(k_forever_base[0]));
 
-        /* Without callee proof, post-BL X0 MUST return 0 even with ADRP+ADD+STR [X0,#0]! */
+        /* Without callee proof OR without noreturn proof for cold BL target, post-BL X0 MUST fail closed (0/false)! */
         uint32_t r6h_no_callee = cnwow_ctor_find_default_field(k_retail_ctor, n_ret_ctor);
-        bool r6h_ret_callee    = cnwow_callee_returns_arg0(k_retail_base, n_ret_base, 0xB6874ULL);
-        bool r6h_for_callee    = cnwow_callee_returns_arg0(k_forever_base, n_for_base, 0xB5AE4ULL);
-        uint32_t r6h_retail    = cnwow_ctor_find_default_field_with_callee(k_retail_ctor, n_ret_ctor,
-                                                                           k_retail_base, n_ret_base, 0xB6874ULL);
-        uint32_t r6h_forever   = cnwow_ctor_find_default_field_with_callee(k_forever_ctor, n_for_ctor,
-                                                                           k_forever_base, n_for_base, 0xB5AE4ULL);
+        uint64_t cold_rva_ret = 0, cold_rva_for = 0;
+        bool r6h_ret_no_cold   = cnwow_callee_returns_arg0_ex(k_retail_base, n_ret_base, 0xB6874ULL, NULL, 0, &cold_rva_ret);
+        bool r6h_for_no_cold   = cnwow_callee_returns_arg0_ex(k_forever_base, n_for_base, 0xB5AE4ULL, NULL, 0, &cold_rva_for);
+        bool r6h_ret_callee    = cnwow_callee_returns_arg0_ex(k_retail_base, n_ret_base, 0xB6874ULL,
+                                                              k_wow_noreturn_trap, n_trap, NULL);
+        bool r6h_for_callee    = cnwow_callee_returns_arg0_ex(k_forever_base, n_for_base, 0xB5AE4ULL,
+                                                              k_wow_noreturn_trap, n_trap, NULL);
+        uint32_t r6h_retail    = cnwow_ctor_find_default_field_with_callee_ex(
+            k_retail_ctor, n_ret_ctor, k_retail_base, n_ret_base, 0xB6874ULL, k_wow_noreturn_trap, n_trap);
+        uint32_t r6h_forever   = cnwow_ctor_find_default_field_with_callee_ex(
+            k_forever_ctor, n_for_ctor, k_forever_base, n_for_base, 0xB5AE4ULL, k_wow_noreturn_trap, n_trap);
 
-        /* Adversarial counterexample: ordinary helper returns ANOTHER object in X0, and caller writes
+        /* Adversarial counterexample A (prior round): ordinary helper returns ANOTHER object in X0, and caller writes
          * BOTH a static table pointer (`ADRP+ADD -> STR [X0,#0]`) AND bool field (`STRB W19, [X0,#0x40]`). */
         uint32_t t6i_helper_other_obj[] = {
             0xf9401000u, /* LDR X0, [X0, #0x20] — returns a different object! */
@@ -1452,19 +1464,55 @@ int main(int argc, char **argv) {
             0x39032293u, /* STRB W19, [X20, #0xC8] (real `this`) */
             0xd65f03c0u  /* RET */
         };
+        /* Adversarial counterexample B (caller branch): conditional branch skips restoring X0 = X20,
+         * passing another object X8 on one path into a true return-arg0 callee! MUST return 0. */
+        uint32_t t6i_caller_branch_skip[] = {
+            0xaa0203f3u, /* MOV X19, X2 */
+            0xaa0003f4u, /* MOV X20, X0 */
+            0xaa0803e0u, /* MOV X0, X8 (another object on branch-taken path!) */
+            0x34000041u, /* CBZ W1, +2 (skips MOV X0, X20 -> BL receives X8!) */
+            0xaa1403e0u, /* MOV X0, X20 */
+            0x94000010u, /* BL identity (returns arg0) */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0xd65f03c0u  /* RET */
+        };
+        uint32_t t6i_caller_bcond[]   = { 0x54000040u, 0x39032002u, 0xd65f03c0u }; /* B.EQ +2; STRB; RET */
+        uint32_t t6i_caller_tbz[]     = { 0x36000041u, 0x39032002u, 0xd65f03c0u }; /* TBZ W1,#0,+2; STRB; RET */
+        uint32_t t6i_caller_noterm[]  = { 0x39032002u, 0xd503201fu };              /* missing RET/B terminator */
+        uint32_t cal_leaf_ok[]        = { 0xf9000401u, 0xd65f03c0u };              /* STR X1,[X0,#8]; RET */
+
         uint32_t r6i_vtable_other_rej =
             cnwow_ctor_find_default_field(t6i_caller_vtable_other, 8) |
             cnwow_ctor_find_default_field_with_callee(t6i_caller_vtable_other, 8, t6i_helper_other_obj, 2, 0x10000ULL) |
-            cnwow_ctor_find_default_field_with_callee(t6i_caller_vtable_other, 8, t6i_helper_alloc, 3, 0x10000ULL);
+            cnwow_ctor_find_default_field_with_callee(t6i_caller_vtable_other, 8, t6i_helper_alloc, 3, 0x10000ULL) |
+            cnwow_ctor_find_default_field_with_callee(t6i_caller_branch_skip, 8, cal_leaf_ok, 2, 0x10000ULL) |
+            cnwow_ctor_find_default_field(t6i_caller_bcond, 3) |
+            cnwow_ctor_find_default_field(t6i_caller_tbz, 3) |
+            cnwow_ctor_find_default_field(t6i_caller_noterm, 2);
         /* When callee returns another object, caller's certain `this` (X20 -> 0xC8) still succeeds cleanly */
         uint32_t r6i_other_then_this = cnwow_ctor_find_default_field_with_callee(
             t6i_caller_other_and_this, 9, t6i_helper_other_obj, 2, 0x10000ULL);
         /* When callee DOES return `this`, two distinct stores (+0x40 on X0 and +0xC8 on X20) are ambiguous -> 0! */
-        uint32_t r6i_ambig_with_base = cnwow_ctor_find_default_field_with_callee(
-            t6i_caller_other_and_this, 9, k_retail_base, n_ret_base, 0xB6874ULL);
+        uint32_t r6i_ambig_with_base = cnwow_ctor_find_default_field_with_callee_ex(
+            t6i_caller_other_and_this, 9, k_retail_base, n_ret_base, 0xB6874ULL, k_wow_noreturn_trap, n_trap);
 
-        /* Exhaustive cnwow_callee_returns_arg0 positive & negative proofs */
-        uint32_t cal_leaf_ok[]      = { 0xf9000401u, 0xd65f03c0u }; /* STR X1,[X0,#8]; RET */
+        /* Adversarial counterexample C (cold BL returns to 2nd RET): real Base::Base layout with a RETURNING
+         * cold BL target (and a 2nd RET right after the cold BL) MUST be rejected! */
+        uint32_t cal_cold_ret_helper[] = { 0xf9401000u, 0xd65f03c0u }; /* returns another object! */
+        uint32_t cal_cold_branch_trap[] = { 0x34000040u, 0xd4200020u, 0xd65f03c0u }; /* CBZ skips BRK -> RET */
+        uint32_t cal_cold_no_trap[] = { 0xd503201fu, 0xd503201fu }; /* no BRK/UDF reached */
+        uint32_t cal_cold_blr_trap[] = { 0xd63f0100u, 0xd4200020u }; /* indirect BLR before trap */
+        uint32_t cal_base_with_ret2[sizeof(k_retail_base) / sizeof(k_retail_base[0]) + 1];
+        memcpy(cal_base_with_ret2, k_retail_base, sizeof(k_retail_base));
+        cal_base_with_ret2[n_ret_base] = 0xd65f03c0u; /* 2nd RET immediately after cold BL */
+        uint32_t r6i_cold_ret_rej =
+            cnwow_ctor_find_default_field_with_callee_ex(
+                k_retail_ctor, n_ret_ctor, cal_base_with_ret2, n_ret_base + 1, 0xB6874ULL,
+                cal_cold_ret_helper, 2) |
+            cnwow_ctor_find_default_field_with_callee(
+                k_retail_ctor, n_ret_ctor, cal_base_with_ret2, n_ret_base + 1, 0xB6874ULL);
+
+        /* Exhaustive cnwow_callee_returns_arg0 + cnwow_insn_block_is_noreturn_trap proofs */
         uint32_t cal_cas_ro_ok[]    = { 0xaa0003f3u, 0xc8a8fd33u, 0xaa1303e0u, 0xd65f03c0u }; /* MOV X19,X0; CASAL X8,X19,[X9]; MOV X0,X19; RET */
         uint32_t cal_cas_clob[]     = { 0xaa0003f3u, 0xc8b3fd28u, 0xaa1303e0u, 0xd65f03c0u }; /* CASAL X19,X8,[X9] clobbers X19! */
         uint32_t cal_ldadd_clob[]   = { 0xaa0003f3u, 0xf8280133u, 0xaa1303e0u, 0xd65f03c0u }; /* LDADD X8,X19,[X9] clobbers X19! */
@@ -1479,14 +1527,21 @@ int main(int argc, char **argv) {
         uint32_t cal_br_indirect[]  = { 0xaa0003f3u, 0xd61f0100u, 0xaa1303e0u, 0xd65f03c0u }; /* BR X8 */
         uint32_t cal_clob_post[]    = { 0xaa0003f3u, 0xaa1303e0u, 0xaa0103e0u, 0xd65f03c0u }; /* MOV X0,X19; MOV X0,X1; RET */
         uint32_t cal_unknown_op[]   = { 0xaa0003f3u, 0x00000000u, 0xaa1303e0u, 0xd65f03c0u }; /* UDF in body -> fail closed */
-        /* Real Retail Base::Base with cold stub replaced by `MOV X0, X1` MUST fail stack-canary check! */
+        /* Real Retail Base::Base with cold stub replaced by direct BRK #1 passes without cold_target_insns,
+         * while replacing with `MOV X0, X1` MUST fail! */
+        uint32_t cal_direct_brk[sizeof(k_retail_base) / sizeof(k_retail_base[0])];
+        memcpy(cal_direct_brk, k_retail_base, sizeof(cal_direct_brk));
+        cal_direct_brk[n_ret_base - 1] = 0xd4200020u; /* direct BRK #1 */
         uint32_t cal_bad_cold[sizeof(k_retail_base) / sizeof(k_retail_base[0])];
         memcpy(cal_bad_cold, k_retail_base, sizeof(cal_bad_cold));
-        cal_bad_cold[n_ret_base - 1] = 0xaa0103e0u; /* MOV X0, X1 instead of BL ___stack_chk_fail */
+        cal_bad_cold[n_ret_base - 1] = 0xaa0103e0u; /* MOV X0, X1 instead of trap */
 
         bool r6j_pos = cnwow_callee_returns_arg0(cal_leaf_ok, 2, 0x2000ULL) &&
-                       cnwow_callee_returns_arg0(cal_cas_ro_ok, 4, 0x2000ULL);
+                       cnwow_callee_returns_arg0(cal_cas_ro_ok, 4, 0x2000ULL) &&
+                       cnwow_callee_returns_arg0(cal_direct_brk, n_ret_base, 0xB6874ULL) &&
+                       cnwow_insn_block_is_noreturn_trap(k_wow_noreturn_trap, n_trap);
         bool r6j_neg =
+            r6h_ret_no_cold || r6h_for_no_cold ||
             cnwow_callee_returns_arg0(t6i_helper_other_obj, 2, 0x2000ULL) ||
             cnwow_callee_returns_arg0(t6i_helper_alloc, 3, 0x2000ULL) ||
             cnwow_callee_returns_arg0(cal_cas_clob, 4, 0x2000ULL) ||
@@ -1498,7 +1553,12 @@ int main(int argc, char **argv) {
             cnwow_callee_returns_arg0(cal_br_indirect, 4, 0x2000ULL) ||
             cnwow_callee_returns_arg0(cal_clob_post, 4, 0x2000ULL) ||
             cnwow_callee_returns_arg0(cal_unknown_op, 4, 0x2000ULL) ||
-            cnwow_callee_returns_arg0(cal_bad_cold, n_ret_base, 0xB6874ULL);
+            cnwow_callee_returns_arg0(cal_bad_cold, n_ret_base, 0xB6874ULL) ||
+            cnwow_callee_returns_arg0_ex(cal_base_with_ret2, n_ret_base + 1, 0xB6874ULL, cal_cold_ret_helper, 2, NULL) ||
+            cnwow_insn_block_is_noreturn_trap(cal_cold_ret_helper, 2) ||
+            cnwow_insn_block_is_noreturn_trap(cal_cold_branch_trap, 3) ||
+            cnwow_insn_block_is_noreturn_trap(cal_cold_no_trap, 2) ||
+            cnwow_insn_block_is_noreturn_trap(cal_cold_blr_trap, 2);
 
         uint32_t t6k_ambig_certain[] = { 0x39010002u, 0x39032002u, 0xd65f03c0u };
         uint32_t t6k_bl2_after_base[] = {
@@ -1507,18 +1567,21 @@ int main(int argc, char **argv) {
         };
         uint32_t r6k_reject =
             cnwow_ctor_find_default_field(t6k_ambig_certain, 3) |
-            cnwow_ctor_find_default_field_with_callee(t6k_bl2_after_base, 9, k_retail_base, n_ret_base, 0xB6874ULL);
+            cnwow_ctor_find_default_field_with_callee_ex(
+                t6k_bl2_after_base, 9, k_retail_base, n_ret_base, 0xB6874ULL, k_wow_noreturn_trap, n_trap);
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X\n",
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X\n",
                r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb,
                r6h_no_callee, r6h_retail, r6h_ret_callee, r6h_forever, r6h_for_callee,
-               r6i_vtable_other_rej, r6i_other_then_this, r6i_ambig_with_base,
+               r6i_vtable_other_rej, r6i_cold_ret_rej, r6i_other_then_this, r6i_ambig_with_base,
                r6j_pos, r6j_neg, r6k_reject);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
             r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
-            r6h_no_callee != 0 || !r6h_ret_callee || !r6h_for_callee ||
+            r6h_no_callee != 0 || cold_rva_ret == 0 || cold_rva_for == 0 ||
+            !r6h_ret_callee || !r6h_for_callee ||
             r6h_retail != 0xC8 || r6h_forever != 0xC8 ||
-            r6i_vtable_other_rej != 0 || r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
+            r6i_vtable_other_rej != 0 || r6i_cold_ret_rej != 0 ||
+            r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
             !r6j_pos || r6j_neg || r6k_reject != 0) {
             printf("  FAIL Test 6!\n");
             fails++;

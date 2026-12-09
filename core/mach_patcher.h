@@ -191,18 +191,41 @@ bool cnwow_auto_calibrate(
     cnwow_calibration_t *out
 );
 
+/* Statically prove that an ARM64 instruction block unconditionally reaches a hardware trap
+ * (BRK / UDF) with zero branches or RET instructions before the trap (cannot return to caller). */
+bool cnwow_insn_block_is_noreturn_trap(const uint32_t *insns, int n);
+
 /* Verify from ARM64 instructions of a direct BL callee (starting at callee_rva) that every
- * returning path preserves incoming arg0 (X0) into return value X0 (e.g. Base::Base returning `this`). */
+ * returning path preserves incoming arg0 (X0) into return value X0 (e.g. Base::Base returning `this`).
+ * If a stack-canary cold branch invokes a direct BL at ret_idx + 1, it is accepted ONLY when
+ * cold_target_insns is provided and independently proven noreturn via cnwow_insn_block_is_noreturn_trap(). */
+bool cnwow_callee_returns_arg0_ex(
+    const uint32_t *insns,
+    int n,
+    uint64_t callee_rva,
+    const uint32_t *cold_target_insns,
+    int cold_target_n,
+    uint64_t *out_cold_target_rva
+);
 bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva);
 
-/* Extract default-value field offset from first N ARM64 instructions of CVarBool::CVarBool.
- * The _ex / _with_callee variants only trust post-BL X0 when the first direct BL callee is
- * independently proven via cnwow_callee_returns_arg0() to return its incoming arg0 (`this`). */
+/* Extract default-value field offset from a straight-line ARM64 CVarBool::CVarBool constructor
+ * (rejecting any conditional branches or indirect jumps). Post-BL X0 is trusted ONLY when the first
+ * direct BL callee is independently proven via cnwow_callee_returns_arg0_ex() to return arg0. */
 uint32_t cnwow_ctor_find_default_field_ex(
     const uint32_t *insns,
     int n,
     bool first_bl_returns_this,
     int *out_first_bl_idx
+);
+uint32_t cnwow_ctor_find_default_field_with_callee_ex(
+    const uint32_t *ctor_insns,
+    int ctor_n,
+    const uint32_t *callee_insns,
+    int callee_n,
+    uint64_t callee_rva,
+    const uint32_t *cold_target_insns,
+    int cold_target_n
 );
 uint32_t cnwow_ctor_find_default_field_with_callee(
     const uint32_t *ctor_insns,
