@@ -5,7 +5,7 @@
 ## 致谢
 
 * 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
-* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路。
+* 感谢 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1) 中分享的校准与诊断思路；本项目仅支持正式服与无限服，暂无法满足怀旧服的适配需求。
 
 ## 已适配客户端
 
