@@ -701,19 +701,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let cmd = DaemonManager.makeUninstallScript()
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
-            self.daemonSession.finishUninstall(ok: ok)
-            if ok {
-                self.appendLog("[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
+            let plan = self.daemonSession.applyUninstallCompletion(ok: ok, stderr: err)
+            if plan.shouldDisconnectAndClearState {
                 self.client.disconnect()
-                self.updateDaemonButtonTitle()
-                self.refreshLocalIndicators()
-            } else {
-                if !err.isEmpty {
-                    self.appendLog("[错误] 卸载失败: \(err)")
-                }
-                self.updateDaemonButtonTitle()
-                self.refreshLocalIndicators()
             }
+            for msg in plan.logs { self.appendLog(msg) }
+            self.updateDaemonButtonTitle()
+            self.refreshLocalIndicators()
         }
     }
 

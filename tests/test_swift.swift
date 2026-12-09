@@ -538,16 +538,17 @@ func testTransactionalUpgradeAndRollback() {
         let bootstrapLog    = "\(root)/bootstrap.log"
         let failRmNewFlag   = "\(root)/fail_rm_new"
         let failRmBakFlag   = "\(root)/fail_rm_bak"
+        let failRmLockFlag  = "\(root)/fail_rm_lock"
 
         writeExec("../crit_mock_bin/mv", """
         #!/bin/sh
         mode=""
         [ -f "\(trapModeFile)" ] && mode="$(cat "\(trapModeFile)")"
-        if [ -f "\(failRbBinFlag)" ] && [ "$2" = "\(dstBin).bak" ]; then
-          exit 1
+        if [ -f "\(failRbBinFlag)" ]; then
+          case "$2" in "\(dstBin).bak"|"\(dstBin).bak.tx."*) exit 1 ;; esac
         fi
-        if [ -f "\(failRbPlistFlag)" ] && [ "$2" = "\(dstPlist).bak" ]; then
-          exit 1
+        if [ -f "\(failRbPlistFlag)" ]; then
+          case "$2" in "\(dstPlist).bak"|"\(dstPlist).bak.tx."*) exit 1 ;; esac
         fi
         if [ "$mode" = "before_first_mv" ] && [ "$2" = "\(dstBin).new" ]; then
           touch "\(phaseMarker)"
@@ -613,6 +614,19 @@ func testTransactionalUpgradeAndRollback() {
 
         writeExec("../crit_mock_bin/rm", """
         #!/bin/sh
+        mode=""
+        [ -f "\(trapModeFile)" ] && mode="$(cat "\(trapModeFile)")"
+        if [ "$mode" = "in_cleanup_exit" ]; then
+          for a in "$@"; do
+            case "$a" in *.bak)
+              touch "\(phaseMarker)"
+              w=0
+              while [ ! -f "\(phaseRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
+              exec /bin/rm "$@"
+              ;;
+            esac
+          done
+        fi
         if [ -f "\(failRmNewFlag)" ]; then
           for a in "$@"; do
             case "$a" in *.new) echo "mock rm failed on $a" >&2; exit 1 ;; esac
@@ -621,6 +635,11 @@ func testTransactionalUpgradeAndRollback() {
         if [ -f "\(failRmBakFlag)" ]; then
           for a in "$@"; do
             case "$a" in *.bak|*.bak.tx.*) echo "mock rm failed on $a" >&2; exit 1 ;; esac
+          done
+        fi
+        if [ -f "\(failRmLockFlag)" ]; then
+          for a in "$@"; do
+            if [ "$a" = "\(maintLock)" ]; then echo "mock rm failed on lock $a" >&2; exit 1; fi
           done
         fi
         exec /bin/rm "$@"
@@ -874,15 +893,30 @@ func testTransactionalUpgradeAndRollback() {
               "Case 7k-2b critical SIGTERM retry MUST still preserve prior .bak recovery copies")
         check(!fm.fileExists(atPath: maintLock), "Case 7k-2b lock released")
 
-        // 7k-3: Final recovery retry SUCCEEDS -> NEW_BIN & NEW_PLIST active, prior .bak & lock cleanly removed!
+        // 7k-2c: Second CONSECUTIVE incomplete rollback -> leaves .bak.tx.<PID1> while STILL preserving original OLD_BIN .bak!
+        try! "1".write(toFile: failRbBinFlag, atomically: true, encoding: .utf8)
+        let (rc7k2c, err7k2c) = runInterruptedInstall(mode: "after_first_mv", sig: SIGTERM)
+        try? fm.removeItem(atPath: failRbBinFlag)
+        check(rc7k2c == 143 && err7k2c.contains("未能完整还原"), "Case 7k-2c second incomplete rollback exits 143 (err=\(err7k2c))")
+        check((try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k-2c MUST still preserve original last-recoverable .bak after 2nd incomplete rollback")
+        let txAfterSecondFail = ((try? fm.contentsOfDirectory(atPath: dstDir)) ?? []).filter { $0.contains(".bak.tx.") }
+        check(!txAfterSecondFail.isEmpty, "Case 7k-2c created per-tx backup from 2nd incomplete rollback")
+        check(!fm.fileExists(atPath: maintLock), "Case 7k-2c lock released")
+
+        // 7k-3: Final recovery retry SUCCEEDS -> NEW_BIN & NEW_PLIST active, prior .bak AND ALL stale .bak.tx.* swept!
         let (rc7k3, err7k3) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
         check(rc7k3 == 0, "Case 7k-3 final recovery retry succeeds (rc=\(rc7k3), err=\(err7k3))")
         check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
               (try? String(contentsOfFile: dstPlist)) == newPlistContent &&
               (try? String(contentsOfFile: stateFile)) == newPlistContent,
               "Case 7k-3 final recovery installs & activates NEW service")
-        check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak") && !fm.fileExists(atPath: maintLock),
-              "Case 7k-3 cleans obsolete prior .bak and lock after commit")
+        let remainingBakBin = ((try? fm.contentsOfDirectory(atPath: dstDir)) ?? []).filter { $0.contains(".bak") }
+        let plistParent = (dstPlist as NSString).deletingLastPathComponent
+        let remainingBakPlist = ((try? fm.contentsOfDirectory(atPath: plistParent)) ?? []).filter { $0.contains(".bak") }
+        check(remainingBakBin.isEmpty && remainingBakPlist.isEmpty && !fm.fileExists(atPath: maintLock),
+              "Case 7k-3 sweeps ALL prior .bak and stale .bak.tx.* after commit (bin=\(remainingBakBin), plist=\(remainingBakPlist))")
 
         // Case 7l: Cleanup rm failure MUST report visible error, STILL release own maintLock, never touch other's lock, & allow retry!
         // 7l-1: Pre-commit cleanup failure (bad SHA + mock rm fails on *.new)
@@ -937,6 +971,47 @@ func testTransactionalUpgradeAndRollback() {
         let (rc7l4, err7l4) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
         check(rc7l4 == 0 && !fm.fileExists(atPath: maintLock) && !fm.fileExists(atPath: dstBin + ".bak"),
               "Case 7l-4 subsequent maintenance enters cleanly & cleans leftover .bak (rc=\(rc7l4), err=\(err7l4))")
+
+        // Case 7n: First SIGTERM and SIGINT delivered INSIDE cleanup_exit (after commit) MUST preserve deployed service,
+        // release maintLock, and allow immediate next maintenance!
+        for (sigName, sigNum) in [("SIGTERM", SIGTERM), ("SIGINT", SIGINT)] {
+            try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+            let (rc7n, err7n) = runInterruptedInstall(mode: "in_cleanup_exit", sig: sigNum)
+            check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+                  (try? String(contentsOfFile: dstPlist)) == newPlistContent &&
+                  (try? String(contentsOfFile: stateFile)) == newPlistContent,
+                  "Case 7n(\(sigName)) preserves deployed service (rc=\(rc7n), err=\(err7n))")
+            check(!fm.fileExists(atPath: maintLock), "Case 7n(\(sigName)) MUST release maintLock even when signal hits inside cleanup_exit")
+            let (rcNext, errNext) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+            check(rcNext == 0 && !fm.fileExists(atPath: maintLock),
+                  "Case 7n(\(sigName)) immediate next maintenance enters cleanly (rc=\(rcNext), err=\(errNext))")
+        }
+
+        // Case 7o: Install maintLock removal failure MUST exit non-zero, NEVER claim "维护锁已释放",
+        // report deployed + lock-cleanup guidance, and classify as deployedPendingHandshake(warning:)
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failRmLockFlag, atomically: true, encoding: .utf8)
+        let (rc7o, err7o) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failRmLockFlag)
+        check(rc7o != 0, "Case 7o install lock-rm failure MUST exit non-zero (got \(rc7o))")
+        check(fm.fileExists(atPath: maintLock), "Case 7o lock genuinely remained on disk")
+        check(err7o.contains("新版后台服务已部署") && err7o.contains("释放维护锁失败") && !err7o.contains("维护锁已释放"),
+              "Case 7o honest deployed + lock-cleanup error without false release claim (err=\(err7o))")
+        do {
+            var sess7o = DaemonLifecycleSession()
+            _ = sess7o.beginInstall(openBattleNetOnReady: true)
+            let p7o = sess7o.applyInstallCompletion(ok: false, stderr: err7o)
+            if case .deployedPendingHandshake(let w) = p7o.outcome {
+                check(w != nil && w!.contains("释放维护锁失败"), "Case 7o caller surfaces lock-release warning")
+            } else {
+                check(false, "Case 7o caller must classify as deployedPendingHandshake, got \(p7o.outcome)")
+            }
+        }
+        try? fm.removeItem(atPath: maintLock)
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
@@ -1118,6 +1193,43 @@ func testRealUninstallScriptExecution() {
     check(tp.terminationStatus == 143, "Case U6 SIGTERM exits 143 (got \(tp.terminationStatus))")
     check(!fm.fileExists(atPath: maintLock), "Case U6 maintLock cleaned on SIGTERM")
     checkSentinels("Case U6")
+
+    // Case U7: Uninstall maintLock removal failure -> exits non-zero, reports uninstalled + lock cleanup failure,
+    // caller classifies as uninstalledCleanupFailed & still clears UI state!
+    let lockFailMockBin = root + "/lock_fail_mockbin"
+    try! fm.copyItem(atPath: mockBin, toPath: lockFailMockBin)
+    try! """
+    #!/bin/sh
+    for a in "$@"; do
+      if [ "$a" = "\(maintLock)" ]; then echo "mock rm lock failed" >&2; exit 1; fi
+    done
+    exec /bin/rm "$@"
+    """.write(toFile: lockFailMockBin + "/rm", atomically: true, encoding: .utf8)
+    chmod(lockFailMockBin + "/rm", 0o755)
+    populateInstalled()
+    let (rc7, err7) = runShellWithMockPath(script, mockBinDir: lockFailMockBin)
+    check(rc7 != 0, "Case U7 uninstall lock-rm failure MUST exit non-zero (got \(rc7))")
+    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: sockPath),
+          "Case U7 service files were removed")
+    check(fm.fileExists(atPath: maintLock), "Case U7 lock genuinely remained on disk")
+    check(err7.contains("后台服务文件已卸载") && err7.contains("释放维护锁失败"),
+          "Case U7 honest uninstalled + lock-release failure message (err=\(err7))")
+    do {
+        var sessU7 = DaemonLifecycleSession()
+        var st = HelperState(); st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer
+        _ = sessU7.applyReadyState(st)
+        check(sessU7.beginUninstall(), "Case U7 caller beginUninstall")
+        let planU7 = sessU7.applyUninstallCompletion(ok: false, stderr: err7)
+        if case .uninstalledCleanupFailed(let w) = planU7.outcome {
+            check(w.contains("释放维护锁失败"), "Case U7 caller surfaces lock warning")
+        } else {
+            check(false, "Case U7 caller must classify as uninstalledCleanupFailed, got \(planU7.outcome)")
+        }
+        check(planU7.shouldDisconnectAndClearState && sessU7.latestState.phase == .disconnected,
+              "Case U7 caller still disconnects and clears stale connected state")
+    }
+    try? fm.removeItem(atPath: maintLock)
+    checkSentinels("Case U7")
 
     print("  [OK] DaemonManager real isolated uninstall script (normal, repeat, busy lock, stop fail, partial delete + retry, SIGTERM, sentinels)")
 }

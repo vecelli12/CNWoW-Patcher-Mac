@@ -7,6 +7,18 @@ enum DaemonInstallOutcome: Equatable {
     case failedBeforeCommit(message: String)
 }
 
+enum DaemonUninstallOutcome: Equatable {
+    case uninstalledClean
+    case uninstalledCleanupFailed(warning: String)
+    case failed(message: String)
+}
+
+struct DaemonUninstallCompletionPlan: Equatable {
+    let outcome: DaemonUninstallOutcome
+    let shouldDisconnectAndClearState: Bool
+    let logs: [String]
+}
+
 struct DaemonInstallCompletionPlan: Equatable {
     let outcome: DaemonInstallOutcome
     let logs: [String]
@@ -161,11 +173,41 @@ struct DaemonLifecycleSession {
     }
 
     mutating func finishUninstall(ok: Bool) {
+        _ = applyUninstallCompletion(ok: ok, stderr: "")
+    }
+
+    mutating func applyUninstallCompletion(ok: Bool, stderr: String) -> DaemonUninstallCompletionPlan {
         daemonOpInProgress = false
-        if ok {
+        let outcome = DaemonManager.classifyUninstallResult(ok: ok, stderr: stderr)
+        switch outcome {
+        case .uninstalledClean:
             pendingDaemonVerify = false
             daemonVerifyGen &+= 1
             latestState = HelperState()
+            return DaemonUninstallCompletionPlan(
+                outcome: outcome,
+                shouldDisconnectAndClearState: true,
+                logs: ["[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）"]
+            )
+        case .uninstalledCleanupFailed(let warning):
+            pendingDaemonVerify = false
+            daemonVerifyGen &+= 1
+            latestState = HelperState()
+            return DaemonUninstallCompletionPlan(
+                outcome: outcome,
+                shouldDisconnectAndClearState: true,
+                logs: [
+                    "[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）",
+                    "[警告] \(warning)"
+                ]
+            )
+        case .failed(let msg):
+            let logs = msg.isEmpty ? [] : ["[错误] 卸载失败: \(msg)"]
+            return DaemonUninstallCompletionPlan(
+                outcome: outcome,
+                shouldDisconnectAndClearState: false,
+                logs: logs
+            )
         }
     }
 
@@ -263,6 +305,17 @@ enum DaemonManager {
         FileManager.default.fileExists(atPath: kLaunchDaemonPlist)
     }
 
+    static func classifyUninstallResult(ok: Bool, stderr: String) -> DaemonUninstallOutcome {
+        let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ok {
+            return .uninstalledClean
+        }
+        if trimmed.contains("后台服务文件已卸载") {
+            return .uninstalledCleanupFailed(warning: trimmed)
+        }
+        return .failed(message: trimmed)
+    }
+
     static func classifyInstallResult(ok: Bool, stderr: String) -> DaemonInstallOutcome {
         let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         if ok {
@@ -315,7 +368,7 @@ enum DaemonManager {
     }
 
     /// Strict set -e uninstall script with atomic maintenance lock; stops service, verifies removal,
-    /// NEVER unlinks /var/run/cnwow-patcher.pid.
+    /// verifies lock release, and NEVER unlinks /var/run/cnwow-patcher.pid.
     static func makeUninstallScript(
         dstBin: String = kPrivilegedHelperPath,
         dstPlist: String = kLaunchDaemonPlist,
@@ -333,10 +386,23 @@ enum DaemonManager {
         if ! mkdir \(qLock) 2>/dev/null; then \
             echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
         fi; \
+        uninstalled=0; \
         cleanup_exit() { \
             exit_rc=$?; \
             set +e; \
-            rm -rf \(qLock) || true; \
+            trap '' INT TERM; \
+            lock_err=0; \
+            if ! rm -rf \(qLock) || [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                lock_err=1; \
+            fi; \
+            if [ "$lock_err" -ne 0 ]; then \
+                if [ "$uninstalled" -eq 1 ]; then \
+                    printf '%s%s\\n' "后台服务文件已卸载，但释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                else \
+                    printf '%s%s\\n' "释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                fi; \
+                if [ "$exit_rc" -eq 0 ]; then exit 1; fi; \
+            fi; \
             exit "$exit_rc"; \
         }; \
         trap cleanup_exit EXIT; \
@@ -346,7 +412,8 @@ enum DaemonManager {
         rm -f \(qPlist) \(qDstBin) \(qSock) 2>/dev/null || true; \
         if [ -e \(qPlist) ] || [ -L \(qPlist) ] || [ -e \(qDstBin) ] || [ -L \(qDstBin) ] || [ -e \(qSock) ] || [ -L \(qSock) ]; then \
             echo "部分后台服务文件未能删除，卸载未完成" >&2; exit 1; \
-        fi
+        fi; \
+        uninstalled=1
         """
     }
 
@@ -405,25 +472,44 @@ enum DaemonManager {
         cleanup_exit() { \
             exit_rc=$?; \
             set +e; \
+            trap '' INT TERM; \
             clean_err=0; \
+            lock_err=0; \
             if ! rm -f \(qStagedBin) \(qStagedPlist); then clean_err=1; fi; \
             if [ "$committed" -eq 1 ]; then \
                 if ! rm -f \(qBakBin) \(qBakPlist); then clean_err=1; fi; \
-                if [ "$prev_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
-                if [ "$prev_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
+                for tx_bak in \(qBakBin).tx.* \(qBakPlist).tx.*; do \
+                    if [ -e "$tx_bak" ] || [ -L "$tx_bak" ]; then \
+                        if ! rm -f "$tx_bak"; then clean_err=1; fi; \
+                    fi; \
+                done; \
             elif [ "$rolling_back" -eq 0 ]; then \
                 if [ "$own_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
                 if [ "$own_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
             fi; \
-            if [ "$clean_err" -ne 0 ]; then \
+            if ! rm -rf \(qLock) || [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                lock_err=1; \
+            fi; \
+            if [ "$clean_err" -ne 0 ] && [ "$lock_err" -ne 0 ]; then \
+                if [ "$committed" -eq 1 ]; then \
+                    printf '%s%s\\n' "新版后台服务已部署，但清理临时或备份文件及释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                else \
+                    printf '%s%s\\n' "清理临时或备份文件及释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                fi; \
+            elif [ "$lock_err" -ne 0 ]; then \
+                if [ "$committed" -eq 1 ]; then \
+                    printf '%s%s\\n' "新版后台服务已部署，但释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                else \
+                    printf '%s%s\\n' "释放维护锁失败，请手动清理维护锁目录后重试维护：" \(qLock) >&2; \
+                fi; \
+            elif [ "$clean_err" -ne 0 ]; then \
                 if [ "$committed" -eq 1 ]; then \
                     echo "新版后台服务已部署，但清理临时或备份文件失败（维护锁已释放）" >&2; \
                 else \
                     echo "清理临时或备份文件失败（维护锁已释放）" >&2; \
                 fi; \
             fi; \
-            rm -rf \(qLock) || true; \
-            if [ "$exit_rc" -eq 0 ] && [ "$clean_err" -ne 0 ]; then exit 1; fi; \
+            if [ "$exit_rc" -eq 0 ] && { [ "$clean_err" -ne 0 ] || [ "$lock_err" -ne 0 ]; }; then exit 1; fi; \
             exit "$exit_rc"; \
         }; \
         rollback_and_fail() { \
