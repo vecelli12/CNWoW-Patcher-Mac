@@ -5,7 +5,7 @@
 ## 致谢
 
 * 核心反和谐思路、载入界面 DB2 内存签名与界面风格均参考自 Windows 原版 [adavak/CNWoW_Patcher](https://github.com/adavak/CNWoW_Patcher)。
-* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路（本仓库定位仅维护正式服与无限服，本项目采用 MIT 协议，欢迎社区基于源码维护怀旧服等其他分支）。
+* 感谢社区开发者 [@TaiyuanHot](https://github.com/TaiyuanHot) 在 [PR #1](https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1) 中分享的新版 ARM64 `CVarBool` 构造特征、`/Applications` 子目录场景与 `refdump` 诊断思路。
 
 ## 已适配客户端
 
@@ -35,6 +35,26 @@
 
 ## 更新日志
 
+### v2.3.1
+
+#### 1. 界面状态优化与开箱即用体验升级
+* **同步内置最新正式服与无限服偏移**：全新安装玩家首次启动即可直接生效，后续游戏小版本更新继续支持自动校准并缓存。
+* **界面状态更直观**：进入游戏后右上角自动切换为 **「后台常驻 · 运行中」**（未进游戏时按战网状态显示「待命」或「省电」）；正式服载入界面写入 `12.0` 后立即显示 `载入界面 → 12.0`（后台仍静默复核，仅在异常时提示）。
+* **三态 SIP 识别与界面同步修复**：准确区分「已放行 / 未放行 / 检测失败」，不再将瞬时探测失败误报为未放行；同步修复卸载与握手切换期的连接同步及托盘菜单实时校验。
+
+#### 2. 反和谐与正式服 12.0 载入界面核心安全加固
+* **ARM64 自动校准引擎加固**：新增跨函数构造证明、分支边界与冷路径陷阱校验，真机实测精准命中正式服与无限服，并零误判拦截异常构造形态。
+* **运行中镜像与进程身份双重核验**：所有内存读取、校准与扫描前严格校验进程 `Mach-O` 身份与 `(PID, 启动时间)`，防范热更新替换或 PID 复用错写；同步加固 `CVar*` 对齐校验与流式 `Config.wtf` 区服解析（异常时 Fail-Closed 安全跳过）。
+* **正式服载入界面只读信标与稳态复核**：将原始 `Locale.db2` 匹配改为纯只读快扫信标（零写入原始副本，仅精准写入运行时解析表），并新增 25 秒单副本稳定复核与瞬时路径查询容错。
+
+#### 3. 后台服务事务安装、偏移缓存与测试加固
+* **事务部署与维护锁闭环**：加固安装、升级、卸载脚本在中断信号、停服超时、残余备份恢复与锁交接场景下的原子回滚与告警，支持识别过期遗留维护锁。
+* **防竞态偏移缓存与连接权限收紧**：缓存目录采用 `O_NOFOLLOW` 校验，读取异常绝不覆盖原有有效缓存，写盘串行化且不阻塞界面通信；Socket 接入显式排除 `nobody` 保留 UID。
+* **全链路测试覆盖扩展**：扩充 Core、Helper（含 ASan/UBSan/TSan）、Swift 状态机与真实脚本事务回滚测试，覆盖双端自动校准回归与多类异常注入。
+
+<details>
+<summary>查看早期版本记录（v1.11.0 ～ v2.3.0）</summary>
+
 ### v2.3.0
 
 #### 1. 收敛为纯「后台服务」单模式（移除按需授权，体验更直白）
@@ -49,9 +69,6 @@
 #### 3. 事务式安装回滚加固与全链路测试门禁升级
 * 拆分安装/卸载脚本 `EXIT / INT / TERM` 信号捕获（`SIGTERM` 立即中止并清理锁与临时 `.new` 文件），并支持单残余文件独立备份、还原与失败诚实告警；收紧 IPC 指令精确匹配（移除非特权 `QUIT` 停服）与前端 `64 KB` 缓冲上限。
 * 自动化测试升级为临时隔离目录（支持并发跑测），Core 与 `write_failed` 单测默认启用 ASan+UBSan；`build_app.sh` 与 Release 工作流同步内置 5 处版本号一致性门禁。
-
-<details>
-<summary>查看早期版本记录（v1.11.0 ～ v2.2.5）</summary>
 
 ### v2.2.5
 
@@ -244,7 +261,7 @@
 
 1. 双击打开「应用程序」里的 **`CN-WoW Patcher.app`**，确认左上角亮绿灯显示 **「SIP 调试：已放行」**。
 2. 点击主界面右下角 **「安装后台服务」**，在系统弹窗中输入一次 Mac 开机密码。
-   * 安装完成后右上角会亮绿灯显示 **「后台常驻 · 待命 / 省电」**；以后每次开机自动在后台低功耗待命，**平时玩游戏甚至无需打开本 App 窗口**（关闭主窗口或 `Cmd+Q` 退出界面后后台均继续运行），直接从战网进游戏即可自动生效。
+   * 安装完成后右上角会亮绿灯显示 **「后台常驻 · 待命 / 省电」**（进入游戏后自动切换为 **「后台常驻 · 运行中」**）；以后每次开机自动在后台低功耗待命，**平时玩游戏甚至无需打开本 App 窗口**（关闭主窗口或 `Cmd+Q` 退出界面后后台均继续运行），直接从战网进游戏即可自动生效。
    * *如果是从旧版本升级*：覆盖新版 `.app` 打开后，右下角按钮会自动显示为 **「更新后台服务」**（若此前未安装常驻服务则显示 **「安装后台服务」**），点一次输入密码即可完成升级。
 
 **进入游戏（顺序很关键）**：
@@ -295,20 +312,20 @@ ditto "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 CN_WoW_Uncensor_Patch_macOS/
 ├── core/
 │   ├── mach_patcher.h          # Mach VM 核心引擎公共接口
-│   └── mach_patcher.c          # 进程发现、Mach-O 解析（含纯内存兜底）、ARM64 自动校准、共享内存直写/CVar 写前校验与 20s 续护、三层 NEON 载入界面扫描
+│   └── mach_patcher.c          # 进程发现、运行中镜像身份与 Mach-O 解析（含纯内存兜底）、跨函数 ARM64 自动校准、共享内存直写/CVar 写前校验与 20s 续护、纯只读原始信标 + 三层 NEON 载入界面扫描
 ├── helper/
 │   ├── instance_lock.h/.c      # root 单实例内核 flock + sysctl 启动时间 + proc_pidpath 四重校验锁
-│   └── cnwow_helper.c          # root 常驻后台守护进程（/var/run IPC 帧缓冲、环形日志与原子偏移缓存）
+│   └── cnwow_helper.c          # root 常驻后台守护进程（/var/run IPC 帧缓冲、环形日志与安全目录原子偏移缓存）
 ├── cli/
 │   └── cnwow_probe.c           # 命令行诊断、校准与验证探针（status / calibrate / dump / refdump / pin）
 ├── app/
-│   ├── StatusFormatter.swift   # 纯值类型状态机（ConnectionPhase、单/双开与 5 态载入界面状态、权限受限文案）
-│   ├── HelperClient.swift      # /var/run Socket 客户端（getpeereid root 校验、64 KB 帧缓冲上限与 READY/STATE 解析）
+│   ├── StatusFormatter.swift   # 纯值类型状态机（ConnectionPhase、三态 SIP、后台常驻状态、单/双开与多态载入界面状态、权限受限文案）
+│   ├── HelperClient.swift      # /var/run Socket 客户端（getpeereid root 校验、连接代际防串扰、64 KB 帧缓冲上限与 READY/STATE 解析）
 │   ├── BattleNetLauncher.swift # 暴雪战网（Battle.net.app）智能发现与单实例前台唤醒
-│   ├── DaemonManager.swift     # LaunchDaemon 事务式安装/升级/卸载与自动回滚、SHA-256 摘要校验与原子互斥锁
+│   ├── DaemonManager.swift     # DaemonLifecycleSession 状态机、LaunchDaemon 事务式安装/升级/卸载与自动回滚、SHA-256 摘要校验与原子互斥锁
 │   └── main.swift              # 原生 Swift / AppKit 暗色控制面板、原生主菜单栏与快捷键、外置盘权限一键跳转与菜单栏托盘
 ├── tests/
-│   ├── test_core.c             # Core 引擎、Config.wtf 严谨解析与 EPERM 区分、纯内存 Mach-O、三层 NEON 扫堆、CVar 写前校验与 ARM64 Ctor 回归测试
+│   ├── test_core.c             # Core 引擎、Config.wtf 严谨解析与 EPERM 区分、纯内存 Mach-O、三层 NEON 扫堆、CVar 写前校验与 ARM64 跨函数构造校准回归测试
 │   ├── test_retail_wfail.c     # 正式服载入界面写入失败、自匹配拦截与合法边界测试
 │   ├── test_probe.c            # 诊断探针 pin_tracker (pid, start_time_us) 复用防漏与退出清理离线测试
 │   ├── test_helper.c           # 单实例锁、Fail-Closed 区服/权限/版本白名单、近 t2 突发状态机、Socket 突发帧与原子缓存测试
