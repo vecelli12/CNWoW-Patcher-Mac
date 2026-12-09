@@ -260,10 +260,20 @@ func sha256Hex(of path: String) -> String {
     return String(str.split(separator: " ").first ?? "")
 }
 
-func runShellWithMockPath(_ script: String, mockBinDir: String) -> (Int32, String) {
+let posixTestShells: [(name: String, path: String, args: [String])] = [
+    ("sh", "/bin/sh", []),
+    ("bash-posix", "/bin/bash", ["--posix"])
+]
+
+func runShellWithMockPath(
+    _ script: String,
+    mockBinDir: String,
+    shellPath: String = "/bin/sh",
+    shellPrefixArgs: [String] = []
+) -> (Int32, String) {
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/sh")
-    p.arguments = ["-c", script]
+    p.executableURL = URL(fileURLWithPath: shellPath)
+    p.arguments = shellPrefixArgs + ["-c", script]
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "\(mockBinDir):/usr/bin:/bin:/usr/sbin:/sbin"
     p.environment = env
@@ -1124,6 +1134,240 @@ func testTransactionalUpgradeAndRollback() {
             check(sess7pC.controlsState(installed: true).primaryAction == .reinstall && sess7pC.controlsState(installed: true).buttonEnabled,
                   "Case 7p Path C controls restored to enabled .reinstall")
         }
+
+        // Case 7q (R4 P2 #1): Legitimate install lock handoff (A deletes own lock, B immediately acquires same-named lock)
+        // across /bin/sh & /bin/bash --posix MUST succeed cleanly without manual-cleanup warning, while silent no-op rm still fails!
+        do {
+            let handoffMockBin = root + "/handoff_mock_bin"
+            try! fm.copyItem(atPath: mockBin, toPath: handoffMockBin)
+            let handoffModeFile = root + "/handoff_mode"
+            try! """
+            #!/bin/sh
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ]; then
+                hmode=""
+                [ -f "\(handoffModeFile)" ] && hmode="$(cat "\(handoffModeFile)")"
+                case "$hmode" in
+                  stamped_b)
+                    /bin/rm "$@" || exit $?
+                    /bin/mkdir "\(maintLock)" && printf '%s\\n' "NEXT_OP_B" > "\(maintLock)/owner"
+                    exit 0
+                    ;;
+                  unstamped_b)
+                    /bin/rm "$@" || exit $?
+                    /bin/mkdir "\(maintLock)"
+                    exit 0
+                    ;;
+                  silent_noop_own)
+                    exit 0
+                    ;;
+                esac
+              fi
+            done
+            exec /bin/rm "$@"
+            """.write(toFile: handoffMockBin + "/rm", atomically: true, encoding: .utf8)
+            chmod(handoffMockBin + "/rm", 0o755)
+
+            for sh in posixTestShells {
+                // 7q-1: Process B acquired maintLock and already stamped NEXT_OP_B
+                try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                try! "stamped_b".write(toFile: handoffModeFile, atomically: true, encoding: .utf8)
+                let (rc7q1, err7q1) = runShellWithMockPath(sGood, mockBinDir: handoffMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc7q1 == 0 && err7q1.isEmpty,
+                      "Case 7q-1(\(sh.name)) legitimate stamped lock handoff MUST exit 0 without warning (rc=\(rc7q1), err=\(err7q1))")
+                check(fm.fileExists(atPath: maintLock) &&
+                      ((try? String(contentsOfFile: maintLock + "/owner"))?.trimmingCharacters(in: .whitespacesAndNewlines) == "NEXT_OP_B"),
+                      "Case 7q-1(\(sh.name)) Process B's lock and owner MUST remain intact")
+                try? fm.removeItem(atPath: maintLock)
+
+                // 7q-2: Process B created maintLock via mkdir and has not written owner yet
+                try! "unstamped_b".write(toFile: handoffModeFile, atomically: true, encoding: .utf8)
+                let (rc7q2, err7q2) = runShellWithMockPath(sGood, mockBinDir: handoffMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc7q2 == 0 && err7q2.isEmpty,
+                      "Case 7q-2(\(sh.name)) legitimate unstamped lock handoff MUST exit 0 without warning (rc=\(rc7q2), err=\(err7q2))")
+                check(fm.fileExists(atPath: maintLock), "Case 7q-2(\(sh.name)) Process B's newly created lock directory survives")
+                try? fm.removeItem(atPath: maintLock)
+
+                // 7q-3: Two real consecutive operations back-to-back (A releases while waiter B spins to acquire immediately & run sGood)
+                try? fm.removeItem(atPath: handoffModeFile)
+                let aHoldMarker = root + "/a_in_cleanup"
+                let bReadyMarker = root + "/b_spinning"
+                try? fm.removeItem(atPath: aHoldMarker)
+                try? fm.removeItem(atPath: bReadyMarker)
+                let realHandoffBin = root + "/real_handoff_bin_\(sh.name)"
+                try? fm.removeItem(atPath: realHandoffBin)
+                try! fm.copyItem(atPath: mockBin, toPath: realHandoffBin)
+                try! """
+                #!/bin/sh
+                for a in "$@"; do
+                  if [ "$a" = "\(maintLock)" ] && [ ! -f "\(aHoldMarker)" ]; then
+                    touch "\(aHoldMarker)"
+                    w=0
+                    while [ ! -f "\(bReadyMarker)" ] && [ $w -lt 300 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+                    exec /bin/rm "$@"
+                  fi
+                done
+                exec /bin/rm "$@"
+                """.write(toFile: realHandoffBin + "/rm", atomically: true, encoding: .utf8)
+                chmod(realHandoffBin + "/rm", 0o755)
+
+                let procA = Process()
+                procA.executableURL = URL(fileURLWithPath: sh.path)
+                procA.arguments = sh.args + ["-c", sGood]
+                var envA = ProcessInfo.processInfo.environment
+                envA["PATH"] = "\(realHandoffBin):/usr/bin:/bin:/usr/sbin:/sbin"
+                procA.environment = envA
+                let errPipeA = Pipe()
+                procA.standardError = errPipeA
+                procA.standardOutput = Pipe()
+                try! procA.run()
+
+                let dlA = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: aHoldMarker) && Date() < dlA { usleep(2_000) }
+                check(fm.fileExists(atPath: aHoldMarker), "Case 7q-3(\(sh.name)) A reached lock-release handoff point")
+
+                // Launch consecutive real install B that retries as soon as A releases the lock
+                let procB = Process()
+                procB.executableURL = URL(fileURLWithPath: sh.path)
+                let bSpinThenInstall = """
+                touch '\(bReadyMarker)'; \
+                tries=0; \
+                while [ $tries -lt 500 ]; do \
+                    if [ ! -e '\(maintLock)' ]; then break; fi; \
+                    /bin/sleep 0.002; \
+                    tries=$((tries + 1)); \
+                done; \
+                \(sGood)
+                """
+                procB.arguments = sh.args + ["-c", bSpinThenInstall]
+                var envB = ProcessInfo.processInfo.environment
+                envB["PATH"] = "\(mockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+                procB.environment = envB
+                let errPipeB = Pipe()
+                procB.standardError = errPipeB
+                procB.standardOutput = Pipe()
+                try! procB.run()
+
+                let errA = String(data: errPipeA.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let errB = String(data: errPipeB.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                procA.waitUntilExit()
+                procB.waitUntilExit()
+                check(procA.terminationStatus == 0 && errA.isEmpty,
+                      "Case 7q-3(\(sh.name)) consecutive Op A exited 0 cleanly (rc=\(procA.terminationStatus), err=\(errA))")
+                check(procB.terminationStatus == 0 && errB.isEmpty && !fm.fileExists(atPath: maintLock),
+                      "Case 7q-3(\(sh.name)) consecutive Op B exited 0 cleanly (rc=\(procB.terminationStatus), err=\(errB))")
+
+                // 7q-4: Genuine silent-noop rm failure (own lock with own PID still on disk) MUST still warn & exit non-zero
+                try! "silent_noop_own".write(toFile: handoffModeFile, atomically: true, encoding: .utf8)
+                let (rc7q4, err7q4) = runShellWithMockPath(sGood, mockBinDir: handoffMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc7q4 != 0 && err7q4.contains("释放维护锁失败"),
+                      "Case 7q-4(\(sh.name)) own unremoved lock MUST still fail & warn (rc=\(rc7q4), err=\(err7q4))")
+                try? fm.removeItem(atPath: maintLock)
+            }
+            try? fm.removeItem(atPath: handoffModeFile)
+        }
+
+        // Case 7r (R4 P2 #2): Interrupt arriving right after mkdir created maintLock (before mkdir hands control back to script)
+        // across /bin/sh & /bin/bash --posix and SIGTERM/SIGINT:
+        //   Path 1 (acquired own lock): exits non-zero, cleans own lock, immediate retry succeeds!
+        //   Path 2 (another operation holds lock): exits non-zero, NEVER deletes other owner's lock!
+        do {
+            let acqMockBin = root + "/acq_mock_bin"
+            try! fm.copyItem(atPath: mockBin, toPath: acqMockBin)
+            let acqMarker  = root + "/acq_mkdir_done"
+            let acqRelease = root + "/acq_mkdir_release"
+            try! """
+            #!/bin/sh
+            /bin/mkdir "$@"
+            rc=$?
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ]; then
+                touch "\(acqMarker)"
+                w=0
+                while [ ! -f "\(acqRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
+              fi
+            done
+            exit $rc
+            """.write(toFile: acqMockBin + "/mkdir", atomically: true, encoding: .utf8)
+            chmod(acqMockBin + "/mkdir", 0o755)
+
+            for sh in posixTestShells {
+                for (sigName, sigNum, expRc) in [("SIGTERM", SIGTERM, Int32(143)), ("SIGINT", SIGINT, Int32(130))] {
+                    // Path 1: Own lock acquired on disk while mkdir has not returned yet
+                    try? fm.removeItem(atPath: maintLock)
+                    try? fm.removeItem(atPath: acqMarker)
+                    try? fm.removeItem(atPath: acqRelease)
+                    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+
+                    let p1 = Process()
+                    p1.executableURL = URL(fileURLWithPath: sh.path)
+                    p1.arguments = sh.args + ["-c", sGood]
+                    var env1 = ProcessInfo.processInfo.environment
+                    env1["PATH"] = "\(acqMockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+                    p1.environment = env1
+                    let err1Pipe = Pipe()
+                    p1.standardError = err1Pipe
+                    p1.standardOutput = Pipe()
+                    try! p1.run()
+
+                    let dl1 = Date().addingTimeInterval(5.0)
+                    while !fm.fileExists(atPath: acqMarker) && Date() < dl1 { usleep(2_000) }
+                    check(fm.fileExists(atPath: acqMarker) && fm.fileExists(atPath: maintLock),
+                          "Case 7r-1(\(sh.name),\(sigName)) maintLock physically exists while mkdir holds control")
+                    kill(p1.processIdentifier, sigNum)
+                    usleep(15_000)
+                    try! "1".write(toFile: acqRelease, atomically: true, encoding: .utf8)
+                    _ = err1Pipe.fileHandleForReading.readDataToEndOfFile()
+                    p1.waitUntilExit()
+
+                    check(p1.terminationStatus == expRc,
+                          "Case 7r-1(\(sh.name),\(sigName)) exits \(expRc) (got \(p1.terminationStatus))")
+                    check(!fm.fileExists(atPath: maintLock),
+                          "Case 7r-1(\(sh.name),\(sigName)) MUST clean newly acquired maintLock on early interrupt")
+                    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" &&
+                          (try? String(contentsOfFile: stateFile)) == oldPlistContent,
+                          "Case 7r-1(\(sh.name),\(sigName)) pre-existing service untouched")
+                    let (rcRetry1, errRetry1) = runShellWithMockPath(sGood, mockBinDir: mockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                    check(rcRetry1 == 0 && !fm.fileExists(atPath: maintLock),
+                          "Case 7r-1(\(sh.name),\(sigName)) immediate retry succeeds (rc=\(rcRetry1), err=\(errRetry1))")
+
+                    // Path 2: Another operation already holds maintLock when interrupt arrives during mkdir
+                    try? fm.removeItem(atPath: acqMarker)
+                    try? fm.removeItem(atPath: acqRelease)
+                    try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+                    try! "OTHER_ACTIVE_OP".write(toFile: maintLock + "/owner", atomically: true, encoding: .utf8)
+
+                    let p2 = Process()
+                    p2.executableURL = URL(fileURLWithPath: sh.path)
+                    p2.arguments = sh.args + ["-c", sGood]
+                    p2.environment = env1
+                    let err2Pipe = Pipe()
+                    p2.standardError = err2Pipe
+                    p2.standardOutput = Pipe()
+                    try! p2.run()
+
+                    let dl2 = Date().addingTimeInterval(5.0)
+                    while !fm.fileExists(atPath: acqMarker) && Date() < dl2 { usleep(2_000) }
+                    check(fm.fileExists(atPath: acqMarker), "Case 7r-2(\(sh.name),\(sigName)) reached mkdir barrier while busy")
+                    kill(p2.processIdentifier, sigNum)
+                    usleep(15_000)
+                    try! "1".write(toFile: acqRelease, atomically: true, encoding: .utf8)
+                    _ = err2Pipe.fileHandleForReading.readDataToEndOfFile()
+                    p2.waitUntilExit()
+
+                    check(p2.terminationStatus == expRc,
+                          "Case 7r-2(\(sh.name),\(sigName)) exits \(expRc) (got \(p2.terminationStatus))")
+                    check(fm.fileExists(atPath: maintLock) &&
+                          (try? String(contentsOfFile: maintLock + "/owner")) == "OTHER_ACTIVE_OP",
+                          "Case 7r-2(\(sh.name),\(sigName)) MUST NEVER delete another operation's maintLock")
+                    try! fm.removeItem(atPath: maintLock)
+                }
+            }
+        }
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
@@ -1343,7 +1587,245 @@ func testRealUninstallScriptExecution() {
     try? fm.removeItem(atPath: maintLock)
     checkSentinels("Case U7")
 
-    print("  [OK] DaemonManager real isolated uninstall script (normal, repeat, busy lock, stop fail, partial delete + retry, SIGTERM, sentinels)")
+    // Case U8 (R4 P2 #1): Legitimate uninstall lock handoff across /bin/sh & /bin/bash --posix MUST exit 0 without warning,
+    // while genuine silent-noop rm on own lock still warns & exits non-zero!
+    do {
+        let uHandoffBin = root + "/u_handoff_mockbin"
+        try! fm.copyItem(atPath: mockBin, toPath: uHandoffBin)
+        let uHandoffMode = root + "/u_handoff_mode"
+        try! """
+        #!/bin/sh
+        for a in "$@"; do
+          if [ "$a" = "\(maintLock)" ]; then
+            hmode=""
+            [ -f "\(uHandoffMode)" ] && hmode="$(cat "\(uHandoffMode)")"
+            case "$hmode" in
+              stamped_b)
+                /bin/rm "$@" || exit $?
+                /bin/mkdir "\(maintLock)" && printf '%s\\n' "NEXT_OP_B" > "\(maintLock)/owner"
+                exit 0
+                ;;
+              unstamped_b)
+                /bin/rm "$@" || exit $?
+                /bin/mkdir "\(maintLock)"
+                exit 0
+                ;;
+              silent_noop_own)
+                exit 0
+                ;;
+            esac
+          fi
+        done
+        exec /bin/rm "$@"
+        """.write(toFile: uHandoffBin + "/rm", atomically: true, encoding: .utf8)
+        chmod(uHandoffBin + "/rm", 0o755)
+
+        for sh in posixTestShells {
+            // U8-1: Next holder already stamped NEXT_OP_B
+            populateInstalled()
+            try! "stamped_b".write(toFile: uHandoffMode, atomically: true, encoding: .utf8)
+            let (rcU81, errU81) = runShellWithMockPath(script, mockBinDir: uHandoffBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+            check(rcU81 == 0 && errU81.isEmpty,
+                  "Case U8-1(\(sh.name)) legitimate stamped handoff MUST exit 0 without warning (rc=\(rcU81), err=\(errU81))")
+            check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: sockPath),
+                  "Case U8-1(\(sh.name)) uninstall completed")
+            check(fm.fileExists(atPath: maintLock) &&
+                  ((try? String(contentsOfFile: maintLock + "/owner"))?.trimmingCharacters(in: .whitespacesAndNewlines) == "NEXT_OP_B"),
+                  "Case U8-1(\(sh.name)) next holder's lock & owner intact")
+            try? fm.removeItem(atPath: maintLock)
+
+            // U8-2: Next holder created maintLock via mkdir and has not written owner yet
+            populateInstalled()
+            try! "unstamped_b".write(toFile: uHandoffMode, atomically: true, encoding: .utf8)
+            let (rcU82, errU82) = runShellWithMockPath(script, mockBinDir: uHandoffBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+            check(rcU82 == 0 && errU82.isEmpty,
+                  "Case U8-2(\(sh.name)) legitimate unstamped handoff MUST exit 0 without warning (rc=\(rcU82), err=\(errU82))")
+            check(fm.fileExists(atPath: maintLock), "Case U8-2(\(sh.name)) next holder's lock dir survives")
+            try? fm.removeItem(atPath: maintLock)
+
+            // U8-3: Two real consecutive uninstall operations handing off lock cleanly
+            try? fm.removeItem(atPath: uHandoffMode)
+            populateInstalled()
+            let uHoldMarker = root + "/u_a_cleanup"
+            let uSpinMarker = root + "/u_b_spinning"
+            try? fm.removeItem(atPath: uHoldMarker)
+            try? fm.removeItem(atPath: uSpinMarker)
+            let uRealBin = root + "/u_real_handoff_\(sh.name)"
+            try? fm.removeItem(atPath: uRealBin)
+            try! fm.copyItem(atPath: mockBin, toPath: uRealBin)
+            try! """
+            #!/bin/sh
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ] && [ ! -f "\(uHoldMarker)" ]; then
+                touch "\(uHoldMarker)"
+                w=0
+                while [ ! -f "\(uSpinMarker)" ] && [ $w -lt 300 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+                exec /bin/rm "$@"
+              fi
+            done
+            exec /bin/rm "$@"
+            """.write(toFile: uRealBin + "/rm", atomically: true, encoding: .utf8)
+            chmod(uRealBin + "/rm", 0o755)
+
+            let uA = Process()
+            uA.executableURL = URL(fileURLWithPath: sh.path)
+            uA.arguments = sh.args + ["-c", script]
+            var uEnvA = ProcessInfo.processInfo.environment
+            uEnvA["PATH"] = "\(uRealBin):/usr/bin:/bin:/usr/sbin:/sbin"
+            uA.environment = uEnvA
+            let uErrA = Pipe()
+            uA.standardError = uErrA
+            uA.standardOutput = Pipe()
+            try! uA.run()
+
+            let dlUA = Date().addingTimeInterval(5.0)
+            while !fm.fileExists(atPath: uHoldMarker) && Date() < dlUA { usleep(2_000) }
+            check(fm.fileExists(atPath: uHoldMarker), "Case U8-3(\(sh.name)) Op A reached handoff point")
+
+            let uB = Process()
+            uB.executableURL = URL(fileURLWithPath: sh.path)
+            let uSpinCmd = """
+            touch '\(uSpinMarker)'; \
+            tries=0; \
+            while [ $tries -lt 500 ]; do \
+                if [ ! -e '\(maintLock)' ]; then break; fi; \
+                /bin/sleep 0.002; \
+                tries=$((tries + 1)); \
+            done; \
+            \(script)
+            """
+            uB.arguments = sh.args + ["-c", uSpinCmd]
+            var uEnvB = ProcessInfo.processInfo.environment
+            uEnvB["PATH"] = "\(mockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+            uB.environment = uEnvB
+            let uErrB = Pipe()
+            uB.standardError = uErrB
+            uB.standardOutput = Pipe()
+            try! uB.run()
+
+            let uErrAStr = String(data: uErrA.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let uErrBStr = String(data: uErrB.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            uA.waitUntilExit()
+            uB.waitUntilExit()
+            check(uA.terminationStatus == 0 && uErrAStr.isEmpty,
+                  "Case U8-3(\(sh.name)) Op A exited 0 cleanly (rc=\(uA.terminationStatus), err=\(uErrAStr))")
+            check(uB.terminationStatus == 0 && uErrBStr.isEmpty && !fm.fileExists(atPath: maintLock),
+                  "Case U8-3(\(sh.name)) Op B exited 0 cleanly (rc=\(uB.terminationStatus), err=\(uErrBStr))")
+
+            // U8-4: Silent no-op rm leaving own PID lock MUST still fail & warn
+            populateInstalled()
+            try! "silent_noop_own".write(toFile: uHandoffMode, atomically: true, encoding: .utf8)
+            let (rcU84, errU84) = runShellWithMockPath(script, mockBinDir: uHandoffBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+            check(rcU84 != 0 && errU84.contains("释放维护锁失败"),
+                  "Case U8-4(\(sh.name)) own unremoved lock MUST still fail & warn (rc=\(rcU84), err=\(errU84))")
+            try? fm.removeItem(atPath: maintLock)
+        }
+        try? fm.removeItem(atPath: uHandoffMode)
+        checkSentinels("Case U8")
+    }
+
+    // Case U9 (R4 P2 #2): Interrupt arriving right after mkdir created maintLock (before mkdir hands control back to script)
+    // across /bin/sh & /bin/bash --posix and SIGTERM/SIGINT:
+    //   Path 1 (acquired own lock): exits non-zero, cleans own lock, preserves installed files, immediate retry uninstalls cleanly!
+    //   Path 2 (another operation holds lock): exits non-zero, NEVER deletes other owner's lock!
+    do {
+        let uAcqBin     = root + "/u_acq_mockbin"
+        try! fm.copyItem(atPath: mockBin, toPath: uAcqBin)
+        let uAcqMarker  = root + "/u_acq_mkdir_done"
+        let uAcqRelease = root + "/u_acq_mkdir_release"
+        try! """
+        #!/bin/sh
+        /bin/mkdir "$@"
+        rc=$?
+        for a in "$@"; do
+          if [ "$a" = "\(maintLock)" ]; then
+            touch "\(uAcqMarker)"
+            w=0
+            while [ ! -f "\(uAcqRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
+          fi
+        done
+        exit $rc
+        """.write(toFile: uAcqBin + "/mkdir", atomically: true, encoding: .utf8)
+        chmod(uAcqBin + "/mkdir", 0o755)
+
+        for sh in posixTestShells {
+            for (sigName, sigNum, expRc) in [("SIGTERM", SIGTERM, Int32(143)), ("SIGINT", SIGINT, Int32(130))] {
+                // Path 1: Own lock acquired
+                try? fm.removeItem(atPath: maintLock)
+                try? fm.removeItem(atPath: uAcqMarker)
+                try? fm.removeItem(atPath: uAcqRelease)
+                populateInstalled()
+
+                let up1 = Process()
+                up1.executableURL = URL(fileURLWithPath: sh.path)
+                up1.arguments = sh.args + ["-c", script]
+                var uenv1 = ProcessInfo.processInfo.environment
+                uenv1["PATH"] = "\(uAcqBin):/usr/bin:/bin:/usr/sbin:/sbin"
+                up1.environment = uenv1
+                let uerr1 = Pipe()
+                up1.standardError = uerr1
+                up1.standardOutput = Pipe()
+                try! up1.run()
+
+                let udl1 = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: uAcqMarker) && Date() < udl1 { usleep(2_000) }
+                check(fm.fileExists(atPath: uAcqMarker) && fm.fileExists(atPath: maintLock),
+                      "Case U9-1(\(sh.name),\(sigName)) maintLock physically exists while mkdir holds control")
+                kill(up1.processIdentifier, sigNum)
+                usleep(15_000)
+                try! "1".write(toFile: uAcqRelease, atomically: true, encoding: .utf8)
+                _ = uerr1.fileHandleForReading.readDataToEndOfFile()
+                up1.waitUntilExit()
+
+                check(up1.terminationStatus == expRc,
+                      "Case U9-1(\(sh.name),\(sigName)) exits \(expRc) (got \(up1.terminationStatus))")
+                check(!fm.fileExists(atPath: maintLock),
+                      "Case U9-1(\(sh.name),\(sigName)) MUST clean newly acquired maintLock on early interrupt")
+                check(fm.fileExists(atPath: dstBin) && fm.fileExists(atPath: dstPlist) && fm.fileExists(atPath: stateFile),
+                      "Case U9-1(\(sh.name),\(sigName)) installed service untouched before body ran")
+                let (rcURetry, errURetry) = runShellWithMockPath(script, mockBinDir: mockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rcURetry == 0 && !fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: maintLock),
+                      "Case U9-1(\(sh.name),\(sigName)) immediate retry uninstall succeeds (rc=\(rcURetry), err=\(errURetry))")
+
+                // Path 2: Another operation already holds maintLock
+                try? fm.removeItem(atPath: uAcqMarker)
+                try? fm.removeItem(atPath: uAcqRelease)
+                populateInstalled()
+                try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+                try! "OTHER_ACTIVE_OP".write(toFile: maintLock + "/owner", atomically: true, encoding: .utf8)
+
+                let up2 = Process()
+                up2.executableURL = URL(fileURLWithPath: sh.path)
+                up2.arguments = sh.args + ["-c", script]
+                up2.environment = uenv1
+                let uerr2 = Pipe()
+                up2.standardError = uerr2
+                up2.standardOutput = Pipe()
+                try! up2.run()
+
+                let udl2 = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: uAcqMarker) && Date() < udl2 { usleep(2_000) }
+                check(fm.fileExists(atPath: uAcqMarker), "Case U9-2(\(sh.name),\(sigName)) reached mkdir barrier while busy")
+                kill(up2.processIdentifier, sigNum)
+                usleep(15_000)
+                try! "1".write(toFile: uAcqRelease, atomically: true, encoding: .utf8)
+                _ = uerr2.fileHandleForReading.readDataToEndOfFile()
+                up2.waitUntilExit()
+
+                check(up2.terminationStatus == expRc,
+                      "Case U9-2(\(sh.name),\(sigName)) exits \(expRc) (got \(up2.terminationStatus))")
+                check(fm.fileExists(atPath: maintLock) &&
+                      (try? String(contentsOfFile: maintLock + "/owner")) == "OTHER_ACTIVE_OP",
+                      "Case U9-2(\(sh.name),\(sigName)) MUST NEVER delete another operation's maintLock")
+                check(fm.fileExists(atPath: dstBin) && fm.fileExists(atPath: dstPlist) && fm.fileExists(atPath: stateFile),
+                      "Case U9-2(\(sh.name),\(sigName)) service files untouched")
+                try! fm.removeItem(atPath: maintLock)
+            }
+        }
+        checkSentinels("Case U9")
+    }
+
+    print("  [OK] DaemonManager real isolated uninstall script (normal, repeat, busy lock, stop fail, partial delete + retry, SIGTERM, handoff, early INT/TERM, sentinels)")
 }
 
 func testDaemonScriptsSyntaxAndLockInvariant() {
@@ -1356,22 +1838,25 @@ func testDaemonScriptsSyntaxAndLockInvariant() {
     check(!inst.contains("cnwow-patcher.pid"), "install must NEVER touch /var/run/cnwow-patcher.pid")
     check(!inst.contains("/tmp/fake.plist"), "install must not stage plist in /tmp")
     check(!uninst.contains("/tmp/cnwow-patcher"), "zero legacy /tmp references in uninstall")
-    check(inst.contains("trap 'on_signal 143' TERM;"), "install traps TERM via critical-aware handler")
-    check(inst.contains("trap 'on_signal 130' INT;"), "install traps INT via critical-aware handler")
-    check(uninst.contains("trap 'exit 143' TERM;"), "uninstall traps TERM to exit immediately (#02)")
+    check(inst.contains("trap 'on_signal 143 $?' TERM;"), "install traps TERM via acquisition- & critical-aware handler")
+    check(inst.contains("trap 'on_signal 130 $?' INT;"), "install traps INT via acquisition- & critical-aware handler")
+    check(uninst.contains("trap 'on_signal 143 $?' TERM;"), "uninstall traps TERM via acquisition-aware handler")
+    check(uninst.contains("trap 'on_signal 130 $?' INT;"), "uninstall traps INT via acquisition-aware handler")
     check(inst.contains("pkill -9 -u 0 -x com.cnwow.patcher.helper"), "install stop snippet has SIGKILL fallback for legacy helpers")
     let plistXML = DaemonManager.makeLaunchDaemonPlistXML()
     check(plistXML.contains("AssociatedBundleIdentifiers") && plistXML.contains("com.cnwow.patcher.mac"), "LaunchDaemon plist declares AssociatedBundleIdentifiers")
 
-    for (name, script) in [("uninstall", uninst), ("install", inst)] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-n", "-c", script]
-        try! p.run()
-        p.waitUntilExit()
-        check(p.terminationStatus == 0, "\(name) script failed /bin/sh -n")
+    for sh in posixTestShells {
+        for (name, script) in [("uninstall", uninst), ("install", inst)] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: sh.path)
+            p.arguments = sh.args + ["-n", "-c", script]
+            try! p.run()
+            p.waitUntilExit()
+            check(p.terminationStatus == 0, "\(name) script failed \(sh.name) -n")
+        }
     }
-    print("  [OK] DaemonManager scripts pass /bin/sh -n & preserve flock lockfile invariant")
+    print("  [OK] DaemonManager scripts pass /bin/sh -n & /bin/bash --posix -n & preserve flock lockfile invariant")
 }
 
 func testHelperClientSecurityAndEofFraming() {

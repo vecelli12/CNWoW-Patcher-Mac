@@ -374,8 +374,9 @@ enum DaemonManager {
         """
     }
 
-    /// Strict set -e uninstall script with atomic maintenance lock; stops service, verifies removal,
-    /// verifies lock release, and NEVER unlinks /var/run/cnwow-patcher.pid.
+    /// Strict set -e uninstall script with atomic maintenance lock; guards lock acquisition against INT/TERM,
+    /// stops service, verifies removal, verifies own lock release without false-failing on handoff,
+    /// and NEVER unlinks /var/run/cnwow-patcher.pid.
     static func makeUninstallScript(
         dstBin: String = kPrivilegedHelperPath,
         dstPlist: String = kLaunchDaemonPlist,
@@ -383,24 +384,39 @@ enum DaemonManager {
         label: String = kLaunchDaemonLabel,
         maintLock: String = kMaintLockDir
     ) -> String {
-        let stop     = makeStopHelpersSnippet(label: label)
-        let qDstBin  = shellSingleQuote(dstBin)
-        let qPlist   = shellSingleQuote(dstPlist)
-        let qSock    = shellSingleQuote(sockPath)
-        let qLock    = shellSingleQuote(maintLock)
+        let stop       = makeStopHelpersSnippet(label: label)
+        let qDstBin    = shellSingleQuote(dstBin)
+        let qPlist     = shellSingleQuote(dstPlist)
+        let qSock      = shellSingleQuote(sockPath)
+        let qLock      = shellSingleQuote(maintLock)
+        let qLockOwner = shellSingleQuote(maintLock + "/owner")
         return """
         set -e; \
-        if ! mkdir \(qLock) 2>/dev/null; then \
-            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
-        fi; \
+        lock_held=0; \
+        wrote_owner=0; \
+        acquiring_lock=1; \
+        pending_sig_rc=0; \
         uninstalled=0; \
         cleanup_exit() { \
             exit_rc=$?; \
             set +e; \
             trap '' INT TERM; \
             lock_err=0; \
-            if ! rm -rf \(qLock) || [ -e \(qLock) ] || [ -L \(qLock) ]; then \
-                lock_err=1; \
+            if [ "$lock_held" -eq 1 ]; then \
+                pre_owner=""; \
+                if [ -f \(qLockOwner) ]; then pre_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                if [ "$wrote_owner" -eq 1 ] && [ -n "$pre_owner" ] && [ "$pre_owner" != "$$" ]; then \
+                    :; \
+                elif ! rm -rf \(qLock); then \
+                    cur_owner=""; \
+                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                    if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                elif [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                    cur_owner=""; \
+                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; \
+                    elif [ "$wrote_owner" -eq 0 ] && [ -z "$cur_owner" ]; then lock_err=1; fi; \
+                fi; \
             fi; \
             if [ "$lock_err" -ne 0 ]; then \
                 if [ "$uninstalled" -eq 1 ]; then \
@@ -412,9 +428,32 @@ enum DaemonManager {
             fi; \
             exit "$exit_rc"; \
         }; \
+        on_signal() { \
+            sig_rc=$1; \
+            prev_rc=${2:-0}; \
+            if [ "$acquiring_lock" -eq 1 ]; then \
+                pending_sig_rc=$sig_rc; \
+                return "$prev_rc"; \
+            fi; \
+            trap '' INT TERM; \
+            exit "$sig_rc"; \
+        }; \
         trap cleanup_exit EXIT; \
-        trap 'exit 130' INT; \
-        trap 'exit 143' TERM; \
+        trap 'on_signal 130 $?' INT; \
+        trap 'on_signal 143 $?' TERM; \
+        set +e; \
+        if [ "$pending_sig_rc" -eq 0 ] && (trap '' INT TERM; exec mkdir \(qLock) 2>/dev/null); then \
+            lock_held=1; \
+            if [ "$pending_sig_rc" -eq 0 ] && printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
+        fi; \
+        acquiring_lock=0; \
+        set -e; \
+        if [ "$pending_sig_rc" -ne 0 ]; then \
+            exit "$pending_sig_rc"; \
+        fi; \
+        if [ "$lock_held" -eq 0 ]; then \
+            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
+        fi; \
         \(stop); \
         rm -f \(qPlist) \(qDstBin) \(qSock) 2>/dev/null || true; \
         if [ -e \(qPlist) ] || [ -L \(qPlist) ] || [ -e \(qDstBin) ] || [ -L \(qDstBin) ] || [ -e \(qSock) ] || [ -L \(qSock) ]; then \
@@ -425,13 +464,13 @@ enum DaemonManager {
     }
 
     /// Transactional install/upgrade script:
-    ///   0. Acquire atomic root maintenance lock (rejects concurrent window/menu/multi-account installs).
+    ///   0. Register EXIT/INT/TERM handlers before acquiring atomic root maintenance lock with PID owner stamp.
     ///   1. Preserve any prior .bak recovery copy from an earlier incomplete rollback; use per-tx backup paths if needed.
     ///   2. Copy helper into root-owned dir & verify embedded SHA-256 + codesign (no blind re-signing);
     ///      write fixed LaunchDaemon plist directly into root-owned /Library/LaunchDaemons (no /tmp plist!).
     ///   3. Backup existing binary + plist when upgrading, stop old service, swap files, and launchctl bootstrap.
-    ///   4. On failure/signal before commit: idempotently roll back without deleting prior .bak; on exit cleanup failure,
-    ///      always report error and still release maintLock; NEVER unlink PID lockfile.
+    ///   4. On failure/signal before commit: idempotently roll back without deleting prior .bak; on exit cleanup,
+    ///      verify own lock release without false-failing on legitimate handoff; NEVER unlink PID lockfile.
     static func makeInstallScript(
         srcBin: String,
         expectedSHA256: String = kExpectedHelperSHA256,
@@ -455,11 +494,13 @@ enum DaemonManager {
         let qStagedPlist = shellSingleQuote(dstPlist + ".new")
         let qBakPlist    = shellSingleQuote(dstPlist + ".bak")
         let qLock        = shellSingleQuote(maintLock)
+        let qLockOwner   = shellSingleQuote(maintLock + "/owner")
         return """
         set -e; \
-        if ! mkdir \(qLock) 2>/dev/null; then \
-            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
-        fi; \
+        lock_held=0; \
+        wrote_owner=0; \
+        acquiring_lock=1; \
+        pending_sig_rc=0; \
         in_critical=0; \
         in_bootstrap=0; \
         committed=0; \
@@ -471,10 +512,8 @@ enum DaemonManager {
         prev_bak_plist=0; \
         own_bak_bin=0; \
         own_bak_plist=0; \
-        if [ -e \(qBakBin) ] || [ -L \(qBakBin) ]; then prev_bak_bin=1; fi; \
-        if [ -e \(qBakPlist) ] || [ -L \(qBakPlist) ]; then prev_bak_plist=1; fi; \
-        if [ "$prev_bak_bin" -eq 1 ]; then cur_bak_bin=\(qBakBin).tx.$$; else cur_bak_bin=\(qBakBin); fi; \
-        if [ "$prev_bak_plist" -eq 1 ]; then cur_bak_plist=\(qBakPlist).tx.$$; else cur_bak_plist=\(qBakPlist); fi; \
+        cur_bak_bin=\(qBakBin); \
+        cur_bak_plist=\(qBakPlist); \
         cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist) || true; }; \
         cleanup_exit() { \
             exit_rc=$?; \
@@ -482,20 +521,33 @@ enum DaemonManager {
             trap '' INT TERM; \
             clean_err=0; \
             lock_err=0; \
-            if ! rm -f \(qStagedBin) \(qStagedPlist); then clean_err=1; fi; \
-            if [ "$committed" -eq 1 ]; then \
-                if ! rm -f \(qBakBin) \(qBakPlist); then clean_err=1; fi; \
-                for tx_bak in \(qBakBin).tx.* \(qBakPlist).tx.*; do \
-                    if [ -e "$tx_bak" ] || [ -L "$tx_bak" ]; then \
-                        if ! rm -f "$tx_bak"; then clean_err=1; fi; \
-                    fi; \
-                done; \
-            elif [ "$rolling_back" -eq 0 ]; then \
-                if [ "$own_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
-                if [ "$own_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
-            fi; \
-            if ! rm -rf \(qLock) || [ -e \(qLock) ] || [ -L \(qLock) ]; then \
-                lock_err=1; \
+            if [ "$lock_held" -eq 1 ]; then \
+                if ! rm -f \(qStagedBin) \(qStagedPlist); then clean_err=1; fi; \
+                if [ "$committed" -eq 1 ]; then \
+                    if ! rm -f \(qBakBin) \(qBakPlist); then clean_err=1; fi; \
+                    for tx_bak in \(qBakBin).tx.* \(qBakPlist).tx.*; do \
+                        if [ -e "$tx_bak" ] || [ -L "$tx_bak" ]; then \
+                            if ! rm -f "$tx_bak"; then clean_err=1; fi; \
+                        fi; \
+                    done; \
+                elif [ "$rolling_back" -eq 0 ]; then \
+                    if [ "$own_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
+                    if [ "$own_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
+                fi; \
+                pre_owner=""; \
+                if [ -f \(qLockOwner) ]; then pre_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                if [ "$wrote_owner" -eq 1 ] && [ -n "$pre_owner" ] && [ "$pre_owner" != "$$" ]; then \
+                    :; \
+                elif ! rm -rf \(qLock); then \
+                    cur_owner=""; \
+                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                    if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                elif [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                    cur_owner=""; \
+                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; \
+                    elif [ "$wrote_owner" -eq 0 ] && [ -z "$cur_owner" ]; then lock_err=1; fi; \
+                fi; \
             fi; \
             if [ "$clean_err" -ne 0 ] && [ "$lock_err" -ne 0 ]; then \
                 if [ "$committed" -eq 1 ]; then \
@@ -564,6 +616,11 @@ enum DaemonManager {
         }; \
         on_signal() { \
             sig_rc=$1; \
+            prev_rc=${2:-0}; \
+            if [ "$acquiring_lock" -eq 1 ]; then \
+                pending_sig_rc=$sig_rc; \
+                return "$prev_rc"; \
+            fi; \
             trap '' INT TERM; \
             if [ "$committed" -eq 1 ]; then \
                 echo "新版后台服务已部署，收尾阶段收到中断信号，请等待版本握手校验" >&2; \
@@ -582,8 +639,25 @@ enum DaemonManager {
             exit "$sig_rc"; \
         }; \
         trap cleanup_exit EXIT; \
-        trap 'on_signal 130' INT; \
-        trap 'on_signal 143' TERM; \
+        trap 'on_signal 130 $?' INT; \
+        trap 'on_signal 143 $?' TERM; \
+        set +e; \
+        if [ "$pending_sig_rc" -eq 0 ] && (trap '' INT TERM; exec mkdir \(qLock) 2>/dev/null); then \
+            lock_held=1; \
+            if [ "$pending_sig_rc" -eq 0 ] && printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
+        fi; \
+        acquiring_lock=0; \
+        set -e; \
+        if [ "$pending_sig_rc" -ne 0 ]; then \
+            exit "$pending_sig_rc"; \
+        fi; \
+        if [ "$lock_held" -eq 0 ]; then \
+            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
+        fi; \
+        if [ -e \(qBakBin) ] || [ -L \(qBakBin) ]; then prev_bak_bin=1; fi; \
+        if [ -e \(qBakPlist) ] || [ -L \(qBakPlist) ]; then prev_bak_plist=1; fi; \
+        if [ "$prev_bak_bin" -eq 1 ]; then cur_bak_bin=\(qBakBin).tx.$$; else cur_bak_bin=\(qBakBin); fi; \
+        if [ "$prev_bak_plist" -eq 1 ]; then cur_bak_plist=\(qBakPlist).tx.$$; else cur_bak_plist=\(qBakPlist); fi; \
         mkdir -p \(qDstDir); \
         rm -f \(qStagedBin) \(qStagedPlist); \
         if ! (cp \(qSrcBin) \(qStagedBin) && chown root:wheel \(qStagedBin) && chmod 755 \(qStagedBin)); then \
