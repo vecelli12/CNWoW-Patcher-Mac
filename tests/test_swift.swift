@@ -728,7 +728,169 @@ func testTransactionalUpgradeAndRollback() {
           "Case 8 staging, backup & lock cleaned")
 
     try? fm.removeItem(atPath: root)
-    print("  [OK] DaemonManager transactional upgrade (SHA-256 gate, no /tmp plist, maint lock, rollback, fresh cleanup, happy path)")
+    print("  [OK] DaemonManager transactional upgrade (SHA-256 gate, no /tmp plist, maint lock, rollback, critical INT/TERM, fresh cleanup, happy path)")
+}
+
+func testRealUninstallScriptExecution() {
+    let fm = FileManager.default
+    let root = (NSTemporaryDirectory() as NSString).appendingPathComponent("cnwow-uninst-test-\(getpid())")
+    try? fm.removeItem(atPath: root)
+    defer { try? fm.removeItem(atPath: root) }
+
+    let mockBin     = root + "/mockbin"
+    let binDir      = root + "/helpers"
+    let plistDir    = root + "/daemons"
+    let runDir      = root + "/run"
+    let supportDir  = root + "/support"
+    let dstBin      = binDir + "/com.cnwow.patcher.helper"
+    let dstPlist    = plistDir + "/com.cnwow.patcher.helper.plist"
+    let sockPath    = runDir + "/cnwow-patcher.sock"
+    let maintLock   = runDir + "/maint.lock"
+    let sentinelPid = runDir + "/cnwow-patcher.pid"
+    let sentinelTsv = supportDir + "/offsets.tsv"
+    let stateFile   = root + "/service.state"
+    let stuckFlag   = root + "/stuck_service"
+    let slowBootout = root + "/slow_bootout"
+    let bootMarker  = root + "/in_bootout"
+
+    for d in [mockBin, binDir, plistDir, runDir, supportDir] {
+        try! fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+    }
+
+    func writeExec(_ name: String, _ body: String) {
+        let path = mockBin + "/" + name
+        try! body.write(toFile: path, atomically: true, encoding: .utf8)
+        chmod(path, 0o755)
+    }
+
+    writeExec("sleep", "#!/bin/sh\nexit 0\n")
+    writeExec("pgrep", """
+    #!/bin/sh
+    [ -f "\(stuckFlag)" ] && exit 0
+    exit 1
+    """)
+    writeExec("pkill", "#!/bin/sh\nexit 0\n")
+    writeExec("launchctl", """
+    #!/bin/sh
+    case "$1" in
+      bootout)
+        if [ -f "\(slowBootout)" ]; then
+          touch "\(bootMarker)"
+          /bin/sleep 0.25
+        fi
+        if [ ! -f "\(stuckFlag)" ]; then
+          rm -f "\(stateFile)"
+        fi
+        exit 0
+        ;;
+      print)
+        [ -f "\(stateFile)" ]
+        exit $?
+        ;;
+    esac
+    exit 0
+    """)
+
+    try! "1234 567890\n".write(toFile: sentinelPid, atomically: true, encoding: .utf8)
+    try! "UUID-TEST\t0x1000\t0x1008\n".write(toFile: sentinelTsv, atomically: true, encoding: .utf8)
+
+    func populateInstalled() {
+        try! "BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! "<plist>OLD</plist>\n".write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! "SOCK".write(toFile: sockPath, atomically: true, encoding: .utf8)
+        try! "RUNNING".write(toFile: stateFile, atomically: true, encoding: .utf8)
+    }
+    func checkSentinels(_ ctx: String) {
+        check((try? String(contentsOfFile: sentinelPid)) == "1234 567890\n", "\(ctx): PID lock sentinel must be preserved")
+        check((try? String(contentsOfFile: sentinelTsv)) == "UUID-TEST\t0x1000\t0x1008\n", "\(ctx): offsets.tsv sentinel must be preserved")
+    }
+
+    let script = DaemonManager.makeUninstallScript(
+        dstBin: dstBin, dstPlist: dstPlist, sockPath: sockPath, maintLock: maintLock
+    )
+
+    // Case U1: Normal uninstall stops service, removes helper/plist/sock, cleans lock, preserves sentinels
+    populateInstalled()
+    let (rc1, err1) = runShellWithMockPath(script, mockBinDir: mockBin)
+    check(rc1 == 0, "Case U1 normal uninstall rc=0 (got \(rc1), err=\(err1))")
+    check(!fm.fileExists(atPath: stateFile), "Case U1 service stopped")
+    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: sockPath),
+          "Case U1 helper/plist/sock removed")
+    check(!fm.fileExists(atPath: maintLock), "Case U1 maintLock cleaned")
+    checkSentinels("Case U1")
+
+    // Case U2: Repeat uninstall is idempotent (rc=0) and preserves sentinels
+    let (rc2, err2) = runShellWithMockPath(script, mockBinDir: mockBin)
+    check(rc2 == 0, "Case U2 repeat uninstall rc=0 (got \(rc2), err=\(err2))")
+    check(!fm.fileExists(atPath: maintLock), "Case U2 maintLock cleaned")
+    checkSentinels("Case U2")
+
+    // Case U3: Maintenance lock held by another operation -> fails cleanly WITHOUT deleting other's lock or files
+    populateInstalled()
+    try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+    let lockOwner = maintLock + "/owner"
+    try! "OTHER".write(toFile: lockOwner, atomically: true, encoding: .utf8)
+    let (rc3, err3) = runShellWithMockPath(script, mockBinDir: mockBin)
+    check(rc3 != 0 && err3.contains("正在进行中"), "Case U3 busy lock rejected (rc=\(rc3), err=\(err3))")
+    check(fm.fileExists(atPath: maintLock) && (try? String(contentsOfFile: lockOwner)) == "OTHER",
+          "Case U3 MUST NOT delete another operation's maintenance lock")
+    check(fm.fileExists(atPath: stateFile) && fm.fileExists(atPath: dstBin) && fm.fileExists(atPath: dstPlist),
+          "Case U3 must not touch running service or files")
+    try! fm.removeItem(atPath: maintLock)
+    checkSentinels("Case U3")
+
+    // Case U4: Stop failure (stuck service) -> exits non-zero BEFORE removing files, cleans own lock
+    populateInstalled()
+    try! "1".write(toFile: stuckFlag, atomically: true, encoding: .utf8)
+    let (rc4, err4) = runShellWithMockPath(script, mockBinDir: mockBin)
+    try? fm.removeItem(atPath: stuckFlag)
+    check(rc4 != 0 && err4.contains("旧后台服务未能停止"), "Case U4 stop failure error (rc=\(rc4), err=\(err4))")
+    check(fm.fileExists(atPath: stateFile) && fm.fileExists(atPath: dstBin) &&
+          fm.fileExists(atPath: dstPlist) && fm.fileExists(atPath: sockPath),
+          "Case U4 must NOT delete files when service fails to stop")
+    check(!fm.fileExists(atPath: maintLock), "Case U4 own maintLock cleaned")
+    checkSentinels("Case U4")
+
+    // Case U5: Partial file delete failure (read-only plistDir) -> exits non-zero with clear error, cleans lock, retry succeeds
+    populateInstalled()
+    chmod(plistDir, 0o555)
+    let (rc5, err5) = runShellWithMockPath(script, mockBinDir: mockBin)
+    chmod(plistDir, 0o755)
+    check(rc5 != 0, "Case U5 partial delete failure must exit non-zero (got \(rc5))")
+    check(err5.contains("部分后台服务文件未能删除，卸载未完成"), "Case U5 clear visible error (got: '\(err5)')")
+    check(fm.fileExists(atPath: dstPlist), "Case U5 locked plist still present")
+    check(!fm.fileExists(atPath: maintLock), "Case U5 maintLock cleaned")
+    checkSentinels("Case U5")
+    // Retry after directory writable again must complete cleanly
+    let (rc5r, err5r) = runShellWithMockPath(script, mockBinDir: mockBin)
+    check(rc5r == 0 && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: maintLock),
+          "Case U5 retry after unlock succeeds (rc=\(rc5r), err=\(err5r))")
+    checkSentinels("Case U5 retry")
+
+    // Case U6: SIGTERM during uninstall -> exits 143 and cleans own lock
+    populateInstalled()
+    try! "1".write(toFile: slowBootout, atomically: true, encoding: .utf8)
+    try? fm.removeItem(atPath: bootMarker)
+    let tp = Process()
+    tp.executableURL = URL(fileURLWithPath: "/bin/sh")
+    tp.arguments = ["-c", script]
+    var tenv = ProcessInfo.processInfo.environment
+    tenv["PATH"] = "\(mockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+    tp.environment = tenv
+    tp.standardError = Pipe()
+    tp.standardOutput = Pipe()
+    try! tp.run()
+    let dl = Date().addingTimeInterval(2.0)
+    while !fm.fileExists(atPath: bootMarker) && Date() < dl { usleep(10_000) }
+    check(fm.fileExists(atPath: bootMarker), "Case U6 reached bootout")
+    kill(tp.processIdentifier, SIGTERM)
+    tp.waitUntilExit()
+    try? fm.removeItem(atPath: slowBootout)
+    check(tp.terminationStatus == 143, "Case U6 SIGTERM exits 143 (got \(tp.terminationStatus))")
+    check(!fm.fileExists(atPath: maintLock), "Case U6 maintLock cleaned on SIGTERM")
+    checkSentinels("Case U6")
+
+    print("  [OK] DaemonManager real isolated uninstall script (normal, repeat, busy lock, stop fail, partial delete + retry, SIGTERM, sentinels)")
 }
 
 func testDaemonScriptsSyntaxAndLockInvariant() {
@@ -880,6 +1042,7 @@ struct SwiftTestRunner {
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()
+        testRealUninstallScriptExecution()
         testHelperClientSecurityAndEofFraming()
         print("=== SWIFT TESTS: ALL PASSED ===")
     }

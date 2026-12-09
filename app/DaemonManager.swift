@@ -62,8 +62,8 @@ enum DaemonManager {
         trap 'exit 130' INT; \
         trap 'exit 143' TERM; \
         \(stop); \
-        rm -f \(qPlist) \(qDstBin) \(qSock); \
-        if [ -e \(qPlist) ] || [ -e \(qDstBin) ] || [ -e \(qSock) ]; then \
+        rm -f \(qPlist) \(qDstBin) \(qSock) 2>/dev/null || true; \
+        if [ -e \(qPlist) ] || [ -L \(qPlist) ] || [ -e \(qDstBin) ] || [ -L \(qDstBin) ] || [ -e \(qSock) ] || [ -L \(qSock) ]; then \
             echo "部分后台服务文件未能删除，卸载未完成" >&2; exit 1; \
         fi
         """
