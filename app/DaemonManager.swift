@@ -200,7 +200,7 @@ struct DaemonLifecycleSession {
                 logs: logs,
                 shouldVerifyHandshake: false,
                 verifyGen: daemonVerifyGen,
-                shouldReconnectOnly: msg.contains("已自动回滚并恢复旧版服务")
+                shouldReconnectOnly: msg.contains("已自动回滚并恢复旧版服务") || msg.contains("旧版服务已恢复注册")
             )
         case .incompleteRecovery(let msg):
             requestedBattleNetForInstall = false
@@ -511,8 +511,47 @@ enum DaemonManager {
         return .unknown
     }
 
+    private static func pathExistsIncludingBrokenSymlink(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    /// True if ANY owned LaunchDaemon runtime or transaction artifact exists on disk
+    /// (plist, privileged helper, socket, .new, .bak, or .bak.tx.*), so partial uninstalls
+    /// keep retry-uninstall / reinstall accessible until cleanup completes.
+    /// Intentionally ignores /var/run/cnwow-patcher.pid and offsets.tsv.
+    static func hasInstalledDaemonArtifacts(
+        dstPlist: String = kLaunchDaemonPlist,
+        dstBin: String = kPrivilegedHelperPath,
+        sockPath: String = kSockPath
+    ) -> Bool {
+        let fixedPaths = [
+            dstPlist, dstBin, sockPath,
+            dstPlist + ".new", dstPlist + ".bak",
+            dstBin + ".new", dstBin + ".bak"
+        ]
+        for p in fixedPaths {
+            if pathExistsIncludingBrokenSymlink(p) {
+                return true
+            }
+        }
+        for base in [dstPlist, dstBin] {
+            let url = URL(fileURLWithPath: base)
+            let dirPath = url.deletingLastPathComponent().path
+            let txPrefix = url.lastPathComponent + ".bak.tx."
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) {
+                for name in entries where name.hasPrefix(txPrefix) {
+                    if pathExistsIncludingBrokenSymlink((dirPath as NSString).appendingPathComponent(name)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     static var isLaunchDaemonInstalled: Bool {
-        FileManager.default.fileExists(atPath: kLaunchDaemonPlist)
+        hasInstalledDaemonArtifacts()
     }
 
     static func classifyUninstallResult(ok: Bool, stderr: String) -> DaemonUninstallOutcome {
@@ -541,12 +580,40 @@ enum DaemonManager {
             return .incompleteRecovery(message: trimmed)
         }
         if trimmed.contains("已自动回滚并恢复旧版服务")
+            || trimmed.contains("旧版服务已恢复注册")
             || trimmed.contains("已自动回滚并还原原有后台文件")
             || trimmed.contains("已自动回滚并还原原有残余后台文件")
             || trimmed.contains("已清理未完成的安装文件") {
             return .rolledBack(message: trimmed)
         }
         return .failedBeforeCommit(message: trimmed)
+    }
+
+    /// Diagnose an unacquired maintenance lock directory, distinguishing an active owner PID from
+    /// a determinably stale leftover lock (never auto-breaking or touching the helper PID lockfile).
+    private static func makeMaintLockBusySnippet(qLock: String, qLockOwner: String) -> String {
+        return """
+        owner_pid=""; \
+        if [ -f \(qLockOwner) ]; then owner_pid="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+        if [ -z "$owner_pid" ]; then \
+            sleep 0.1; \
+            if [ -f \(qLockOwner) ]; then owner_pid="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+        fi; \
+        case "$owner_pid" in \
+            ''|*[!0-9]*) owner_is_num=0 ;; \
+            *) owner_is_num=1 ;; \
+        esac; \
+        if [ "$owner_is_num" -eq 1 ]; then \
+            if kill -0 "$owner_pid" 2>/dev/null || ps -p "$owner_pid" >/dev/null 2>&1; then \
+                echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; \
+            else \
+                printf '检测到上次维护异常中断遗留的过期维护锁（原进程 PID %s 已不存在），请手动清理维护锁目录后重试：%s\\n' "$owner_pid" \(qLock) >&2; \
+            fi; \
+        else \
+            printf '检测到异常或遗留的维护锁目录（缺少有效所有者记录），请确认无维护操作在运行后手动清理维护锁目录并重试：%s\\n' \(qLock) >&2; \
+        fi; \
+        exit 1
+        """
     }
 
     static func makeStopHelpersSnippet(label: String = kLaunchDaemonLabel) -> String {
@@ -588,12 +655,17 @@ enum DaemonManager {
         label: String = kLaunchDaemonLabel,
         maintLock: String = kMaintLockDir
     ) -> String {
-        let stop       = makeStopHelpersSnippet(label: label)
-        let qDstBin    = shellSingleQuote(dstBin)
-        let qPlist     = shellSingleQuote(dstPlist)
-        let qSock      = shellSingleQuote(sockPath)
-        let qLock      = shellSingleQuote(maintLock)
-        let qLockOwner = shellSingleQuote(maintLock + "/owner")
+        let stop         = makeStopHelpersSnippet(label: label)
+        let qDstBin      = shellSingleQuote(dstBin)
+        let qStagedBin   = shellSingleQuote(dstBin + ".new")
+        let qBakBin      = shellSingleQuote(dstBin + ".bak")
+        let qPlist       = shellSingleQuote(dstPlist)
+        let qStagedPlist = shellSingleQuote(dstPlist + ".new")
+        let qBakPlist    = shellSingleQuote(dstPlist + ".bak")
+        let qSock        = shellSingleQuote(sockPath)
+        let qLock        = shellSingleQuote(maintLock)
+        let qLockOwner   = shellSingleQuote(maintLock + "/owner")
+        let lockBusy     = makeMaintLockBusySnippet(qLock: qLock, qLockOwner: qLockOwner)
         return """
         set -e; \
         lock_held=0; \
@@ -657,11 +729,23 @@ enum DaemonManager {
             exit "$pending_sig_rc"; \
         fi; \
         if [ "$lock_held" -eq 0 ]; then \
-            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
+            \(lockBusy); \
         fi; \
         \(stop); \
-        rm -f \(qPlist) \(qDstBin) \(qSock) 2>/dev/null || true; \
-        if [ -e \(qPlist) ] || [ -L \(qPlist) ] || [ -e \(qDstBin) ] || [ -L \(qDstBin) ] || [ -e \(qSock) ] || [ -L \(qSock) ]; then \
+        rm -f \(qPlist) \(qDstBin) \(qSock) \(qStagedPlist) \(qBakPlist) \(qStagedBin) \(qBakBin) 2>/dev/null || true; \
+        for tx_f in \(qBakPlist).tx.* \(qBakBin).tx.*; do \
+            if [ -e "$tx_f" ] || [ -L "$tx_f" ]; then rm -f "$tx_f" 2>/dev/null || true; fi; \
+        done; \
+        rem_err=0; \
+        if [ -e \(qPlist) ] || [ -L \(qPlist) ] || [ -e \(qDstBin) ] || [ -L \(qDstBin) ] || [ -e \(qSock) ] || [ -L \(qSock) ] \
+            || [ -e \(qStagedPlist) ] || [ -L \(qStagedPlist) ] || [ -e \(qBakPlist) ] || [ -L \(qBakPlist) ] \
+            || [ -e \(qStagedBin) ] || [ -L \(qStagedBin) ] || [ -e \(qBakBin) ] || [ -L \(qBakBin) ]; then \
+            rem_err=1; \
+        fi; \
+        for tx_f in \(qBakPlist).tx.* \(qBakBin).tx.*; do \
+            if [ -e "$tx_f" ] || [ -L "$tx_f" ]; then rem_err=1; fi; \
+        done; \
+        if [ "$rem_err" -ne 0 ]; then \
             echo "部分后台服务文件未能删除，卸载未完成" >&2; exit 1; \
         fi; \
         uninstalled=1
@@ -699,6 +783,7 @@ enum DaemonManager {
         let qBakPlist    = shellSingleQuote(dstPlist + ".bak")
         let qLock        = shellSingleQuote(maintLock)
         let qLockOwner   = shellSingleQuote(maintLock + "/owner")
+        let lockBusy     = makeMaintLockBusySnippet(qLock: qLock, qLockOwner: qLockOwner)
         return """
         set -e; \
         lock_held=0; \
@@ -706,6 +791,7 @@ enum DaemonManager {
         acquiring_lock=1; \
         pending_sig_rc=0; \
         in_critical=0; \
+        in_recover_old=0; \
         in_bootstrap=0; \
         committed=0; \
         rolling_back=0; \
@@ -842,6 +928,16 @@ enum DaemonManager {
                 echo "新版后台服务已部署，收尾阶段收到中断信号，请等待版本握手校验" >&2; \
                 exit "$sig_rc"; \
             fi; \
+            if [ "$in_recover_old" -eq 1 ]; then \
+                in_recover_old=0; \
+                in_critical=0; \
+                if launchctl print \(qLabel) >/dev/null 2>&1; then \
+                    echo "旧后台服务停止超时，恢复过程中收到中断信号，但旧版服务已恢复注册" >&2; \
+                else \
+                    echo "旧后台服务停止超时，恢复旧版服务注册过程中被中断而未能自动恢复，请点击「重装后台服务」或卸载后重装" >&2; \
+                fi; \
+                exit "$sig_rc"; \
+            fi; \
             if [ "$in_critical" -eq 1 ]; then \
                 rollback_and_fail "$sig_rc" "安装/更新过程被中断，"; \
             fi; \
@@ -861,7 +957,7 @@ enum DaemonManager {
             exit "$pending_sig_rc"; \
         fi; \
         if [ "$lock_held" -eq 0 ]; then \
-            echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
+            \(lockBusy); \
         fi; \
         if [ -e \(qBakBin) ] || [ -L \(qBakBin) ]; then prev_bak_bin=1; fi; \
         if [ -e \(qBakPlist) ] || [ -L \(qBakPlist) ]; then prev_bak_plist=1; fi; \
@@ -945,21 +1041,32 @@ enum DaemonManager {
                 if pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
                     || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then proc_still_alive=1; fi; \
             fi; \
-            in_critical=0; \
             if [ "$had_old_svc" -eq 1 ] && [ "$svc_still_reg" -eq 0 ]; then \
+                in_recover_old=1; \
+                in_critical=0; \
                 if [ "$proc_still_alive" -eq 0 ] && [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
                     if launchctl bootstrap system \(qPlist) >/dev/null 2>&1 \
                         && launchctl print \(qLabel) >/dev/null 2>&1; then \
+                        trap '' INT TERM; \
+                        in_recover_old=0; \
                         echo "旧后台服务停止超时，已自动回滚并恢复旧版服务" >&2; \
                     else \
+                        trap '' INT TERM; \
+                        in_recover_old=0; \
                         echo "旧后台服务停止超时，且原服务注册已注销后未能自动恢复，请点击「重装后台服务」或卸载后重装" >&2; \
                     fi; \
                 else \
+                    trap '' INT TERM; \
+                    in_recover_old=0; \
                     echo "旧后台服务进程未能停止，且原服务注册已注销而未能自动恢复，请待旧进程退出后点击「重装后台服务」或卸载后重装" >&2; \
                 fi; \
             elif [ "$svc_still_reg" -eq 1 ]; then \
+                trap '' INT TERM; \
+                in_critical=0; \
                 echo "旧后台服务未能停止，已中止操作（原服务注册未丢失）" >&2; \
             else \
+                trap '' INT TERM; \
+                in_critical=0; \
                 echo "旧后台服务进程未能停止，已中止操作" >&2; \
             fi; \
             exit 1; \

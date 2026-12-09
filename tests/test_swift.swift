@@ -468,11 +468,31 @@ func testTransactionalUpgradeAndRollback() {
     check(!fm.fileExists(atPath: bootoutLog), "Case 4 MUST NOT stop old service on invalid plist")
     check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 4 staged .new cleaned")
 
-    // Case 5: Concurrent maintenance lock already held -> immediate clean rejection!
+    // Case 5: Concurrent maintenance lock already held by live PID -> immediate clean rejection!
     try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+    try! "\(getpid())\n".write(toFile: maintLock + "/owner", atomically: true, encoding: .utf8)
     let (rcBusy, errBusy) = runShellWithMockPath(sGood, mockBinDir: mockBin)
     check(rcBusy != 0 && errBusy.contains("正在进行中"), "Case 5 concurrent lock rejected cleanly: \(errBusy)")
     check(!fm.fileExists(atPath: bootoutLog), "Case 5 busy lock must not touch old service")
+    // Case 5b (R6 P3 #11): Stale maintenance lock with dead PID -> explicit stale-lock guidance with path, never auto-deleted
+    do {
+        let dp = Process()
+        dp.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try! dp.run()
+        dp.waitUntilExit()
+        let deadPid = dp.processIdentifier
+        try! "\(deadPid)\n".write(toFile: maintLock + "/owner", atomically: true, encoding: .utf8)
+        let (rcStale, errStale) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+        check(rcStale != 0 && errStale.contains("过期维护锁") && errStale.contains("\(deadPid)") && errStale.contains(maintLock),
+              "Case 5b stale lock reports dead PID & lock path: \(errStale)")
+        check(fm.fileExists(atPath: maintLock), "Case 5b stale lock must not be auto-deleted")
+    }
+    // Case 5c (R6 P3 #11): Lock directory without valid owner stamp -> explicit anomalous/leftover lock hint
+    try? fm.removeItem(atPath: maintLock + "/owner")
+    let (rcEmptyOwner, errEmptyOwner) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+    check(rcEmptyOwner != 0 && errEmptyOwner.contains("缺少有效所有者记录") && errEmptyOwner.contains(maintLock),
+          "Case 5c missing owner lock reports explicit guidance: \(errEmptyOwner)")
+    check(fm.fileExists(atPath: maintLock), "Case 5c empty-owner lock must not be auto-deleted")
     try! fm.removeItem(atPath: maintLock)
 
     // Case 6: launchctl bootstrap fails on NEW -> MUST auto-rollback old binary, old plist & restart old service!
@@ -1054,15 +1074,16 @@ func testTransactionalUpgradeAndRollback() {
                   "Case 7l-2 caller still proceeds to version handshake & preserves Battle.net")
         }
 
-        // 7l-3: Another operation's lock MUST NOT be touched even when cleanup rm mock is failing
+        // 7l-3: Another live operation's lock MUST NOT be touched even when cleanup rm mock is failing
         try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
         let otherOwner7l = maintLock + "/owner"
-        try! "OTHER_OP".write(toFile: otherOwner7l, atomically: true, encoding: .utf8)
+        let liveOwner7l = "\(getpid())"
+        try! "\(liveOwner7l)\n".write(toFile: otherOwner7l, atomically: true, encoding: .utf8)
         try! "1".write(toFile: failRmBakFlag, atomically: true, encoding: .utf8)
         let (rc7l3, err7l3) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
         try? fm.removeItem(atPath: failRmBakFlag)
-        check(rc7l3 != 0 && err7l3.contains("正在进行中"), "Case 7l-3 rejects when another op holds lock")
-        check((try? String(contentsOfFile: otherOwner7l)) == "OTHER_OP",
+        check(rc7l3 != 0 && err7l3.contains("正在进行中"), "Case 7l-3 rejects when another op holds lock: \(err7l3)")
+        check((try? String(contentsOfFile: otherOwner7l))?.trimmingCharacters(in: .whitespacesAndNewlines) == liveOwner7l,
               "Case 7l-3 MUST NOT remove another operation's lock")
         try! fm.removeItem(atPath: maintLock)
 
@@ -1652,6 +1673,7 @@ func testTransactionalUpgradeAndRollback() {
             let stopPgrepCount = root + "/stop_pgrep_count"
             let stopBootstrapLog = root + "/stop_bootstrap.log"
             let stopFailRebootstrap = root + "/stop_fail_rebootstrap"
+            let stopSigMode = root + "/stop_sig_mode"
 
             try! "#!/bin/sh\nexit 0\n".write(toFile: stopMockBin + "/sleep", atomically: true, encoding: .utf8)
             chmod(stopMockBin + "/sleep", 0o755)
@@ -1703,6 +1725,15 @@ func testTransactionalUpgradeAndRollback() {
               bootstrap)
                 plist="$3"
                 echo "bootstrap:$plist" >> "\(stopBootstrapLog)"
+                if [ -f "\(stopSigMode)" ]; then
+                  sm="$(cat "\(stopSigMode)")"
+                  case "$sm" in
+                    INT_FAIL)  kill -INT "$PPID" 2>/dev/null || true; exit 1 ;;
+                    TERM_FAIL) kill -TERM "$PPID" 2>/dev/null || true; exit 1 ;;
+                    INT_OK)    cat "$plist" > "\(stateFile)"; kill -INT "$PPID" 2>/dev/null || true; exit 0 ;;
+                    TERM_OK)   cat "$plist" > "\(stateFile)"; kill -TERM "$PPID" 2>/dev/null || true; exit 0 ;;
+                  esac
+                fi
                 if [ -f "\(stopFailRebootstrap)" ]; then exit 1; fi
                 cat "$plist" > "\(stateFile)"
                 exit 0
@@ -1826,8 +1857,73 @@ func testTransactionalUpgradeAndRollback() {
                 if case .failedBeforeCommit = DaemonManager.classifyInstallResult(ok: false, stderr: err5s) { } else {
                     check(false, "Case 7t-5(\(sh.name)) MUST classify as .failedBeforeCommit, got \(err5s)")
                 }
+
+                // 7t-6 (R6 P2 #2): INT & TERM during stop-timeout recovery bootstrap BEFORE registration -> NEVER silent!
+                // Must exit 130/143 with explicit .incompleteRecovery message, clean lock, and allow immediate retry!
+                for (sigMode, expRc) in [("INT_FAIL", Int32(130)), ("TERM_FAIL", Int32(143))] {
+                    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                    try! "bootout_unregisters".write(toFile: stopRegMode, atomically: true, encoding: .utf8)
+                    try! "clears_at_grace".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                    try! sigMode.write(toFile: stopSigMode, atomically: true, encoding: .utf8)
+                    try? fm.removeItem(atPath: stopPgrepCount)
+                    try? fm.removeItem(atPath: stopBootstrapLog)
+                    try? fm.removeItem(atPath: stopFailRebootstrap)
+
+                    let (rc6, err6) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                    try? fm.removeItem(atPath: stopSigMode)
+                    check(rc6 == expRc, "Case 7t-6(\(sh.name),\(sigMode)) expected rc=\(expRc), got \(rc6)")
+                    check(!fm.fileExists(atPath: stateFile) && !fm.fileExists(atPath: maintLock),
+                          "Case 7t-6(\(sh.name),\(sigMode)) unregistered & lock cleaned")
+                    check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" && (try? String(contentsOfFile: dstPlist)) == oldPlistContent,
+                          "Case 7t-6(\(sh.name),\(sigMode)) old files intact")
+                    check(err6.contains("未能自动恢复") && err6.contains("中断"),
+                          "Case 7t-6(\(sh.name),\(sigMode)) MUST NOT exit silently: '\(err6)'")
+                    var sess6 = DaemonLifecycleSession()
+                    _ = sess6.beginInstall(openBattleNetOnReady: true)
+                    let plan6 = sess6.applyInstallCompletion(ok: false, stderr: err6)
+                    if case .incompleteRecovery = plan6.outcome { } else {
+                        check(false, "Case 7t-6(\(sh.name),\(sigMode)) MUST classify as .incompleteRecovery, got \(plan6.outcome)")
+                    }
+                    check(!plan6.shouldReconnectOnly && !sess6.pendingOpenBattleNet,
+                          "Case 7t-6(\(sh.name),\(sigMode)) clears state & cancels Battle.net auto-open")
+                    // Immediate retry from exact post-interruption disk state recovers cleanly to NEW_BIN/NEW_PLIST
+                    try! "dead".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                    let (rc6r, err6r) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                    check(rc6r == 0 && (try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+                          (try? String(contentsOfFile: stateFile)) == newPlistContent,
+                          "Case 7t-6(\(sh.name),\(sigMode)) subsequent retry succeeds (rc=\(rc6r), err=\(err6r))")
+                }
+
+                // 7t-7 (R6 P2 #2): INT & TERM during stop-timeout recovery bootstrap AFTER registration succeeded -> .rolledBack!
+                for (sigMode, expRc) in [("INT_OK", Int32(130)), ("TERM_OK", Int32(143))] {
+                    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                    try! "bootout_unregisters".write(toFile: stopRegMode, atomically: true, encoding: .utf8)
+                    try! "clears_at_grace".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                    try! sigMode.write(toFile: stopSigMode, atomically: true, encoding: .utf8)
+                    try? fm.removeItem(atPath: stopPgrepCount)
+                    try? fm.removeItem(atPath: stopBootstrapLog)
+
+                    let (rc7, err7) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                    try? fm.removeItem(atPath: stopSigMode)
+                    check(rc7 == expRc, "Case 7t-7(\(sh.name),\(sigMode)) expected rc=\(expRc), got \(rc7)")
+                    check((try? String(contentsOfFile: stateFile)) == oldPlistContent && !fm.fileExists(atPath: maintLock),
+                          "Case 7t-7(\(sh.name),\(sigMode)) old service restored & lock cleaned")
+                    check(err7.contains("旧版服务已恢复注册"),
+                          "Case 7t-7(\(sh.name),\(sigMode)) explicit restored message: '\(err7)'")
+                    var sess7 = DaemonLifecycleSession()
+                    _ = sess7.beginInstall(openBattleNetOnReady: false)
+                    let plan7 = sess7.applyInstallCompletion(ok: false, stderr: err7)
+                    if case .rolledBack = plan7.outcome { } else {
+                        check(false, "Case 7t-7(\(sh.name),\(sigMode)) MUST classify as .rolledBack, got \(plan7.outcome)")
+                    }
+                    check(plan7.shouldReconnectOnly, "Case 7t-7(\(sh.name),\(sigMode)) reconnects to restored old service")
+                }
             }
-            for f in [stopRegMode, stopProcMode, stopPgrepCount, stopBootstrapLog, stopFailRebootstrap] {
+            for f in [stopRegMode, stopProcMode, stopPgrepCount, stopBootstrapLog, stopFailRebootstrap, stopSigMode] {
                 try? fm.removeItem(atPath: f)
             }
         }
@@ -1930,15 +2026,32 @@ func testRealUninstallScriptExecution() {
         dstBin: dstBin, dstPlist: dstPlist, sockPath: sockPath, maintLock: maintLock
     )
 
-    // Case U1: Normal uninstall stops service, removes helper/plist/sock, cleans lock, preserves sentinels
-    populateInstalled()
-    let (rc1, err1) = runShellWithMockPath(script, mockBinDir: mockBin)
-    check(rc1 == 0, "Case U1 normal uninstall rc=0 (got \(rc1), err=\(err1))")
-    check(!fm.fileExists(atPath: stateFile), "Case U1 service stopped")
-    check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: sockPath),
-          "Case U1 helper/plist/sock removed")
-    check(!fm.fileExists(atPath: maintLock), "Case U1 maintLock cleaned")
-    checkSentinels("Case U1")
+    // Case U1: Normal uninstall stops service, removes helper/plist/sock AND all 6 owned transaction fixtures across both POSIX shells (R6 P3 #12),
+    // cleans lock, and preserves PID lockfile + offsets.tsv sentinels
+    for sh in posixTestShells {
+        populateInstalled()
+        let txArtifacts = [
+            dstBin + ".new", dstBin + ".bak", dstBin + ".bak.tx.1111",
+            dstPlist + ".new", dstPlist + ".bak", dstPlist + ".bak.tx.2222",
+        ]
+        for f in txArtifacts {
+            try! "TX_FIXTURE".write(toFile: f, atomically: true, encoding: .utf8)
+        }
+        check(DaemonManager.hasInstalledDaemonArtifacts(dstPlist: dstPlist, dstBin: dstBin, sockPath: sockPath),
+              "Case U1(\(sh.name)) detects installed daemon artifacts")
+        let (rc1, err1) = runShellWithMockPath(script, mockBinDir: mockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+        check(rc1 == 0, "Case U1(\(sh.name)) normal uninstall rc=0 (got \(rc1), err=\(err1))")
+        check(!fm.fileExists(atPath: stateFile), "Case U1(\(sh.name)) service stopped")
+        check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: sockPath),
+              "Case U1(\(sh.name)) helper/plist/sock removed")
+        for f in txArtifacts {
+            check(!fm.fileExists(atPath: f), "Case U1(\(sh.name)) transaction artifact removed: \(f)")
+        }
+        check(!DaemonManager.hasInstalledDaemonArtifacts(dstPlist: dstPlist, dstBin: dstBin, sockPath: sockPath),
+              "Case U1(\(sh.name)) hasInstalledDaemonArtifacts is false after clean uninstall (even with sentinels present)")
+        check(!fm.fileExists(atPath: maintLock), "Case U1(\(sh.name)) maintLock cleaned")
+        checkSentinels("Case U1(\(sh.name))")
+    }
 
     // Case U2: Repeat uninstall is idempotent (rc=0) and preserves sentinels
     let (rc2, err2) = runShellWithMockPath(script, mockBinDir: mockBin)
@@ -1946,17 +2059,38 @@ func testRealUninstallScriptExecution() {
     check(!fm.fileExists(atPath: maintLock), "Case U2 maintLock cleaned")
     checkSentinels("Case U2")
 
-    // Case U3: Maintenance lock held by another operation -> fails cleanly WITHOUT deleting other's lock or files
+    // Case U3: Maintenance lock held by live PID -> fails cleanly WITHOUT deleting other's lock or files
     populateInstalled()
     try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
     let lockOwner = maintLock + "/owner"
-    try! "OTHER".write(toFile: lockOwner, atomically: true, encoding: .utf8)
+    let liveOwnerStr = "\(getpid())"
+    try! "\(liveOwnerStr)\n".write(toFile: lockOwner, atomically: true, encoding: .utf8)
     let (rc3, err3) = runShellWithMockPath(script, mockBinDir: mockBin)
     check(rc3 != 0 && err3.contains("正在进行中"), "Case U3 busy lock rejected (rc=\(rc3), err=\(err3))")
-    check(fm.fileExists(atPath: maintLock) && (try? String(contentsOfFile: lockOwner)) == "OTHER",
+    check(fm.fileExists(atPath: maintLock) &&
+          ((try? String(contentsOfFile: lockOwner))?.trimmingCharacters(in: .whitespacesAndNewlines) == liveOwnerStr),
           "Case U3 MUST NOT delete another operation's maintenance lock")
     check(fm.fileExists(atPath: stateFile) && fm.fileExists(atPath: dstBin) && fm.fileExists(atPath: dstPlist),
           "Case U3 must not touch running service or files")
+    // Case U3b (R6 P3 #11): Stale maintenance lock (dead PID) -> explicit stale-lock guidance, never auto-deleted
+    do {
+        let dp = Process()
+        dp.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try! dp.run()
+        dp.waitUntilExit()
+        let deadPid = dp.processIdentifier
+        try! "\(deadPid)\n".write(toFile: lockOwner, atomically: true, encoding: .utf8)
+        let (rc3b, err3b) = runShellWithMockPath(script, mockBinDir: mockBin)
+        check(rc3b != 0 && err3b.contains("过期维护锁") && err3b.contains("\(deadPid)") && err3b.contains(maintLock),
+              "Case U3b stale lock reports dead PID & lock path: \(err3b)")
+        check(fm.fileExists(atPath: maintLock), "Case U3b stale lock not auto-deleted")
+    }
+    // Case U3c (R6 P3 #11): Non-numeric / missing owner stamp -> explicit anomalous lock guidance
+    try! "CORRUPT\n".write(toFile: lockOwner, atomically: true, encoding: .utf8)
+    let (rc3c, err3c) = runShellWithMockPath(script, mockBinDir: mockBin)
+    check(rc3c != 0 && err3c.contains("缺少有效所有者记录") && err3c.contains(maintLock),
+          "Case U3c invalid owner reports explicit guidance: \(err3c)")
+    check(fm.fileExists(atPath: maintLock), "Case U3c anomalous lock not auto-deleted")
     try! fm.removeItem(atPath: maintLock)
     checkSentinels("Case U3")
 
@@ -1987,6 +2121,48 @@ func testRealUninstallScriptExecution() {
     check(rc5r == 0 && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: maintLock),
           "Case U5 retry after unlock succeeds (rc=\(rc5r), err=\(err5r))")
     checkSentinels("Case U5 retry")
+
+    // Case U5b (R6 P2 #9): Partial uninstall deletes plist while helper delete fails (read-only binDir) ->
+    // GUI driven by hasInstalledDaemonArtifacts MUST retain retry-uninstall & reinstall paths until cleanup completes!
+    populateInstalled()
+    chmod(binDir, 0o555)
+    let (rc5b, err5b) = runShellWithMockPath(script, mockBinDir: mockBin)
+    chmod(binDir, 0o755)
+    check(rc5b != 0 && err5b.contains("部分后台服务文件未能删除，卸载未完成"),
+          "Case U5b partial helper delete failure exits non-zero (rc=\(rc5b), err=\(err5b))")
+    check(!fm.fileExists(atPath: dstPlist) && fm.fileExists(atPath: dstBin),
+          "Case U5b plist deleted while privileged helper remained on disk")
+    check(DaemonManager.hasInstalledDaemonArtifacts(dstPlist: dstPlist, dstBin: dstBin, sockPath: sockPath),
+          "Case U5b hasInstalledDaemonArtifacts MUST remain true when helper binary survives without plist")
+    do {
+        var sess5b = DaemonLifecycleSession()
+        var st5b = HelperState(); st5b.phase = .ready; st5b.daemonMode = true; st5b.helperVersion = kExpectedHelperVer
+        _ = sess5b.applyReadyState(st5b)
+        check(sess5b.beginUninstall(), "Case U5b beginUninstall")
+        let plan5b = sess5b.applyUninstallCompletion(ok: false, stderr: err5b)
+        if case .failed = plan5b.outcome { } else {
+            check(false, "Case U5b must classify as .failed, got \(plan5b.outcome)")
+        }
+        // Helper stopped by bootout -> socket disconnects
+        sess5b.handleDisconnect()
+        let installedAfterPartial = DaemonManager.hasInstalledDaemonArtifacts(dstPlist: dstPlist, dstBin: dstBin, sockPath: sockPath)
+        let ctlPartial = sess5b.controlsState(installed: installedAfterPartial)
+        check(installedAfterPartial && ctlPartial.primaryAction == .reinstall &&
+              !ctlPartial.menuUninstallHidden && ctlPartial.menuUninstallEnabled,
+              "Case U5b GUI MUST keep retry-uninstall & reinstall visible after partial uninstall: \(ctlPartial)")
+
+        // Retry uninstall now that binDir is writable -> removes residual helper, returns GUI to .install!
+        check(sess5b.beginUninstall(), "Case U5b retry beginUninstall")
+        let (rc5br, err5br) = runShellWithMockPath(script, mockBinDir: mockBin)
+        check(rc5br == 0, "Case U5b retry uninstall rc=0 (got \(rc5br), err=\(err5br))")
+        let plan5br = sess5b.applyUninstallCompletion(ok: true, stderr: err5br)
+        check(plan5br.outcome == .uninstalledClean, "Case U5b retry classified clean")
+        let installedAfterRetry = DaemonManager.hasInstalledDaemonArtifacts(dstPlist: dstPlist, dstBin: dstBin, sockPath: sockPath)
+        let ctlClean = sess5b.controlsState(installed: installedAfterRetry)
+        check(!installedAfterRetry && ctlClean.primaryAction == .install && ctlClean.menuUninstallHidden,
+              "Case U5b GUI returns to .install only after all owned daemon artifacts are cleaned: \(ctlClean)")
+    }
+    checkSentinels("Case U5b")
 
     // Case U6: SIGTERM during uninstall -> exits 143 and cleans own lock
     populateInstalled()
