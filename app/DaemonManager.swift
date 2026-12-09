@@ -505,14 +505,15 @@ enum DaemonManager {
                 if [ "$wrote_owner" -eq 1 ] && [ -n "$pre_owner" ] && [ "$pre_owner" != "$$" ]; then \
                     :; \
                 elif ! rm -rf \(qLock); then \
-                    cur_owner=""; \
-                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
-                    if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                    if [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                        cur_owner=""; \
+                        if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                        if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                    fi; \
                 elif [ -e \(qLock) ] || [ -L \(qLock) ]; then \
                     cur_owner=""; \
                     if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
-                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; \
-                    elif [ "$wrote_owner" -eq 0 ] && [ -z "$cur_owner" ]; then lock_err=1; fi; \
+                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
                 fi; \
             fi; \
             if [ "$lock_err" -ne 0 ]; then \
@@ -541,7 +542,7 @@ enum DaemonManager {
         set +e; \
         if [ "$pending_sig_rc" -eq 0 ] && (trap '' INT TERM; exec mkdir \(qLock) 2>/dev/null); then \
             lock_held=1; \
-            if [ "$pending_sig_rc" -eq 0 ] && printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
+            if printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
         fi; \
         acquiring_lock=0; \
         set -e; \
@@ -636,14 +637,15 @@ enum DaemonManager {
                 if [ "$wrote_owner" -eq 1 ] && [ -n "$pre_owner" ] && [ "$pre_owner" != "$$" ]; then \
                     :; \
                 elif ! rm -rf \(qLock); then \
-                    cur_owner=""; \
-                    if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
-                    if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                    if [ -e \(qLock) ] || [ -L \(qLock) ]; then \
+                        cur_owner=""; \
+                        if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
+                        if [ -z "$cur_owner" ] || [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
+                    fi; \
                 elif [ -e \(qLock) ] || [ -L \(qLock) ]; then \
                     cur_owner=""; \
                     if [ -f \(qLockOwner) ]; then cur_owner="$(cat \(qLockOwner) 2>/dev/null || true)"; fi; \
-                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; \
-                    elif [ "$wrote_owner" -eq 0 ] && [ -z "$cur_owner" ]; then lock_err=1; fi; \
+                    if [ "$wrote_owner" -eq 1 ] && [ "$cur_owner" = "$$" ]; then lock_err=1; fi; \
                 fi; \
             fi; \
             if [ "$clean_err" -ne 0 ] && [ "$lock_err" -ne 0 ]; then \
@@ -741,7 +743,7 @@ enum DaemonManager {
         set +e; \
         if [ "$pending_sig_rc" -eq 0 ] && (trap '' INT TERM; exec mkdir \(qLock) 2>/dev/null); then \
             lock_held=1; \
-            if [ "$pending_sig_rc" -eq 0 ] && printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
+            if printf '%s\\n' "$$" > \(qLockOwner) 2>/dev/null; then wrote_owner=1; fi; \
         fi; \
         acquiring_lock=0; \
         set -e; \

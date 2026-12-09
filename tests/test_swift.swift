@@ -1368,6 +1368,209 @@ func testTransactionalUpgradeAndRollback() {
                 }
             }
         }
+
+        // Case 7s (R5 P2): Interrupt right after A acquires maintLock, followed IMMEDIATELY by real Op B acquiring maintLock
+        // BEFORE B writes owner (and before A finishes cleanup_exit post-check), across /bin/sh & /bin/bash --posix and INT/TERM:
+        //   - A MUST exit 130/143 with ZERO manual-cleanup prompt;
+        //   - B's lock MUST remain valid and real Op B MUST continue to full completion (rc=0)!
+        //   - Genuine own-lock cleanup failure during early interrupt MUST still warn!
+        do {
+            let sBinA = root + "/r5_inst_a_bin"
+            let sBinB = root + "/r5_inst_b_bin"
+            try! fm.copyItem(atPath: mockBin, toPath: sBinA)
+            try! fm.copyItem(atPath: mockBin, toPath: sBinB)
+
+            let aMkDone   = root + "/r5_a_mk_done"
+            let aMkRel    = root + "/r5_a_mk_rel"
+            let aDeleted  = root + "/r5_a_rm_done"
+            let bCreated  = root + "/r5_b_mk_created_no_owner"
+            let bMkRel    = root + "/r5_b_mk_rel"
+            let aRmMode   = root + "/r5_a_rm_mode"
+
+            // Op A's mkdir: pauses so test delivers INT/TERM before mkdir returns control to A
+            try! """
+            #!/bin/sh
+            /bin/mkdir "$@"
+            rc=$?
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ]; then
+                mode=""
+                [ -f "\(aRmMode)" ] && mode="$(cat "\(aRmMode)")"
+                if [ "$mode" = "block_owner_write" ] && [ "$rc" -eq 0 ]; then
+                  /bin/chmod 555 "\(maintLock)"
+                fi
+                touch "\(aMkDone)"
+                w=0
+                while [ ! -f "\(aMkRel)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
+              fi
+            done
+            exit $rc
+            """.write(toFile: sBinA + "/mkdir", atomically: true, encoding: .utf8)
+            chmod(sBinA + "/mkdir", 0o755)
+
+            // Op A's rm: deletes A's lock, notifies waiting Op B to create maintLock (without owner yet!), then returns 0 to A
+            try! """
+            #!/bin/sh
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ]; then
+                mode=""
+                [ -f "\(aRmMode)" ] && mode="$(cat "\(aRmMode)")"
+                case "$mode" in
+                  handoff_to_b)
+                    /bin/rm "$@" || exit $?
+                    touch "\(aDeleted)"
+                    w=0
+                    while [ ! -f "\(bCreated)" ] && [ $w -lt 500 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+                    exit 0
+                    ;;
+                  block_owner_write)
+                    /bin/chmod 755 "\(maintLock)" 2>/dev/null || true
+                    /bin/rm "$@" || exit $?
+                    /bin/mkdir "\(maintLock)"
+                    exit 0
+                    ;;
+                  own_lock_noop)
+                    exit 0
+                    ;;
+                esac
+              fi
+            done
+            exec /bin/rm "$@"
+            """.write(toFile: sBinA + "/rm", atomically: true, encoding: .utf8)
+            chmod(sBinA + "/rm", 0o755)
+
+            // Op B's mkdir: right after creating maintLock (before B writes B's owner!), signals A and pauses until A exits!
+            try! """
+            #!/bin/sh
+            /bin/mkdir "$@"
+            rc=$?
+            for a in "$@"; do
+              if [ "$a" = "\(maintLock)" ] && [ "$rc" -eq 0 ]; then
+                touch "\(bCreated)"
+                w=0
+                while [ ! -f "\(bMkRel)" ] && [ $w -lt 500 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+              fi
+            done
+            exit $rc
+            """.write(toFile: sBinB + "/mkdir", atomically: true, encoding: .utf8)
+            chmod(sBinB + "/mkdir", 0o755)
+
+            for sh in posixTestShells {
+                for (sigName, sigNum, expRc) in [("SIGINT", SIGINT, Int32(130)), ("SIGTERM", SIGTERM, Int32(143))] {
+                    // 7s-1: Real 2-process early-interrupt -> empty-owner handoff -> real Op B completes install!
+                    for f in [maintLock, aMkDone, aMkRel, aDeleted, bCreated, bMkRel] { try? fm.removeItem(atPath: f) }
+                    try! "handoff_to_b".write(toFile: aRmMode, atomically: true, encoding: .utf8)
+                    try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                    try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+
+                    let pA = Process()
+                    pA.executableURL = URL(fileURLWithPath: sh.path)
+                    pA.arguments = sh.args + ["-c", sGood]
+                    var envA = ProcessInfo.processInfo.environment
+                    envA["PATH"] = "\(sBinA):/usr/bin:/bin:/usr/sbin:/sbin"
+                    pA.environment = envA
+                    let errAPipe = Pipe()
+                    pA.standardError = errAPipe
+                    pA.standardOutput = Pipe()
+                    try! pA.run()
+
+                    // Wait for Op A to create maintLock inside mkdir, then launch waiter Op B
+                    let dlMkA = Date().addingTimeInterval(5.0)
+                    while !fm.fileExists(atPath: aMkDone) && Date() < dlMkA { usleep(2_000) }
+                    check(fm.fileExists(atPath: aMkDone) && fm.fileExists(atPath: maintLock),
+                          "Case 7s-1(\(sh.name),\(sigName)) A created maintLock")
+
+                    let pB = Process()
+                    pB.executableURL = URL(fileURLWithPath: sh.path)
+                    let bWaitAndRun = """
+                    w=0; \
+                    while [ ! -f '\(aDeleted)' ] && [ $w -lt 600 ]; do /bin/sleep 0.005; w=$((w + 1)); done; \
+                    \(sGood)
+                    """
+                    pB.arguments = sh.args + ["-c", bWaitAndRun]
+                    var envB = ProcessInfo.processInfo.environment
+                    envB["PATH"] = "\(sBinB):/usr/bin:/bin:/usr/sbin:/sbin"
+                    pB.environment = envB
+                    let errBPipe = Pipe()
+                    pB.standardError = errBPipe
+                    pB.standardOutput = Pipe()
+                    try! pB.run()
+
+                    // Interrupt Op A during mkdir and let A release lock -> B immediately mkdirs maintLock (with NO owner yet!)
+                    kill(pA.processIdentifier, sigNum)
+                    usleep(15_000)
+                    try! "1".write(toFile: aMkRel, atomically: true, encoding: .utf8)
+
+                    let errAStr = String(data: errAPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    pA.waitUntilExit()
+
+                    // While B is STILL paused before writing owner, verify A exited 130/143 cleanly & B's lock is intact!
+                    check(pA.terminationStatus == expRc,
+                          "Case 7s-1(\(sh.name),\(sigName)) Op A exits \(expRc) (got \(pA.terminationStatus))")
+                    check(!errAStr.contains("手动清理") && !errAStr.contains("释放维护锁失败") && errAStr.isEmpty,
+                          "Case 7s-1(\(sh.name),\(sigName)) Op A MUST NOT advise deleting B's active lock (err=\(errAStr))")
+                    check(fm.fileExists(atPath: maintLock) && !fm.fileExists(atPath: maintLock + "/owner"),
+                          "Case 7s-1(\(sh.name),\(sigName)) Op B holds newly created empty-owner maintLock when A exits")
+
+                    // Release Op B so B writes its owner and completes real install cleanly
+                    try! "1".write(toFile: bMkRel, atomically: true, encoding: .utf8)
+                    let errBStr = String(data: errBPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    pB.waitUntilExit()
+                    check(pB.terminationStatus == 0 && errBStr.isEmpty,
+                          "Case 7s-1(\(sh.name),\(sigName)) real Op B completed install cleanly (rc=\(pB.terminationStatus), err=\(errBStr))")
+                    check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+                          (try? String(contentsOfFile: stateFile)) == newPlistContent &&
+                          !fm.fileExists(atPath: maintLock),
+                          "Case 7s-1(\(sh.name),\(sigName)) Op B deployed NEW_BIN and cleaned its own lock")
+
+                    // 7s-2: Even if wrote_owner==0 (owner write blocked) + early interrupt + empty reappearing dir, NO manual-delete prompt!
+                    for f in [maintLock, aMkDone, aMkRel] { try? fm.removeItem(atPath: f) }
+                    try! "block_owner_write".write(toFile: aRmMode, atomically: true, encoding: .utf8)
+                    let pA2 = Process()
+                    pA2.executableURL = URL(fileURLWithPath: sh.path)
+                    pA2.arguments = sh.args + ["-c", sGood]
+                    pA2.environment = envA
+                    let errA2Pipe = Pipe()
+                    pA2.standardError = errA2Pipe
+                    pA2.standardOutput = Pipe()
+                    try! pA2.run()
+                    let dlA2 = Date().addingTimeInterval(5.0)
+                    while !fm.fileExists(atPath: aMkDone) && Date() < dlA2 { usleep(2_000) }
+                    kill(pA2.processIdentifier, sigNum)
+                    usleep(15_000)
+                    try! "1".write(toFile: aMkRel, atomically: true, encoding: .utf8)
+                    let errA2Str = String(data: errA2Pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    pA2.waitUntilExit()
+                    check(pA2.terminationStatus == expRc && !errA2Str.contains("手动清理") && !errA2Str.contains("释放维护锁失败"),
+                          "Case 7s-2(\(sh.name),\(sigName)) empty marker alone NEVER prompts manual lock deletion (rc=\(pA2.terminationStatus), err=\(errA2Str))")
+                    try? fm.removeItem(atPath: maintLock)
+
+                    // 7s-3: Genuine failure to remove A's own lock on early interrupt MUST still report lock-cleanup failure!
+                    for f in [aMkDone, aMkRel] { try? fm.removeItem(atPath: f) }
+                    try! "own_lock_noop".write(toFile: aRmMode, atomically: true, encoding: .utf8)
+                    let pA3 = Process()
+                    pA3.executableURL = URL(fileURLWithPath: sh.path)
+                    pA3.arguments = sh.args + ["-c", sGood]
+                    pA3.environment = envA
+                    let errA3Pipe = Pipe()
+                    pA3.standardError = errA3Pipe
+                    pA3.standardOutput = Pipe()
+                    try! pA3.run()
+                    let dlA3 = Date().addingTimeInterval(5.0)
+                    while !fm.fileExists(atPath: aMkDone) && Date() < dlA3 { usleep(2_000) }
+                    kill(pA3.processIdentifier, sigNum)
+                    usleep(15_000)
+                    try! "1".write(toFile: aMkRel, atomically: true, encoding: .utf8)
+                    let errA3Str = String(data: errA3Pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    pA3.waitUntilExit()
+                    check(pA3.terminationStatus == expRc && errA3Str.contains("释放维护锁失败"),
+                          "Case 7s-3(\(sh.name),\(sigName)) genuine unremoved own lock on early interrupt MUST still warn (err=\(errA3Str))")
+                    try? fm.removeItem(atPath: maintLock)
+                }
+            }
+            try? fm.removeItem(atPath: aRmMode)
+        }
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
@@ -1823,6 +2026,201 @@ func testRealUninstallScriptExecution() {
             }
         }
         checkSentinels("Case U9")
+    }
+
+    // Case U10 (R5 P2): Uninstall early interrupt during mkdir followed IMMEDIATELY by real Op B acquiring maintLock
+    // BEFORE B writes owner, across /bin/sh & /bin/bash --posix and SIGINT/SIGTERM:
+    //   - A exits 130/143 with ZERO manual-cleanup prompt;
+    //   - B's lock stays valid and real Op B continues to full uninstall completion (rc=0)!
+    //   - Genuine own-lock removal failure during early interrupt still warns!
+    do {
+        let uBinA = root + "/r5_uninst_a_bin"
+        let uBinB = root + "/r5_uninst_b_bin"
+        try! fm.copyItem(atPath: mockBin, toPath: uBinA)
+        try! fm.copyItem(atPath: mockBin, toPath: uBinB)
+
+        let uaMkDone  = root + "/r5_ua_mk_done"
+        let uaMkRel   = root + "/r5_ua_mk_rel"
+        let uaDeleted = root + "/r5_ua_rm_done"
+        let ubCreated = root + "/r5_ub_mk_created_no_owner"
+        let ubMkRel   = root + "/r5_ub_mk_rel"
+        let uaRmMode  = root + "/r5_ua_rm_mode"
+
+        try! """
+        #!/bin/sh
+        /bin/mkdir "$@"
+        rc=$?
+        for a in "$@"; do
+          if [ "$a" = "\(maintLock)" ]; then
+            mode=""
+            [ -f "\(uaRmMode)" ] && mode="$(cat "\(uaRmMode)")"
+            if [ "$mode" = "block_owner_write" ] && [ "$rc" -eq 0 ]; then
+              /bin/chmod 555 "\(maintLock)"
+            fi
+            touch "\(uaMkDone)"
+            w=0
+            while [ ! -f "\(uaMkRel)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
+          fi
+        done
+        exit $rc
+        """.write(toFile: uBinA + "/mkdir", atomically: true, encoding: .utf8)
+        chmod(uBinA + "/mkdir", 0o755)
+
+        try! """
+        #!/bin/sh
+        for a in "$@"; do
+          if [ "$a" = "\(maintLock)" ]; then
+            mode=""
+            [ -f "\(uaRmMode)" ] && mode="$(cat "\(uaRmMode)")"
+            case "$mode" in
+              handoff_to_b)
+                /bin/rm "$@" || exit $?
+                touch "\(uaDeleted)"
+                w=0
+                while [ ! -f "\(ubCreated)" ] && [ $w -lt 500 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+                exit 0
+                ;;
+              block_owner_write)
+                /bin/chmod 755 "\(maintLock)" 2>/dev/null || true
+                /bin/rm "$@" || exit $?
+                /bin/mkdir "\(maintLock)"
+                exit 0
+                ;;
+              own_lock_noop)
+                exit 0
+                ;;
+            esac
+          fi
+        done
+        exec /bin/rm "$@"
+        """.write(toFile: uBinA + "/rm", atomically: true, encoding: .utf8)
+        chmod(uBinA + "/rm", 0o755)
+
+        try! """
+        #!/bin/sh
+        /bin/mkdir "$@"
+        rc=$?
+        for a in "$@"; do
+          if [ "$a" = "\(maintLock)" ] && [ "$rc" -eq 0 ]; then
+            touch "\(ubCreated)"
+            w=0
+            while [ ! -f "\(ubMkRel)" ] && [ $w -lt 500 ]; do /bin/sleep 0.005; w=$((w + 1)); done
+          fi
+        done
+        exit $rc
+        """.write(toFile: uBinB + "/mkdir", atomically: true, encoding: .utf8)
+        chmod(uBinB + "/mkdir", 0o755)
+
+        for sh in posixTestShells {
+            for (sigName, sigNum, expRc) in [("SIGINT", SIGINT, Int32(130)), ("SIGTERM", SIGTERM, Int32(143))] {
+                // U10-1: Real 2-process early-interrupt -> empty-owner handoff -> real Op B completes uninstall!
+                for f in [maintLock, uaMkDone, uaMkRel, uaDeleted, ubCreated, ubMkRel] { try? fm.removeItem(atPath: f) }
+                try! "handoff_to_b".write(toFile: uaRmMode, atomically: true, encoding: .utf8)
+                populateInstalled()
+
+                let uA = Process()
+                uA.executableURL = URL(fileURLWithPath: sh.path)
+                uA.arguments = sh.args + ["-c", script]
+                var uenvA = ProcessInfo.processInfo.environment
+                uenvA["PATH"] = "\(uBinA):/usr/bin:/bin:/usr/sbin:/sbin"
+                uA.environment = uenvA
+                let uerrAPipe = Pipe()
+                uA.standardError = uerrAPipe
+                uA.standardOutput = Pipe()
+                try! uA.run()
+
+                let udlMkA = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: uaMkDone) && Date() < udlMkA { usleep(2_000) }
+                check(fm.fileExists(atPath: uaMkDone) && fm.fileExists(atPath: maintLock),
+                      "Case U10-1(\(sh.name),\(sigName)) A created maintLock")
+
+                let uB = Process()
+                uB.executableURL = URL(fileURLWithPath: sh.path)
+                let ubWaitAndRun = """
+                w=0; \
+                while [ ! -f '\(uaDeleted)' ] && [ $w -lt 600 ]; do /bin/sleep 0.005; w=$((w + 1)); done; \
+                \(script)
+                """
+                uB.arguments = sh.args + ["-c", ubWaitAndRun]
+                var uenvB = ProcessInfo.processInfo.environment
+                uenvB["PATH"] = "\(uBinB):/usr/bin:/bin:/usr/sbin:/sbin"
+                uB.environment = uenvB
+                let uerrBPipe = Pipe()
+                uB.standardError = uerrBPipe
+                uB.standardOutput = Pipe()
+                try! uB.run()
+
+                kill(uA.processIdentifier, sigNum)
+                usleep(15_000)
+                try! "1".write(toFile: uaMkRel, atomically: true, encoding: .utf8)
+
+                let uerrAStr = String(data: uerrAPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                uA.waitUntilExit()
+
+                check(uA.terminationStatus == expRc,
+                      "Case U10-1(\(sh.name),\(sigName)) Op A exits \(expRc) (got \(uA.terminationStatus))")
+                check(!uerrAStr.contains("手动清理") && !uerrAStr.contains("释放维护锁失败") && uerrAStr.isEmpty,
+                      "Case U10-1(\(sh.name),\(sigName)) Op A MUST NOT advise deleting B's active lock (err=\(uerrAStr))")
+                check(fm.fileExists(atPath: maintLock) && !fm.fileExists(atPath: maintLock + "/owner"),
+                      "Case U10-1(\(sh.name),\(sigName)) Op B holds newly created empty-owner maintLock when A exits")
+
+                try! "1".write(toFile: ubMkRel, atomically: true, encoding: .utf8)
+                let uerrBStr = String(data: uerrBPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                uB.waitUntilExit()
+                check(uB.terminationStatus == 0 && uerrBStr.isEmpty,
+                      "Case U10-1(\(sh.name),\(sigName)) real Op B completed uninstall cleanly (rc=\(uB.terminationStatus), err=\(uerrBStr))")
+                check(!fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) &&
+                      !fm.fileExists(atPath: sockPath) && !fm.fileExists(atPath: maintLock),
+                      "Case U10-1(\(sh.name),\(sigName)) Op B uninstalled service files and cleaned its own lock")
+
+                // U10-2: Even if wrote_owner==0 + early interrupt + empty reappearing dir, NO manual-delete prompt!
+                for f in [maintLock, uaMkDone, uaMkRel] { try? fm.removeItem(atPath: f) }
+                populateInstalled()
+                try! "block_owner_write".write(toFile: uaRmMode, atomically: true, encoding: .utf8)
+                let uA2 = Process()
+                uA2.executableURL = URL(fileURLWithPath: sh.path)
+                uA2.arguments = sh.args + ["-c", script]
+                uA2.environment = uenvA
+                let uerrA2Pipe = Pipe()
+                uA2.standardError = uerrA2Pipe
+                uA2.standardOutput = Pipe()
+                try! uA2.run()
+                let udlA2 = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: uaMkDone) && Date() < udlA2 { usleep(2_000) }
+                kill(uA2.processIdentifier, sigNum)
+                usleep(15_000)
+                try! "1".write(toFile: uaMkRel, atomically: true, encoding: .utf8)
+                let uerrA2Str = String(data: uerrA2Pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                uA2.waitUntilExit()
+                check(uA2.terminationStatus == expRc && !uerrA2Str.contains("手动清理") && !uerrA2Str.contains("释放维护锁失败"),
+                      "Case U10-2(\(sh.name),\(sigName)) empty marker alone NEVER prompts manual lock deletion (rc=\(uA2.terminationStatus), err=\(uerrA2Str))")
+                try? fm.removeItem(atPath: maintLock)
+
+                // U10-3: Genuine failure to remove A's own lock on early interrupt MUST still warn!
+                for f in [uaMkDone, uaMkRel] { try? fm.removeItem(atPath: f) }
+                try! "own_lock_noop".write(toFile: uaRmMode, atomically: true, encoding: .utf8)
+                let uA3 = Process()
+                uA3.executableURL = URL(fileURLWithPath: sh.path)
+                uA3.arguments = sh.args + ["-c", script]
+                uA3.environment = uenvA
+                let uerrA3Pipe = Pipe()
+                uA3.standardError = uerrA3Pipe
+                uA3.standardOutput = Pipe()
+                try! uA3.run()
+                let udlA3 = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: uaMkDone) && Date() < udlA3 { usleep(2_000) }
+                kill(uA3.processIdentifier, sigNum)
+                usleep(15_000)
+                try! "1".write(toFile: uaMkRel, atomically: true, encoding: .utf8)
+                let uerrA3Str = String(data: uerrA3Pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                uA3.waitUntilExit()
+                check(uA3.terminationStatus == expRc && uerrA3Str.contains("释放维护锁失败"),
+                      "Case U10-3(\(sh.name),\(sigName)) genuine unremoved own lock on early interrupt MUST still warn (err=\(uerrA3Str))")
+                try? fm.removeItem(atPath: maintLock)
+            }
+        }
+        try? fm.removeItem(atPath: uaRmMode)
+        checkSentinels("Case U10")
     }
 
     print("  [OK] DaemonManager real isolated uninstall script (normal, repeat, busy lock, stop fail, partial delete + retry, SIGTERM, handoff, early INT/TERM, sentinels)")
