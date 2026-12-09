@@ -200,6 +200,15 @@ static void pin_tracker_record(pin_tracker_t *tr, pid_t pid, uint64_t start_time
     }
 }
 
+static bool pin_tracker_seed_initial(pin_tracker_t *tr, const cnwow_proc_t *initial, int n_init) {
+    if (!tr || n_init < 0) return false;
+    memset(tr, 0, sizeof(*tr));
+    for (int i = 0; i < n_init; i++) {
+        pin_tracker_record(tr, initial[i].pid, initial[i].start_time_us);
+    }
+    return true;
+}
+
 static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration_ms, bool once) {
     if (geteuid() != 0) {
         printf("错误: 请使用 sudo 运行 pin\n");
@@ -217,6 +226,11 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
     /* Record already-running PIDs (with start_time_us) so we wait for a fresh game launch */
     cnwow_proc_t initial[16];
     int n_init = cnwow_find_wow_procs(initial, 16);
+    pin_tracker_t tracker;
+    if (!pin_tracker_seed_initial(&tracker, initial, n_init)) {
+        printf("错误: 初始进程枚举失败，无法确认已运行 WoW 进程，已安全退出\n");
+        return 2;
+    }
     if (n_init > 0) {
         printf("注意: 当前已有 %d 个运行中的 WoW 进程，将忽略旧进程，等待新启动的游戏进程...\n", n_init);
     }
@@ -226,12 +240,6 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
            (unsigned long long)rva, (unsigned long long)cvar_ptr_rva, duration_ms);
     printf("等待新游戏进程启动...\n");
     fflush(stdout);
-
-    pin_tracker_t tracker;
-    memset(&tracker, 0, sizeof(tracker));
-    for (int i = 0; i < n_init; i++) {
-        pin_tracker_record(&tracker, initial[i].pid, initial[i].start_time_us);
-    }
 
     while (!g_stop) {
         cnwow_proc_t cur[16];

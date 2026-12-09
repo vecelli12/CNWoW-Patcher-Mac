@@ -7,6 +7,10 @@ int main(void) {
     pin_tracker_t tr;
     memset(&tr, 0, sizeof(tr));
 
+    /* 0. Initial enumeration failure (n_init < 0) MUST fail closed instead of treating initial state as empty */
+    assert(!pin_tracker_seed_initial(&tr, NULL, -1));
+    assert(pin_tracker_seed_initial(&tr, NULL, 0) && tr.count == 0);
+
     /* 1. Same PID with a NEW start_time_us (PID reuse) MUST NOT be treated as already handled */
     pin_tracker_record(&tr, 1000, 111111ULL);
     assert(pin_tracker_contains(&tr, 1000, 111111ULL));
