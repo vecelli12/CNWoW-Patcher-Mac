@@ -444,8 +444,8 @@ int main(int argc, char **argv) {
                 }
             }
 
-            /* Last SET portal declaration unparseable/overlong/unterminated MUST invalidate earlier CN (fail-closed) */
-            for (int mode = 0; mode < 4; mode++) {
+            /* Last SET portal declaration unparseable/overlong/unterminated/trailing-tokens MUST invalidate earlier CN (fail-closed) */
+            for (int mode = 0; mode < 8; mode++) {
                 fp = fopen(wtffile, "wb");
                 if (fp) {
                     fprintf(fp, "SET portal \"CN\"\n");
@@ -460,9 +460,21 @@ int main(int argc, char **argv) {
                         fprintf(fp, "SET portal ");
                         for (int k = 0; k < 200; k++) fputc('B', fp);
                         fprintf(fp, "\n");
-                    } else {
+                    } else if (mode == 3) {
                         for (int k = 0; k < 600; k++) fputc(' ', fp);
                         fprintf(fp, "SET portal\n");
+                    } else if (mode == 4) {
+                        /* R7 P3 #15: extra quoted value on same SET line */
+                        fprintf(fp, "SET portal \"CN\" \"US\"\n");
+                    } else if (mode == 5) {
+                        /* R7 P3 #15: extra unquoted value after quoted value */
+                        fprintf(fp, "SET portal \"CN\" US\n");
+                    } else if (mode == 6) {
+                        /* R7 P3 #15: extra unquoted value after unquoted value */
+                        fprintf(fp, "SET portal CN US\n");
+                    } else {
+                        /* R7 P3 #15: trailing non-whitespace immediately after closing quote */
+                        fprintf(fp, "SET portal \"CN\"junk\n");
                     }
                     fclose(fp);
                     char lp[32] = {0};
@@ -471,6 +483,27 @@ int main(int argc, char **argv) {
                         printf("  FAIL Test 2 unparseable last portal mode=%d leaked st=%d val='%s'\n",
                                mode, (int)bst, lp);
                         fails++;
+                    }
+                }
+            }
+
+            /* Valid trailing horizontal whitespace / CRLF MUST still succeed (R7 P3 #15) */
+            {
+                const char *valid_trails[] = {
+                    "SET portal \"CN\"   \t \r\n",
+                    "SET portal CN   \t\n",
+                };
+                for (int k = 0; k < 2; k++) {
+                    fp = fopen(wtffile, "wb");
+                    if (fp) {
+                        fwrite(valid_trails[k], 1, strlen(valid_trails[k]), fp);
+                        fclose(fp);
+                        char lp[32] = {0};
+                        if (cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp)) != CNWOW_WTF_OK ||
+                            strcmp(lp, "CN") != 0) {
+                            printf("  FAIL Test 2 valid trailing whitespace case %d failed ('%s')\n", k, lp);
+                            fails++;
+                        }
                     }
                 }
             }
@@ -1217,12 +1250,48 @@ int main(int argc, char **argv) {
                         printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0)\n",
                                (unsigned long long)rep.writes_ok, (unsigned long long)rstats_stale.patched);
                     }
+
+                    /* 5h (R7 P2 #7): Pointer-slot width, alignment & overflow validation shared across atomic & VM readback */
+                    {
+                        cnwow_binary_info_t bchk;
+                        memset(&bchk, 0, sizeof(bchk));
+                        bchk.valid = true;
+                        bchk.data_rva_start = 0x10000ULL;
+                        bchk.data_rva_end   = 0x20000ULL;
+
+                        if (cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, 0ULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, 0x10004ULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000004ULL, &bchk, 0x10008ULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, 0x1FFFCULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, UINT64_MAX - 4ULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(UINT64_MAX - 0x1000ULL, &bchk, 0x10000ULL) != 0ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, 0x10008ULL) != 0x100010008ULL ||
+                            cnwow_resolve_cvar_slot_addr(0x100000000ULL, &bchk, 0x1FFF8ULL) != 0x10001FFF8ULL) {
+                            printf("  FAIL Test 5h cnwow_resolve_cvar_slot_addr bounds/alignment/overflow!\n");
+                            fails++;
+                        }
+
+                        /* Live pin with misaligned cvar_ptr_rva MUST ignore slot for BOTH atomic loop & final readback */
+                        atomic_store(&g_fake_default_byte, 1);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        running = 1;
+                        bool ok_mis = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva + 4ULL,
+                            150, 0, &running, NULL, NULL, &rep
+                        );
+                        if (!ok_mis || rep.cvar_val_after != -1 || atomic_load(&g_fake_default_byte) != 0) {
+                            printf("  FAIL Test 5h misaligned cvar_ptr_rva live guard (ok=%d cvar_after=%d)!\n",
+                                   ok_mis, rep.cvar_val_after);
+                            fails++;
+                        }
+                        printf("[Test 5h SlotAlign]    ok=%d cvar_after=%d (exp -1)\n", ok_mis, rep.cvar_val_after);
+                    }
                 }
             }
         }
     }
 
-    /* ---- Test 6: ARM64 CVarBool ctor register-tracking & safety guards ---- */
+    /* ---- Test 6: ARM64 CVarBool ctor register-tracking & safety guards (R7 P2 #4) ---- */
     {
         uint32_t t6a[] = { 0x39032002u, 0xd65f03c0u };
         uint32_t r6a = cnwow_ctor_find_default_field(t6a, 2);
@@ -1239,9 +1308,33 @@ int main(int argc, char **argv) {
         uint32_t t6e[] = { 0xaa0003f4u, 0x2a0203f3u, 0xb9400033u, 0x39020293u, 0xd65f03c0u };
         uint32_t r6e = cnwow_ctor_find_default_field(t6e, 5);
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X\n",
-               r6a, r6b, r6c, r6d, r6e);
-        if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0) {
+        /* R7 P2 #4: Clobbered base register X0 or clobbered arg register MUST NEVER be accepted! */
+        uint32_t t6f_movx0[]  = { 0xaa0803e0u, 0x39032002u, 0xd65f03c0u }; /* MOV X0, X8; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_addx0[]  = { 0x91004000u, 0x39032002u, 0xd65f03c0u }; /* ADD X0, X0, #0x10; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_ldrx0[]  = { 0xf9400020u, 0x39032002u, 0xd65f03c0u }; /* LDR X0, [X1]; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_ldpx0[]  = { 0xa9400500u, 0x39032002u, 0xd65f03c0u }; /* LDP X0, X1, [X8]; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_bl[]     = { 0x94000010u, 0x39032002u, 0xd65f03c0u }; /* BL +0x40; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_movzw4[] = { 0x52800024u, 0x39032004u, 0xd65f03c0u }; /* MOVZ W4, #1; STRB W4, [X0, #0xC8] */
+        uint32_t t6f_movzw2[] = { 0x52800022u, 0x39032002u, 0xd65f03c0u }; /* MOVZ W2, #1; STRB W2, [X0, #0xC8] */
+        uint32_t r6f_bad =
+            cnwow_ctor_find_default_field(t6f_movx0, 3) |
+            cnwow_ctor_find_default_field(t6f_addx0, 3) |
+            cnwow_ctor_find_default_field(t6f_ldrx0, 3) |
+            cnwow_ctor_find_default_field(t6f_ldpx0, 3) |
+            cnwow_ctor_find_default_field(t6f_bl, 3) |
+            cnwow_ctor_find_default_field(t6f_movzw4, 3) |
+            cnwow_ctor_find_default_field(t6f_movzw2, 3);
+
+        /* Valid bool normalization (AND W8, W2, #1 and UXTB W8, W2) preserves provenance */
+        uint32_t t6g_and[]  = { 0x12000048u, 0x39032008u, 0xd65f03c0u };
+        uint32_t t6g_uxtb[] = { 0x53001c48u, 0x39032008u, 0xd65f03c0u };
+        uint32_t r6g_and  = cnwow_ctor_find_default_field(t6g_and, 3);
+        uint32_t r6g_uxtb = cnwow_ctor_find_default_field(t6g_uxtb, 3);
+
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X\n",
+               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb);
+        if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
+            r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8) {
             printf("  FAIL Test 6!\n");
             fails++;
         }

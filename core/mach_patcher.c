@@ -218,7 +218,7 @@ cnwow_wtf_status_t cnwow_read_wtf_value_fp(FILE *fp, const char *key, char *out,
             continue;
         }
 
-        /* 5. Target key matched: any missing, empty, unterminated, NUL-bearing, or overlong value fails closed */
+        /* 5. Target key matched: any missing, empty, unterminated, NUL-bearing, overlong, or trailing-token value fails closed */
         char val[128];
         size_t vlen = 0;
         bool valid_syntax = false;
@@ -233,7 +233,11 @@ cnwow_wtf_status_t cnwow_read_wtf_value_fp(FILE *fp, const char *key, char *out,
                     ch = wtf_getc(&st);
                 }
                 if (ch == '"' && !val_over && vlen > 0) {
-                    valid_syntax = true;
+                    ch = wtf_getc(&st);
+                    while (ch == ' ' || ch == '\t') ch = wtf_getc(&st);
+                    if (ch == EOF || ch == '\r' || ch == '\n') {
+                        valid_syntax = true;
+                    }
                 }
             } else if (ch != EOF && ch != '\r' && ch != '\n') {
                 bool val_over = false;
@@ -243,7 +247,10 @@ cnwow_wtf_status_t cnwow_read_wtf_value_fp(FILE *fp, const char *key, char *out,
                     ch = wtf_getc(&st);
                 }
                 if (!val_over && vlen > 0) {
-                    valid_syntax = true;
+                    while (ch == ' ' || ch == '\t') ch = wtf_getc(&st);
+                    if (ch == EOF || ch == '\r' || ch == '\n') {
+                        valid_syntax = true;
+                    }
                 }
             }
         }
@@ -1184,10 +1191,29 @@ static cvar_guard_res_t try_zero_cvar_val(
     return CVAR_GUARD_MISMATCH;
 }
 
-static int32_t read_cvar_int_value(mach_port_t task, uint64_t base, uint64_t cvar_ptr_rva) {
-    if (cvar_ptr_rva == 0) return -1;
+uint64_t cnwow_resolve_cvar_slot_addr(uint64_t base, const cnwow_binary_info_t *bin, uint64_t cvar_ptr_rva) {
+    /* 0 represents an omitted optional CVar* slot (e.g. legacy 2-column offsets.tsv cache) */
+    if (!bin || !bin->valid || base == 0 || cvar_ptr_rva == 0) return 0;
+    /* 64-bit natural alignment required for both remapped _Atomic uint64_t loads and VM reads */
+    if ((cvar_ptr_rva & 7ULL) != 0 || (base & 7ULL) != 0) return 0;
+    /* Overflow-free __DATA bounds and address representability check */
+    if (bin->data_rva_end < bin->data_rva_start ||
+        (bin->data_rva_end - bin->data_rva_start) < 8ULL) {
+        return 0;
+    }
+    if (cvar_ptr_rva < bin->data_rva_start || cvar_ptr_rva > bin->data_rva_end - 8ULL) {
+        return 0;
+    }
+    if (UINT64_MAX - base < cvar_ptr_rva || UINT64_MAX - (base + cvar_ptr_rva) < 8ULL) {
+        return 0;
+    }
+    return base + cvar_ptr_rva;
+}
+
+static int32_t read_cvar_int_value_at_slot(mach_port_t task, uint64_t cvar_slot_addr) {
+    if (cvar_slot_addr == 0) return -1;
     uint64_t ptr = 0;
-    if (!cnwow_vm_read(task, base + cvar_ptr_rva, &ptr, sizeof(ptr))) {
+    if (!cnwow_vm_read(task, cvar_slot_addr, &ptr, sizeof(ptr))) {
         return -1;
     }
     if (!cvar_obj_is_override_archive(task, ptr)) {
@@ -1208,36 +1234,58 @@ static bool is_arm64_ret(uint32_t insn) {
     return (insn == 0xd65f03c0u || insn == 0xd65f0bffu || insn == 0xd65f0fffu);
 }
 
+static void ctor_clobber_reg(int r, uint32_t *this_regs, uint32_t *def_regs, uint32_t *arg_regs) {
+    if (r >= 0 && r < 31) {
+        uint32_t mask = ~(1u << r);
+        *this_regs &= mask;
+        *def_regs  &= mask;
+        *arg_regs  &= mask;
+    }
+}
+
 /*
- * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
- * tracks register copies of `this` (x0) and `defaultVal` (w2) across MOV/BL/load/arith,
- * stops at function RET, ignores XZR/WZR (reg 31), and falls back to direct STRB Wt, [X0, #imm].
+ * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool (R7 P2 #4):
+ * tracks live register provenance of `this` (x0), primary `defaultVal` (w2), and alternate incoming
+ * ABI arguments (w1, w3..w7) across MOV, bool normalization (AND #1 / UXTB), BL/BLR, and every
+ * ARM64 instruction that writes a GPR. Stops at RET / unconditional branch and NEVER accepts a store
+ * whose base (`this`) or value register has lost provenance.
  */
 uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
     if (!insns || n <= 0) return 0;
 
     uint32_t this_regs = 1u << 0; /* x0 holds `this` */
-    uint32_t def_regs  = 1u << 2; /* w2 holds bool default */
-    int limit = n;
+    uint32_t def_regs  = 1u << 2; /* w2 holds primary bool default */
+    uint32_t arg_regs  = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
+    uint32_t fallback_off = 0;
 
     for (int i = 0; i < n; i++) {
         uint32_t insn = insns[i];
         if (is_arm64_ret(insn)) {
-            limit = i;
             break;
         }
+        /* Unconditional B or BR ends linear fall-through */
+        if ((insn & 0xfc000000u) == 0x14000000u || (insn & 0xfffffc1fu) == 0xd61f0000u) {
+            break;
+        }
+
         /* STRB Wt, [Xn, #imm12] (unsigned offset) */
         if ((insn & 0xffc00000u) == 0x39000000u) {
             int rt = (int)(insn & 0x1fu);
             int rn = (int)((insn >> 5) & 0x1fu);
             uint32_t imm12 = (insn >> 10) & 0xfffu;
             if (rn < 31 && rt < 31 &&
-                (this_regs & (1u << rn)) && (def_regs & (1u << rt)) &&
+                (this_regs & (1u << rn)) &&
                 imm12 >= 0x20 && imm12 <= 0x400) {
-                return imm12;
+                if (def_regs & (1u << rt)) {
+                    return imm12;
+                }
+                if (fallback_off == 0 && (arg_regs & (1u << rt))) {
+                    fallback_off = imm12;
+                }
             }
             continue;
         }
+
         /* MOV Xd, Xm / MOV Wd, Wm (ORR Rd, ZR, Rm, LSL #0) */
         if ((insn & 0x7fe0ffe0u) == 0x2a0003e0u) {
             int rd = (int)(insn & 0x1fu);
@@ -1245,44 +1293,93 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             if (rd >= 31) continue;
             bool is_this = (rm < 31) && ((this_regs >> rm) & 1u) && ((insn & 0x80000000u) != 0);
             bool is_def  = (rm < 31) && ((def_regs >> rm) & 1u);
-            this_regs &= ~(1u << rd);
-            def_regs  &= ~(1u << rd);
+            bool is_arg  = (rm < 31) && ((arg_regs >> rm) & 1u);
+            ctor_clobber_reg(rd, &this_regs, &def_regs, &arg_regs);
             if (is_this) this_regs |= (1u << rd);
             if (is_def)  def_regs  |= (1u << rd);
+            if (is_arg)  arg_regs  |= (1u << rd);
             continue;
         }
-        /* BL: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved */
-        if ((insn & 0xfc000000u) == 0x94000000u) {
+
+        /* Bool normalization: AND Wd, Wn, #1 (0x12000000) or UXTB/UBFX Wd, Wn, #0, #1..8 (0x53000000) */
+        if ((insn & 0xfffffc00u) == 0x12000000u ||
+            ((insn & 0xffc00000u) == 0x53000000u &&
+             (((insn >> 16) & 0x3fu) == 0u) &&
+             (((insn >> 10) & 0x3fu) <= 7u))) {
+            int rd = (int)(insn & 0x1fu);
+            int rn = (int)((insn >> 5) & 0x1fu);
+            if (rd >= 31) continue;
+            bool is_def = (rn < 31) && ((def_regs >> rn) & 1u);
+            bool is_arg = (rn < 31) && ((arg_regs >> rn) & 1u);
+            ctor_clobber_reg(rd, &this_regs, &def_regs, &arg_regs);
+            if (is_def) def_regs |= (1u << rd);
+            if (is_arg) arg_regs |= (1u << rd);
+            continue;
+        }
+
+        /* BL / BLR: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved */
+        if ((insn & 0xfc000000u) == 0x94000000u || (insn & 0xfffffc1fu) == 0xd63f0000u) {
             this_regs &= 0x1ff80000u;
             def_regs  &= 0x1ff80000u;
+            arg_regs  &= 0x1ff80000u;
             continue;
         }
-        /* Clobber tracking: ADRP, ADD/SUB (imm), LDR (32/64-bit unsigned), MOVZ/MOVN/MOVK */
-        if ((insn & 0x9f000000u) == 0x90000000u ||
-            (insn & 0x1f000000u) == 0x11000000u ||
-            (insn & 0xffc00000u) == 0xf9400000u ||
-            (insn & 0xffc00000u) == 0xb9400000u ||
-            (insn & 0x1f800000u) == 0x12800000u) {
-            int rd = (int)(insn & 0x1fu);
-            if (rd < 31) {
-                this_regs &= ~(1u << rd);
-                def_regs  &= ~(1u << rd);
+
+        /* Branches, exceptions, hints & system instructions (op0 == 101x): only MRS writes GPR Rt */
+        if ((insn & 0x1c000000u) == 0x14000000u) {
+            if ((insn & 0xfff00000u) == 0xd5300000u) {
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
             }
+            continue;
+        }
+
+        /* Load/Store Pair (LDP/STP): LDP writes Rt & Rt2; pre/post-indexed writeback modifies Rn */
+        if ((insn & 0x3a000000u) == 0x28000000u) {
+            bool is_load = ((insn & (1u << 22)) != 0);
+            bool is_simd = ((insn & (1u << 26)) != 0);
+            uint32_t addr_mode = (insn >> 23) & 3u;
+            if (is_load && !is_simd) {
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                ctor_clobber_reg((int)((insn >> 10) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            }
+            if (addr_mode == 1u || addr_mode == 3u) {
+                ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            }
+            continue;
+        }
+
+        /* Single-register Load/Store (unsigned imm / unscaled / pre / post / reg offset) */
+        if ((insn & 0x3a000000u) == 0x38000000u) {
+            bool is_simd = ((insn & (1u << 26)) != 0);
+            uint32_t opc = (insn >> 22) & 3u;
+            if (!is_simd && opc != 0u) {
+                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            }
+            if ((insn & (1u << 24)) == 0 && (insn & (1u << 21)) == 0) {
+                uint32_t idx_mode = (insn >> 10) & 3u;
+                if (idx_mode == 1u || idx_mode == 3u) {
+                    ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &def_regs, &arg_regs);
+                }
+            }
+            continue;
+        }
+
+        /* Remaining Load/Store (e.g. LDR literal, atomics) -> conservatively clobber Rt */
+        if ((insn & 0x0a000000u) == 0x08000000u) {
+            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            continue;
+        }
+
+        /* Data processing (immediate op0=100x, register op0=x101) & FP-to-GPR conversions -> clobber Rd */
+        if ((insn & 0x1c000000u) == 0x10000000u ||
+            (insn & 0x0e000000u) == 0x0a000000u ||
+            (insn & 0x5f200000u) == 0x1e200000u) {
+            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &def_regs, &arg_regs);
+            continue;
         }
     }
 
-    /* Fallback: original direct STRB Wt, [X0, #imm12] (ignoring WZR rt == 31) */
-    for (int i = 0; i < limit; i++) {
-        uint32_t insn = insns[i];
-        if ((insn & 0xffc003e0u) == 0x39000000u) {
-            int rt = (int)(insn & 0x1fu);
-            uint32_t imm12 = (insn >> 10) & 0xfffu;
-            if (rt < 31 && imm12 >= 0x20 && imm12 <= 0x400) {
-                return imm12;
-            }
-        }
-    }
-    return 0;
+    return fallback_off;
 }
 
 bool cnwow_auto_calibrate(
@@ -1406,9 +1503,11 @@ bool cnwow_auto_calibrate(
         out->ctor_rva = ctor_rva;
         out->field_offset = field_off;
         out->uncensor_rva = uncensor_rva;
-        out->cvar_ptr_rva = obj_rva + 0x10ULL;
+        uint64_t cand_cptr_rva = (UINT64_MAX - obj_rva >= 0x10ULL) ? (obj_rva + 0x10ULL) : 0ULL;
+        uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, cand_cptr_rva);
+        out->cvar_ptr_rva = (cvar_slot_addr != 0) ? cand_cptr_rva : 0ULL;
         cnwow_vm_read(task, base + uncensor_rva, &out->cur_default_val, 1);
-        out->cur_cvar_val = read_cvar_int_value(task, base, out->cvar_ptr_rva);
+        out->cur_cvar_val = read_cvar_int_value_at_slot(task, cvar_slot_addr);
         return true;
     }
 
@@ -1505,10 +1604,14 @@ bool cnwow_pin_uncensor_inst_ex(
         }
     }
 
+    if (UINT64_MAX - base < rva || UINT64_MAX - (base + rva) < 1ULL) {
+        mach_port_deallocate(mach_task_self(), task);
+        snprintf(report->error, sizeof(report->error), "目标地址越界溢出，已中止写入");
+        if (on_phase1) on_phase1(report, cb_ctx);
+        return false;
+    }
     uint64_t target_addr = base + rva;
-    uint64_t cvar_slot_addr = (cvar_ptr_rva >= bin->data_rva_start && cvar_ptr_rva + 8 <= bin->data_rva_end)
-                                  ? (base + cvar_ptr_rva)
-                                  : 0;
+    uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, cvar_ptr_rva);
     report->base = base;
     report->target_addr = target_addr;
 
@@ -1690,7 +1793,7 @@ bool cnwow_pin_uncensor_inst_ex(
     if (cnwow_vm_read(task, target_addr, &after_val, 1)) {
         report->last_seen_val = after_val;
     }
-    report->cvar_val_after = read_cvar_int_value(task, base, cvar_ptr_rva);
+    report->cvar_val_after = read_cvar_int_value_at_slot(task, cvar_slot_addr);
     report->ok = (report->writes_ok > 0);
     if (!report->ok) {
         snprintf(report->error, sizeof(report->error),
