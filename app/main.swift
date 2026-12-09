@@ -88,7 +88,7 @@ final class PrimaryButton: NSButton {
 }
 
 // MARK: - Main Application Delegate
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, DaemonMaintenanceHost {
     private var mainWindow: NSWindow!
     private var logWindow: NSWindow?
     private var logScrollView: NSScrollView?
@@ -125,7 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
 
     private let client = HelperClient()
-    private var daemonSession = DaemonLifecycleSession()
+    var daemonSession = DaemonLifecycleSession()
+    var isHelperSocketOpen: Bool { client.isSocketOpen }
+    func isDaemonInstalled() -> Bool { DaemonManager.isLaunchDaemonInstalled }
+    func appendMaintenanceLog(_ message: String) { appendLog(message) }
     private var latestState: HelperState {
         get { daemonSession.latestState }
         set { daemonSession.latestState = newValue }
@@ -516,59 +519,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - State & Indicators Rendering
     private func refreshLocalIndicators() {
-        daemonSession.refreshUI(
-            installed: DaemonManager.isLaunchDaemonInstalled,
-            isSocketOpen: client.isSocketOpen,
-            applyControls: { [weak self] ctl in self?.applyDaemonControls(ctl) },
-            applyDisconnectedIndicators: { [weak self] in self?.renderDisconnectedLocalIndicators() }
-        )
+        refreshDaemonUI()
     }
 
-    private func renderDisconnectedLocalIndicators() {
-        let statusText: String
-        var statusTone: StatusTone = .orange
+    func renderDisconnectedLocalIndicators() {
+        let ind = daemonSession.disconnectedIndicatorsState(
+            cachedLocalSIP: cachedLocalSIP,
+            installed: isDaemonInstalled()
+        )
         if let sipOK = cachedLocalSIP {
             dotSIP.color = sipOK ? .dotGreen : .dotRed
-            lblSIP.stringValue = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
-            if !sipOK {
-                statusText = "请先在恢复模式执行 csrutil enable --without debug"
-                statusTone = .red
-            } else if daemonOpInProgress {
-                statusText = "正在维护后台服务，请稍候…"
-            } else if pendingDaemonVerify {
-                statusText = "正在连接并校验后台服务，请稍候…"
-            } else if daemonHandshakeTimedOut && DaemonManager.isLaunchDaemonInstalled {
-                statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
-            } else if DaemonManager.isLaunchDaemonInstalled {
-                statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
-            } else {
-                statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
-            }
         } else {
             dotSIP.color = .dotGray
-            lblSIP.stringValue = "SIP：检测中…"
-            if daemonOpInProgress {
-                statusText = "正在维护后台服务，请稍候…"
-            } else if pendingDaemonVerify {
-                statusText = "正在连接并校验后台服务，请稍候…"
-            } else {
-                statusText = "正在检测系统环境…"
-            }
+        }
+        lblSIP.stringValue = ind.sipText
+        if ind.needsSIPProbe {
             probeLocalSIPOnce()
         }
 
-        lblStatus.stringValue = statusText
-        lblStatus.toolTip = statusText
-        dotStatus.color = .forTone(statusTone)
+        lblStatus.stringValue = ind.statusText
+        lblStatus.toolTip = ind.statusText
+        dotStatus.color = .forTone(ind.statusTone)
 
         dotHelper.color = .dotOrange
-        if daemonOpInProgress {
-            lblHelper.stringValue = "后台服务：维护中…"
-        } else if pendingDaemonVerify {
-            lblHelper.stringValue = "后台服务：等待握手…"
-        } else {
-            lblHelper.stringValue = "后台服务：未连接"
-        }
+        lblHelper.stringValue = ind.helperText
         swEnable.isEnabled = false
         statusMenuEnableItem?.isEnabled = false
         statusMenuQuitItem?.title = "退出界面"
@@ -586,13 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             : "安装后台服务后点击上方「打开战网」，从战网正常进入游戏"
         lblHint.textColor = bnet ? .hintGold : .textMuted
         statusItem.button?.image = makeTrayImage(mode: .paused)
-        if daemonOpInProgress {
-            statusMenuInfoItem.title = "CN-WoW Patcher · 维护中…"
-        } else if pendingDaemonVerify {
-            statusMenuInfoItem.title = "CN-WoW Patcher · 等待握手…"
-        } else {
-            statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
-        }
+        statusMenuInfoItem.title = ind.menuInfoTitle
     }
 
     private func applyState(_ st: HelperState) {
@@ -676,7 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: - LaunchDaemon Lifecycle Actions
-    private func applyDaemonControls(_ ctl: DaemonControlsState) {
+    func applyDaemonControls(_ ctl: DaemonControlsState) {
         btnDaemon.title = ctl.buttonTitle
         btnDaemon.isEnabled = ctl.buttonEnabled
         statusMenuDaemonItem?.title = ctl.menuDaemonTitle
@@ -744,15 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     _ = self.client.connect()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-                    guard let self = self else { return }
-                    _ = self.daemonSession.fireVerifyTimeout(
-                        expectedGen: expectedGen,
-                        installed: DaemonManager.isLaunchDaemonInstalled,
-                        isSocketOpen: self.client.isSocketOpen,
-                        appendLog: { [weak self] msg in self?.appendLog(msg) },
-                        applyControls: { [weak self] ctl in self?.applyDaemonControls(ctl) },
-                        applyDisconnectedIndicators: { [weak self] in self?.renderDisconnectedLocalIndicators() }
-                    )
+                    self?.handleScheduledVerifyTimeout(expectedGen: expectedGen)
                 }
             } else if plan.shouldReconnectOnly {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in

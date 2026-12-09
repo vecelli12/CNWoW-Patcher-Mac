@@ -2135,13 +2135,84 @@ func testHelperClientSecurityAndEofFraming() {
         check(disconnectCallbacks == 1, "Case 6c idle failed reconnect does NOT spam duplicate onDisconnect (got \(disconnectCallbacks))")
     }
 
-    // 7. R4 P3: 5-second handshake timeout while 2nd poll socket is still open WITHOUT READY:
-    // rendered NSButton & NSMenuItems MUST immediately unlock to enabled "重装后台服务" + visible "卸载后台服务"!
+    // 7. R4 P3 & R5 P1: 5-second handshake timeout on a REAL reference-type DaemonMaintenanceHost (stored var daemonSession):
+    //   Branch A (socket CLOSED when 5s expires): MUST complete session mutation BEFORE reading back daemonSession in
+    //     renderDisconnectedLocalIndicators() (zero Swift exclusivity conflict in Release -O!), showing "未就绪" & enabling reinstall/uninstall.
+    //   Branch B (2nd poll socket STILL OPEN without READY when 5s expires): MUST immediately enable main button & menu items
+    //     without overwriting open-socket handshaking indicators.
+    //   Branch C (stale 5s timer from earlier session): MUST return false and leave new session untouched.
     do {
+        final class TestDaemonMaintenanceAppHost: DaemonMaintenanceHost {
+            let client = HelperClient()
+            var daemonSession = DaemonLifecycleSession()
+            var installed = true
+            var cachedLocalSIP: Bool? = true
+            var logs: [String] = []
+            var disconnectedRenders = 0
+
+            let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
+            let menuDaemonItem = NSMenuItem(title: "安装后台服务", action: nil, keyEquivalent: "")
+            let menuUninstallItem = NSMenuItem(title: "卸载后台服务", action: nil, keyEquivalent: "")
+            let menuInfoItem = NSMenuItem(title: "CN-WoW Patcher · 未连接", action: nil, keyEquivalent: "")
+            let lblSIP = NSTextField(labelWithString: "")
+            let lblStatus = NSTextField(labelWithString: "")
+            let lblHelper = NSTextField(labelWithString: "")
+
+            var isHelperSocketOpen: Bool { client.isSocketOpen }
+            func isDaemonInstalled() -> Bool { installed }
+            func appendMaintenanceLog(_ message: String) { logs.append(message) }
+
+            init() {
+                menuUninstallItem.isHidden = true
+                client.onState = { [weak self] st in
+                    guard let self = self else { return }
+                    self.daemonSession.latestState = st
+                    if st.phase == .handshaking {
+                        self.applyDaemonControls(self.daemonSession.controlsState(installed: self.isDaemonInstalled()))
+                        return
+                    }
+                    if st.phase == .ready {
+                        _ = self.daemonSession.applyReadyState(st)
+                    }
+                    self.applyDaemonControls(self.daemonSession.controlsState(installed: self.isDaemonInstalled()))
+                }
+                client.onDisconnect = { [weak self] in
+                    guard let self = self else { return }
+                    self.daemonSession.handleDisconnect()
+                    self.refreshDaemonUI()
+                }
+            }
+
+            func applyDaemonControls(_ ctl: DaemonControlsState) {
+                btnDaemon.title = ctl.buttonTitle
+                btnDaemon.isEnabled = ctl.buttonEnabled
+                menuDaemonItem.title = ctl.menuDaemonTitle
+                menuDaemonItem.isEnabled = ctl.menuDaemonEnabled
+                menuUninstallItem.isHidden = ctl.menuUninstallHidden
+                menuUninstallItem.isEnabled = ctl.menuUninstallEnabled
+            }
+
+            func renderDisconnectedLocalIndicators() {
+                disconnectedRenders += 1
+                // Explicitly re-read stored self.daemonSession fields on the real class holder (mirroring AppDelegate)
+                _ = self.daemonSession.daemonOpInProgress
+                _ = self.daemonSession.pendingDaemonVerify
+                _ = self.daemonSession.daemonHandshakeTimedOut
+                let ind = self.daemonSession.disconnectedIndicatorsState(
+                    cachedLocalSIP: cachedLocalSIP,
+                    installed: isDaemonInstalled()
+                )
+                lblSIP.stringValue = ind.sipText
+                lblStatus.stringValue = ind.statusText
+                lblHelper.stringValue = ind.helperText
+                menuInfoItem.title = ind.menuInfoTitle
+            }
+        }
+
         let toSock = "/tmp/cnwow-swift-timeout-ui-\(getpid()).sock"
         unlink(toSock)
         let tsrv = socket(AF_UNIX, SOCK_STREAM, 0)
-        check(tsrv >= 0, "Case 7p-socket create socket")
+        check(tsrv >= 0, "Case 7p-host create socket")
         var taddr = sockaddr_un()
         taddr.sun_family = sa_family_t(AF_UNIX)
         let tbytes = toSock.utf8CString
@@ -2155,121 +2226,113 @@ func testHelperClientSecurityAndEofFraming() {
                 bind(tsrv, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        check(trc == 0 && listen(tsrv, 4) == 0, "Case 7p-socket bind & listen")
+        check(trc == 0 && listen(tsrv, 4) == 0, "Case 7p-host bind & listen")
 
-        let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
-        let menuDaemonItem = NSMenuItem(title: "安装后台服务", action: nil, keyEquivalent: "")
-        let menuUninstallItem = NSMenuItem(title: "卸载后台服务", action: nil, keyEquivalent: "")
-        menuUninstallItem.isHidden = true
+        // --- Branch A: Socket is ALREADY CLOSED when 5s handshake timeout fires (R5 P1 Release exclusivity regression) ---
+        do {
+            let hostA = TestDaemonMaintenanceAppHost()
+            check(hostA.daemonSession.beginInstall(openBattleNetOnReady: true), "Case 7p-closed beginInstall")
+            let planA = hostA.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            hostA.refreshDaemonUI()
+            check(hostA.lblStatus.stringValue == "正在连接并校验后台服务，请稍候…" &&
+                  hostA.lblHelper.stringValue == "后台服务：等待握手…" &&
+                  !hostA.btnDaemon.isEnabled && hostA.btnDaemon.title == "握手校验中…",
+                  "Case 7p-closed initial verify-window UI rendered")
 
-        var sess = DaemonLifecycleSession()
-        let client = HelperClient()
-        var logs: [String] = []
-        var disconnectedRenders = 0
-
-        func applyControls(_ ctl: DaemonControlsState) {
-            btnDaemon.title = ctl.buttonTitle
-            btnDaemon.isEnabled = ctl.buttonEnabled
-            menuDaemonItem.title = ctl.menuDaemonTitle
-            menuDaemonItem.isEnabled = ctl.menuDaemonEnabled
-            menuUninstallItem.isHidden = ctl.menuUninstallHidden
-            menuUninstallItem.isEnabled = ctl.menuUninstallEnabled
-        }
-        func refreshUI() {
-            sess.refreshUI(
-                installed: true,
-                isSocketOpen: client.isSocketOpen,
-                applyControls: applyControls,
-                applyDisconnectedIndicators: { disconnectedRenders += 1 }
-            )
-        }
-
-        client.onState = { st in
-            sess.latestState = st
-            if st.phase == .handshaking {
-                applyControls(sess.controlsState(installed: true))
-                return
+            // Connect once and drop immediately so socket is CLOSED when 5s expires
+            check(hostA.client.connect(path: toSock, requireRootPeer: false), "Case 7p-closed 1st connect")
+            let pA1 = accept(tsrv, nil, nil)
+            check(pA1 >= 0, "Case 7p-closed accept 1st peer")
+            close(pA1)
+            let dlA = Date().addingTimeInterval(1.0)
+            while hostA.isHelperSocketOpen && Date() < dlA {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            if st.phase == .ready {
-                _ = sess.applyReadyState(st)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            check(!hostA.isHelperSocketOpen && hostA.daemonSession.pendingDaemonVerify,
+                  "Case 7p-closed socket is closed before 5s timeout")
+
+            let rendersBeforeA = hostA.disconnectedRenders
+            let firedA = hostA.handleScheduledVerifyTimeout(expectedGen: planA.verifyGen)
+            check(firedA && hostA.disconnectedRenders == rendersBeforeA + 1,
+                  "Case 7p-closed timeout completed full disconnected rendering without exclusivity trap")
+            check(hostA.logs.contains(where: { $0.contains("5 秒内未返回握手") }),
+                  "Case 7p-closed warning logged")
+            check(hostA.lblStatus.stringValue == "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载" &&
+                  hostA.lblHelper.stringValue == "后台服务：未连接" &&
+                  hostA.menuInfoItem.title == "CN-WoW Patcher · 未连接",
+                  "Case 7p-closed status clearly shows daemon not ready (got status=\(hostA.lblStatus.stringValue), helper=\(hostA.lblHelper.stringValue))")
+            check(hostA.btnDaemon.isEnabled && hostA.btnDaemon.title == "重装后台服务" &&
+                  hostA.menuDaemonItem.isEnabled && hostA.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  !hostA.menuUninstallItem.isHidden && hostA.menuUninstallItem.isEnabled,
+                  "Case 7p-closed maintenance buttons & menu items enabled for immediate retry")
+            check(hostA.daemonSession.beginInstall(openBattleNetOnReady: false),
+                  "Case 7p-closed user can immediately start reinstall after closed-socket timeout")
+        }
+
+        // --- Branch B: 2nd poll socket is STILL OPEN without READY when 5s handshake timeout fires (R4 P3 regression) ---
+        do {
+            let hostB = TestDaemonMaintenanceAppHost()
+            check(hostB.daemonSession.beginInstall(openBattleNetOnReady: true), "Case 7p-open beginInstall")
+            let planB = hostB.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            hostB.refreshDaemonUI()
+
+            check(hostB.client.connect(path: toSock, requireRootPeer: false), "Case 7p-open 1st connect")
+            let pB1 = accept(tsrv, nil, nil)
+            check(pB1 >= 0, "Case 7p-open accept 1st peer")
+            close(pB1)
+            let dlB1 = Date().addingTimeInterval(1.0)
+            while hostB.isHelperSocketOpen && Date() < dlB1 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            applyControls(sess.controlsState(installed: true))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            // 2nd socket opens and stays open without sending READY
+            check(hostB.client.connect(path: toSock, requireRootPeer: false), "Case 7p-open 2nd connect")
+            let pB2 = accept(tsrv, nil, nil)
+            check(pB2 >= 0, "Case 7p-open accept 2nd peer")
+            let dlB2 = Date().addingTimeInterval(1.0)
+            while hostB.daemonSession.latestState.phase != .handshaking && Date() < dlB2 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            check(hostB.isHelperSocketOpen && !hostB.client.isConnected && !hostB.btnDaemon.isEnabled,
+                  "Case 7p-open 2nd socket open in .handshaking with controls still busy before 5s")
+
+            let rendersBeforeB = hostB.disconnectedRenders
+            let firedB = hostB.handleScheduledVerifyTimeout(expectedGen: planB.verifyGen)
+            check(firedB && hostB.isHelperSocketOpen && !hostB.client.isConnected,
+                  "Case 7p-open timeout fired while 2nd socket remained open without READY")
+            check(hostB.disconnectedRenders == rendersBeforeB,
+                  "Case 7p-open disconnected indicators skipped while 2nd socket is open")
+            check(hostB.btnDaemon.isEnabled && hostB.btnDaemon.title == "重装后台服务" &&
+                  hostB.menuDaemonItem.isEnabled && hostB.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  !hostB.menuUninstallItem.isHidden && hostB.menuUninstallItem.isEnabled,
+                  "Case 7p-open main button & menu items immediately enabled while 2nd socket is open")
+
+            // Branch C: Stale timer from an older session MUST NOT disrupt a new session!
+            check(hostB.daemonSession.beginInstall(openBattleNetOnReady: true), "Case 7p-stale start new session")
+            let planNew = hostB.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            hostB.refreshDaemonUI()
+            let logCountBeforeStale = hostB.logs.count
+            let staleFired = hostB.handleScheduledVerifyTimeout(expectedGen: planB.verifyGen)
+            check(!staleFired && hostB.logs.count == logCountBeforeStale &&
+                  hostB.daemonSession.pendingDaemonVerify && hostB.daemonSession.pendingOpenBattleNet &&
+                  !hostB.daemonSession.daemonHandshakeTimedOut &&
+                  hostB.daemonSession.daemonVerifyGen == planNew.verifyGen &&
+                  !hostB.btnDaemon.isEnabled && hostB.btnDaemon.title == "握手校验中…",
+                  "Case 7p-stale old timer MUST NOT affect newer verify session")
+
+            close(pB2)
+            hostB.client.disconnect()
         }
-        client.onDisconnect = {
-            sess.handleDisconnect()
-            refreshUI()
-        }
 
-        // Deploy completes -> enters 5s verify window; UI controls become disabled "握手校验中…"
-        check(sess.beginInstall(openBattleNetOnReady: true), "Case 7p-socket beginInstall")
-        let plan = sess.applyInstallCompletion(ok: true, stderr: "")
-        refreshUI()
-        check(plan.shouldVerifyHandshake && sess.pendingDaemonVerify, "Case 7p-socket pendingDaemonVerify")
-        check(btnDaemon.title == "握手校验中…" && !btnDaemon.isEnabled &&
-              menuDaemonItem.title == "后台服务握手校验中…" && !menuDaemonItem.isEnabled &&
-              menuUninstallItem.isHidden && !menuUninstallItem.isEnabled,
-              "Case 7p-socket rendered controls disabled during verify window")
-
-        // 1st socket opens and drops without sending READY; verify window remains active
-        check(client.connect(path: toSock, requireRootPeer: false), "Case 7p-socket 1st connect")
-        let peer1 = accept(tsrv, nil, nil)
-        check(peer1 >= 0, "Case 7p-socket accept 1st peer")
-        close(peer1)
-        let dl1 = Date().addingTimeInterval(1.0)
-        while client.isSocketOpen && Date() < dl1 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        check(!client.isSocketOpen && sess.pendingDaemonVerify && !btnDaemon.isEnabled,
-              "Case 7p-socket controls remain busy after 1st socket drop while still inside 5s verify window")
-
-        // 2nd socket (pollTimer) connects and stays OPEN without sending READY!
-        check(client.connect(path: toSock, requireRootPeer: false), "Case 7p-socket 2nd connect")
-        let peer2 = accept(tsrv, nil, nil)
-        check(peer2 >= 0, "Case 7p-socket accept 2nd peer")
-        let dl2 = Date().addingTimeInterval(1.0)
-        while sess.latestState.phase != .handshaking && Date() < dl2 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        check(client.isSocketOpen && !client.isConnected && sess.latestState.phase == .handshaking,
-              "Case 7p-socket 2nd socket is open in .handshaking without READY")
-        check(btnDaemon.title == "握手校验中…" && !btnDaemon.isEnabled && !menuDaemonItem.isEnabled,
-              "Case 7p-socket controls still disabled right before 5s timeout")
-
-        // Fire 5s verify timeout WHILE 2nd socket is still open without READY!
-        let rendersBeforeTimeout = disconnectedRenders
-        let fired = sess.fireVerifyTimeout(
-            expectedGen: plan.verifyGen,
-            installed: true,
-            isSocketOpen: client.isSocketOpen,
-            appendLog: { logs.append($0) },
-            applyControls: applyControls,
-            applyDisconnectedIndicators: { disconnectedRenders += 1 }
-        )
-        check(fired && logs.contains(where: { $0.contains("5 秒内未返回握手") }),
-              "Case 7p-socket timeout fired and logged warning")
-        check(client.isSocketOpen && !client.isConnected,
-              "Case 7p-socket 2nd socket is STILL open without READY at assertion time")
-        check(disconnectedRenders == rendersBeforeTimeout,
-              "Case 7p-socket disconnected-only indicators must not overwrite open-socket status")
-        check(btnDaemon.isEnabled && btnDaemon.title == "重装后台服务",
-              "Case 7p-socket main NSButton MUST immediately unlock to '重装后台服务' while 2nd socket is open (got title=\(btnDaemon.title), enabled=\(btnDaemon.isEnabled))")
-        check(menuDaemonItem.isEnabled && menuDaemonItem.title == "重装后台服务 (\(kAppVersion))",
-              "Case 7p-socket menu daemon item MUST immediately unlock while 2nd socket is open (got title=\(menuDaemonItem.title), enabled=\(menuDaemonItem.isEnabled))")
-        check(!menuUninstallItem.isHidden && menuUninstallItem.isEnabled,
-              "Case 7p-socket menu uninstall item MUST immediately become visible & enabled while 2nd socket is open")
-        check(sess.beginInstall(openBattleNetOnReady: false),
-              "Case 7p-socket user can immediately trigger reinstall without waiting for 2nd socket event")
-
-        close(peer2)
-        client.disconnect()
         close(tsrv)
         unlink(toSock)
     }
 
     close(srv)
     unlink(sockPath)
-    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF, stale drop, queued-disconnect & 5s-timeout open-socket UI unlock")
+    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF, stale drop, queued-disconnect & Release closed/open-socket 5s timeout")
 }
 
 @main

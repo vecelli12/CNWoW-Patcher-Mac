@@ -50,6 +50,45 @@ struct DaemonControlsState: Equatable {
     let menuUninstallEnabled: Bool
 }
 
+struct DaemonDisconnectedIndicatorsState: Equatable {
+    let sipText: String
+    let needsSIPProbe: Bool
+    let statusText: String
+    let statusTone: StatusTone
+    let helperText: String
+    let menuInfoTitle: String
+}
+
+/// Reference-type UI host protocol ensuring DaemonLifecycleSession mutations always finish
+/// (releasing Swift exclusivity access on the class stored property) before any log or UI rendering reads back state.
+protocol DaemonMaintenanceHost: AnyObject {
+    var daemonSession: DaemonLifecycleSession { get set }
+    var isHelperSocketOpen: Bool { get }
+    func isDaemonInstalled() -> Bool
+    func appendMaintenanceLog(_ message: String)
+    func applyDaemonControls(_ controls: DaemonControlsState)
+    func renderDisconnectedLocalIndicators()
+}
+
+extension DaemonMaintenanceHost {
+    func refreshDaemonUI() {
+        let installed = isDaemonInstalled()
+        let controls = daemonSession.controlsState(installed: installed)
+        applyDaemonControls(controls)
+        guard !isHelperSocketOpen else { return }
+        renderDisconnectedLocalIndicators()
+    }
+
+    @discardableResult
+    func handleScheduledVerifyTimeout(expectedGen: UInt64) -> Bool {
+        let msg = daemonSession.handleVerifyTimeout(expectedGen: expectedGen)
+        guard let warning = msg else { return false }
+        appendMaintenanceLog(warning)
+        refreshDaemonUI()
+        return true
+    }
+}
+
 struct DaemonLifecycleSession {
     var latestState = HelperState()
     var daemonOpInProgress = false
@@ -302,38 +341,62 @@ struct DaemonLifecycleSession {
         )
     }
 
-    /// Always refresh maintenance controls first; only render disconnected-only local indicators
-    /// when no IPC socket is currently open.
-    func refreshUI(
-        installed: Bool,
-        isSocketOpen: Bool,
-        applyControls: (DaemonControlsState) -> Void,
-        applyDisconnectedIndicators: () -> Void
-    ) {
-        applyControls(controlsState(installed: installed))
-        guard !isSocketOpen else { return }
-        applyDisconnectedIndicators()
-    }
+    func disconnectedIndicatorsState(cachedLocalSIP: Bool?, installed: Bool) -> DaemonDisconnectedIndicatorsState {
+        let sipText: String
+        let needsSIPProbe: Bool
+        let statusText: String
+        var statusTone: StatusTone = .orange
 
-    /// Handle the 5-second post-deploy handshake timeout and unconditionally refresh maintenance controls
-    /// even when a second poll socket is currently open awaiting READY.
-    mutating func fireVerifyTimeout(
-        expectedGen: UInt64,
-        installed: Bool,
-        isSocketOpen: Bool,
-        appendLog: (String) -> Void,
-        applyControls: (DaemonControlsState) -> Void,
-        applyDisconnectedIndicators: () -> Void
-    ) -> Bool {
-        guard let msg = handleVerifyTimeout(expectedGen: expectedGen) else { return false }
-        appendLog(msg)
-        refreshUI(
-            installed: installed,
-            isSocketOpen: isSocketOpen,
-            applyControls: applyControls,
-            applyDisconnectedIndicators: applyDisconnectedIndicators
+        if let sipOK = cachedLocalSIP {
+            needsSIPProbe = false
+            sipText = sipOK ? "SIP 调试：已放行" : "SIP 调试：未放行"
+            if !sipOK {
+                statusText = "请先在恢复模式执行 csrutil enable --without debug"
+                statusTone = .red
+            } else if daemonOpInProgress {
+                statusText = "正在维护后台服务，请稍候…"
+            } else if pendingDaemonVerify {
+                statusText = "正在连接并校验后台服务，请稍候…"
+            } else if daemonHandshakeTimedOut && installed {
+                statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
+            } else if installed {
+                statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
+            } else {
+                statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
+            }
+        } else {
+            needsSIPProbe = true
+            sipText = "SIP：检测中…"
+            if daemonOpInProgress {
+                statusText = "正在维护后台服务，请稍候…"
+            } else if pendingDaemonVerify {
+                statusText = "正在连接并校验后台服务，请稍候…"
+            } else {
+                statusText = "正在检测系统环境…"
+            }
+        }
+
+        let helperText: String
+        let menuInfoTitle: String
+        if daemonOpInProgress {
+            helperText = "后台服务：维护中…"
+            menuInfoTitle = "CN-WoW Patcher · 维护中…"
+        } else if pendingDaemonVerify {
+            helperText = "后台服务：等待握手…"
+            menuInfoTitle = "CN-WoW Patcher · 等待握手…"
+        } else {
+            helperText = "后台服务：未连接"
+            menuInfoTitle = "CN-WoW Patcher · 未连接"
+        }
+
+        return DaemonDisconnectedIndicatorsState(
+            sipText: sipText,
+            needsSIPProbe: needsSIPProbe,
+            statusText: statusText,
+            statusTone: statusTone,
+            helperText: helperText,
+            menuInfoTitle: menuInfoTitle
         )
-        return true
     }
 }
 
