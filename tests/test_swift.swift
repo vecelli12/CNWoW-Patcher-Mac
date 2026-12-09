@@ -429,6 +429,8 @@ func testTransactionalUpgradeAndRollback() {
     check(err6b.contains("未能完整还原") && !err6b.contains("已自动回滚并恢复旧版服务") && !err6b.contains("已还原旧版文件"),
           "Case 6b honest partial-rollback error: \(err6b)")
     check(!fm.fileExists(atPath: maintLock), "Case 6b maintLock released")
+    try? fm.removeItem(atPath: dstBin + ".bak")
+    try? fm.removeItem(atPath: dstPlist + ".bak")
 
     // Case 6c: Partial rollback — bootstrap fails, bin restores OK, restoring old plist fails -> MUST NOT bootstrap hybrid!
     try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
@@ -438,6 +440,8 @@ func testTransactionalUpgradeAndRollback() {
     let (rc6c, err6c) = runShellWithMockPath(sGood, mockBinDir: mockBin)
     try? fm.removeItem(atPath: failRbPlistFlag)
     check(rc6c != 0, "Case 6c partial rollback (plist fail) must exit non-zero")
+    try? fm.removeItem(atPath: dstBin + ".bak")
+    try? fm.removeItem(atPath: dstPlist + ".bak")
     check(!fm.fileExists(atPath: stateFile), "Case 6c MUST NOT bootstrap mismatched OLD bin + NEW plist")
     check(err6c.contains("未能完整还原") && !err6c.contains("已自动回滚并恢复旧版服务"),
           "Case 6c honest partial-rollback error: \(err6c)")
@@ -463,6 +467,9 @@ func testTransactionalUpgradeAndRollback() {
     check(!fm.fileExists(atPath: dstPlist), "Case 7a-fail newly staged plist still cleaned")
     check(!fm.fileExists(atPath: maintLock) && err7af.contains("未能完整还原") && !err7af.contains("已还原原有残余后台文件"),
           "Case 7a-fail honest error: \(err7af)")
+    check((try? String(contentsOfFile: dstBin + ".bak")) == "ONLY_OLD_BIN",
+          "Case 7a-fail preserves last recoverable .bak copy")
+    try? fm.removeItem(atPath: dstBin + ".bak")
 
     // Case 7b: Only old plist exists (no old binary) + bootstrap failure -> MUST preserve old plist (#03)
     try? fm.removeItem(atPath: dstBin)
@@ -489,10 +496,14 @@ func testTransactionalUpgradeAndRollback() {
     let slowMockBin = "\(root)/slow_mock_bin"
     try! fm.copyItem(atPath: mockBin, toPath: slowMockBin)
     let slowMarker = "\(root)/in_codesign"
+    let slowRelease = "\(root)/codesign_release"
+    try? fm.removeItem(atPath: slowMarker)
+    try? fm.removeItem(atPath: slowRelease)
     try! """
     #!/bin/sh
     touch "\(slowMarker)"
-    sleep 5
+    w=0
+    while [ ! -f "\(slowRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
     exit 0
     """.write(toFile: "\(slowMockBin)/codesign", atomically: true, encoding: .utf8)
     try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: "\(slowMockBin)/codesign")
@@ -503,24 +514,30 @@ func testTransactionalUpgradeAndRollback() {
     tenv["PATH"] = "\(slowMockBin):/usr/bin:/bin:/usr/sbin:/sbin"
     termProc.environment = tenv
     try! termProc.run()
-    let termWaitEnd = Date().addingTimeInterval(2.0)
+    let termWaitEnd = Date().addingTimeInterval(5.0)
     while !fm.fileExists(atPath: slowMarker) && Date() < termWaitEnd { usleep(10_000) }
     check(fm.fileExists(atPath: slowMarker), "Case 7d reached codesign stage")
     kill(termProc.processIdentifier, SIGTERM)
+    try! "1".write(toFile: slowRelease, atomically: true, encoding: .utf8)
     termProc.waitUntilExit()
     check(termProc.terminationStatus != 0, "Case 7d SIGTERM must exit non-zero (got \(termProc.terminationStatus))")
     check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 7d SIGTERM must NOT overwrite old binary")
     check(!fm.fileExists(atPath: maintLock), "Case 7d maintLock cleaned on SIGTERM")
     check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 7d staged .new cleaned on SIGTERM")
 
-    // Case 7e..7j: Critical-section SIGTERM/SIGINT rollback, commit boundary, double-signal & partial rollback
+    // Case 7e..7l: Deterministic barrier SIGTERM/SIGINT rollback, commit boundary, double-signal,
+    // partial rollback + direct retries preserving prior .bak, cleanup failure lock release & caller outcome checks
     do {
         let critMockBin = "\(root)/crit_mock_bin"
         try! fm.copyItem(atPath: mockBin, toPath: critMockBin)
-        let phaseMarker = "\(root)/phase_ready"
-        let rbMarker    = "\(root)/rb_ready"
-        let trapModeFile = "\(root)/trap_mode"
-        let bootstrapLog = "\(root)/bootstrap.log"
+        let phaseMarker     = "\(root)/phase_ready"
+        let phaseRelease    = "\(root)/phase_release"
+        let rbMarker        = "\(root)/rb_ready"
+        let rbRelease       = "\(root)/rb_release"
+        let trapModeFile    = "\(root)/trap_mode"
+        let bootstrapLog    = "\(root)/bootstrap.log"
+        let failRmNewFlag   = "\(root)/fail_rm_new"
+        let failRmBakFlag   = "\(root)/fail_rm_bak"
 
         writeExec("../crit_mock_bin/mv", """
         #!/bin/sh
@@ -534,24 +551,28 @@ func testTransactionalUpgradeAndRollback() {
         fi
         if [ "$mode" = "before_first_mv" ] && [ "$2" = "\(dstBin).new" ]; then
           touch "\(phaseMarker)"
-          sleep 0.25
+          w=0
+          while [ ! -f "\(phaseRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
           exit 1
         fi
         if [ "$mode" = "after_first_mv" ] && [ "$2" = "\(dstBin).new" ]; then
           /bin/mv "$@"
           touch "\(phaseMarker)"
-          sleep 0.25
+          w=0
+          while [ ! -f "\(phaseRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
           exit 0
         fi
         if [ "$mode" = "double_sig_rb" ] && [ "$2" = "\(dstBin).new" ]; then
           /bin/mv "$@"
           touch "\(phaseMarker)"
-          sleep 0.25
+          w=0
+          while [ ! -f "\(phaseRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
           exit 0
         fi
         if [ "$mode" = "double_sig_rb" ] && [ "$2" = "\(dstBin).bak" ]; then
           touch "\(rbMarker)"
-          sleep 0.25
+          w=0
+          while [ ! -f "\(rbRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
           exec /bin/mv "$@"
         fi
         exec /bin/mv "$@"
@@ -581,7 +602,8 @@ func testTransactionalUpgradeAndRollback() {
             cat "$plist" > "\(stateFile)"
             if [ "$mode" = "after_bootstrap_commit" ] && grep -q "NEW_PLIST" "$plist"; then
               touch "\(phaseMarker)"
-              sleep 0.25
+              w=0
+              while [ ! -f "\(phaseRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
             fi
             exit 0
             ;;
@@ -589,15 +611,32 @@ func testTransactionalUpgradeAndRollback() {
         exit 0
         """)
 
-        func runInterruptedInstall(mode: String, sig: Int32, secondSigDuringRb: Int32? = nil) -> (Int32, String) {
+        writeExec("../crit_mock_bin/rm", """
+        #!/bin/sh
+        if [ -f "\(failRmNewFlag)" ]; then
+          for a in "$@"; do
+            case "$a" in *.new) echo "mock rm failed on $a" >&2; exit 1 ;; esac
+          done
+        fi
+        if [ -f "\(failRmBakFlag)" ]; then
+          for a in "$@"; do
+            case "$a" in *.bak|*.bak.tx.*) echo "mock rm failed on $a" >&2; exit 1 ;; esac
+          done
+        fi
+        exec /bin/rm "$@"
+        """)
+
+        func runInterruptedInstall(mode: String, sig: Int32, secondSigDuringRb: Int32? = nil, script: String = sGood) -> (Int32, String) {
             try? fm.removeItem(atPath: phaseMarker)
+            try? fm.removeItem(atPath: phaseRelease)
             try? fm.removeItem(atPath: rbMarker)
+            try? fm.removeItem(atPath: rbRelease)
             try? fm.removeItem(atPath: bootstrapLog)
             try! mode.write(toFile: trapModeFile, atomically: true, encoding: .utf8)
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-            proc.arguments = ["-c", sGood]
+            proc.arguments = ["-c", script]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(critMockBin):/usr/bin:/bin:/usr/sbin:/sbin"
             proc.environment = env
@@ -606,20 +645,23 @@ func testTransactionalUpgradeAndRollback() {
             proc.standardOutput = Pipe()
             try! proc.run()
 
-            let dl = Date().addingTimeInterval(3.0)
-            while !fm.fileExists(atPath: phaseMarker) && Date() < dl { usleep(10_000) }
+            let dl = Date().addingTimeInterval(5.0)
+            while !fm.fileExists(atPath: phaseMarker) && Date() < dl { usleep(5_000) }
             check(fm.fileExists(atPath: phaseMarker), "reached deterministic critical marker for \(mode)")
             kill(proc.processIdentifier, sig)
+            try! "1".write(toFile: phaseRelease, atomically: true, encoding: .utf8)
 
             if let sig2 = secondSigDuringRb {
-                let dl2 = Date().addingTimeInterval(3.0)
-                while !fm.fileExists(atPath: rbMarker) && Date() < dl2 { usleep(10_000) }
-                check(fm.fileExists(atPath: rbMarker), "reached rollback marker for \(mode)")
+                let dl2 = Date().addingTimeInterval(5.0)
+                while !fm.fileExists(atPath: rbMarker) && Date() < dl2 { usleep(5_000) }
+                check(fm.fileExists(atPath: rbMarker), "reached deterministic rollback marker for \(mode)")
                 kill(proc.processIdentifier, sig2)
+                try! "1".write(toFile: rbRelease, atomically: true, encoding: .utf8)
             }
 
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
+            try? fm.removeItem(atPath: trapModeFile)
             let errStr = String(data: errData, encoding: .utf8) ?? ""
             return (proc.terminationStatus, errStr)
         }
@@ -693,6 +735,51 @@ func testTransactionalUpgradeAndRollback() {
         check(bLines7i.count == 1, "Case 7i MUST NOT bootstrap a second time (count=\(bLines7i.count))")
         check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak") && !fm.fileExists(atPath: maintLock),
               "Case 7i cleans .bak and lock after committed exit")
+        check(err7i.contains("新版后台服务已部署"), "Case 7i emits deployed-pending-handshake marker (err=\(err7i))")
+
+        // Caller verification for Case 7i (committed + SIGTERM): MUST stay in verify-handshake & keep Battle.net request!
+        do {
+            var sess = DaemonLifecycleSession()
+            check(sess.beginInstall(openBattleNetOnReady: true), "Case 7i caller beginInstall")
+            // Even when osascript reports ok=false with signal exit 143, stderr carries committed marker
+            let plan = sess.applyInstallCompletion(ok: (rc7i == 0), stderr: err7i)
+            if case .deployedPendingHandshake(let warn) = plan.outcome {
+                check(warn != nil && warn!.contains("新版后台服务已部署"), "Case 7i caller preserves warning")
+            } else {
+                check(false, "Case 7i caller must classify as deployedPendingHandshake, got \(plan.outcome)")
+            }
+            check(plan.shouldVerifyHandshake && sess.pendingDaemonVerify, "Case 7i caller enters handshake verification")
+            check(sess.pendingOpenBattleNet, "Case 7i caller MUST NOT cancel pending Battle.net launch")
+
+            // Matching version READY verifies handshake & proceeds to open Battle.net
+            var readyMatch = HelperState()
+            readyMatch.phase = .ready
+            readyMatch.daemonMode = true
+            readyMatch.helperVersion = kExpectedHelperVer
+            readyMatch.sipOK = true
+            let rpOk = sess.applyReadyState(readyMatch)
+            check(!sess.pendingDaemonVerify && !sess.pendingOpenBattleNet, "Case 7i caller clears pending flags on READY")
+            check(rpOk.shouldOpenBattleNet, "Case 7i caller opens Battle.net after version handshake succeeds")
+            check(rpOk.logs.contains(where: { $0.contains("握手校验通过") }), "Case 7i caller logs version verified")
+
+            // Mismatched version READY must log mismatch & NOT open Battle.net
+            var sessBadVer = DaemonLifecycleSession()
+            _ = sessBadVer.beginInstall(openBattleNetOnReady: true)
+            _ = sessBadVer.applyInstallCompletion(ok: false, stderr: err7i)
+            var readyOld = readyMatch
+            readyOld.helperVersion = "2.3.0"
+            let rpOld = sessBadVer.applyReadyState(readyOld)
+            check(!rpOld.shouldOpenBattleNet, "Case 7i caller MUST NOT open Battle.net on version mismatch")
+            check(rpOld.logs.contains(where: { $0.contains("版本校验未通过") }), "Case 7i caller logs version mismatch")
+
+            // Timeout on deployedPendingHandshake marks daemonHandshakeTimedOut & clears Battle.net
+            var sessTo = DaemonLifecycleSession()
+            _ = sessTo.beginInstall(openBattleNetOnReady: true)
+            let pTo = sessTo.applyInstallCompletion(ok: false, stderr: err7i)
+            let toMsg = sessTo.handleVerifyTimeout(expectedGen: pTo.verifyGen)
+            check(toMsg != nil && sessTo.daemonHandshakeTimedOut && !sessTo.pendingOpenBattleNet,
+                  "Case 7i caller timeout clears pending Battle.net and flags timeout")
+        }
 
         // Case 7j: Double signal (SIGTERM + SIGINT during rollback) -> idempotent single rollback
         try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
@@ -707,6 +794,16 @@ func testTransactionalUpgradeAndRollback() {
         let bLines7j = ((try? String(contentsOfFile: bootstrapLog)) ?? "").split(separator: "\n")
         check(bLines7j.count == 1, "Case 7j double signal must bootstrap old service exactly once (count=\(bLines7j.count))")
         check(!fm.fileExists(atPath: maintLock), "Case 7j maintLock released")
+        do {
+            var sessRb = DaemonLifecycleSession()
+            _ = sessRb.beginInstall(openBattleNetOnReady: true)
+            let planRb = sessRb.applyInstallCompletion(ok: false, stderr: err7j)
+            if case .rolledBack = planRb.outcome { } else {
+                check(false, "Case 7j caller must classify as rolledBack, got \(planRb.outcome)")
+            }
+            check(!planRb.shouldVerifyHandshake && planRb.shouldReconnectOnly && !sessRb.pendingOpenBattleNet,
+                  "Case 7j caller cancels Battle.net and schedules reconnect-only")
+        }
 
         // Case 7k: Partial rollback failure during critical SIGTERM -> preserves last recoverable .bak, NO hybrid bootstrap
         try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
@@ -718,7 +815,128 @@ func testTransactionalUpgradeAndRollback() {
         check(rc7k == 143 && !fm.fileExists(atPath: stateFile), "Case 7k must not bootstrap hybrid service")
         check(fm.fileExists(atPath: dstBin + ".bak") && (try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN",
               "Case 7k MUST preserve last recoverable .bak backup on partial rollback failure")
+        check(fm.fileExists(atPath: dstPlist + ".bak") && (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k MUST preserve last recoverable plist .bak backup")
         check(!fm.fileExists(atPath: maintLock) && err7k.contains("未能完整还原"), "Case 7k lock released & honest error: \(err7k)")
+        do {
+            var sessInc = DaemonLifecycleSession()
+            _ = sessInc.beginInstall(openBattleNetOnReady: true)
+            let planInc = sessInc.applyInstallCompletion(ok: false, stderr: err7k)
+            if case .incompleteRecovery = planInc.outcome { } else {
+                check(false, "Case 7k caller must classify as incompleteRecovery, got \(planInc.outcome)")
+            }
+            check(!planInc.shouldVerifyHandshake && !sessInc.pendingOpenBattleNet,
+                  "Case 7k caller marks incomplete recovery and cancels Battle.net")
+        }
+
+        // Case 7k-1..7k-3: Direct consecutive retries FROM Case 7k's UNTOUCHED terminal state (no artificial rebuild!)
+        // 7k-1a: Retry with missing srcBin (preflight failure) MUST preserve prior OLD_BIN & OLD_PLIST .bak!
+        let sMissingSrc = DaemonManager.makeInstallScript(
+            srcBin: "\(root)/missing_helper", expectedSHA256: validSHA, plistXML: newPlistContent,
+            dstDir: dstDir, dstBin: dstBin, dstPlist: dstPlist, maintLock: maintLock
+        )
+        let sBadShaLocal = DaemonManager.makeInstallScript(
+            srcBin: srcBin, expectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+            plistXML: newPlistContent, dstDir: dstDir, dstBin: dstBin, dstPlist: dstPlist, maintLock: maintLock
+        )
+        let (rc7k1a, _) = runShellWithMockPath(sMissingSrc, mockBinDir: critMockBin)
+        check(rc7k1a != 0, "Case 7k-1a missing srcBin fails")
+        check((try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k-1a preflight missing-src retry MUST preserve prior .bak recovery copies")
+        check(!fm.fileExists(atPath: maintLock), "Case 7k-1a lock released")
+
+        // 7k-1b: Retry with bad SHA-256 (preflight failure) MUST preserve prior .bak!
+        let (rc7k1b, _) = runShellWithMockPath(sBadShaLocal, mockBinDir: critMockBin)
+        check(rc7k1b != 0, "Case 7k-1b bad SHA fails")
+        check((try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k-1b preflight bad-SHA retry MUST preserve prior .bak recovery copies")
+        check(!fm.fileExists(atPath: maintLock), "Case 7k-1b lock released")
+
+        // 7k-2a: Retry passes preflight, then bootstrap FAILS -> MUST preserve prior .bak AND leave no .bak.tx.* orphans!
+        try! "1".write(toFile: failNewFlag, atomically: true, encoding: .utf8)
+        let (rc7k2a, err7k2a) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failNewFlag)
+        check(rc7k2a != 0, "Case 7k-2a bootstrap failure exits non-zero (err=\(err7k2a))")
+        check((try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k-2a post-preflight bootstrap failure MUST preserve prior .bak recovery copies")
+        let txOrphans2a = ((try? fm.contentsOfDirectory(atPath: dstDir)) ?? []).filter { $0.contains(".bak.tx.") }
+        check(txOrphans2a.isEmpty && !fm.fileExists(atPath: maintLock),
+              "Case 7k-2a cleans per-tx backup and lock (orphans=\(txOrphans2a))")
+
+        // 7k-2b: Retry passes preflight, then receives critical SIGTERM -> MUST still preserve prior .bak!
+        let (rc7k2b, _) = runInterruptedInstall(mode: "after_first_mv", sig: SIGTERM)
+        check(rc7k2b == 143, "Case 7k-2b critical SIGTERM exits 143")
+        check((try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist + ".bak")) == oldPlistContent,
+              "Case 7k-2b critical SIGTERM retry MUST still preserve prior .bak recovery copies")
+        check(!fm.fileExists(atPath: maintLock), "Case 7k-2b lock released")
+
+        // 7k-3: Final recovery retry SUCCEEDS -> NEW_BIN & NEW_PLIST active, prior .bak & lock cleanly removed!
+        let (rc7k3, err7k3) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        check(rc7k3 == 0, "Case 7k-3 final recovery retry succeeds (rc=\(rc7k3), err=\(err7k3))")
+        check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+              (try? String(contentsOfFile: dstPlist)) == newPlistContent &&
+              (try? String(contentsOfFile: stateFile)) == newPlistContent,
+              "Case 7k-3 final recovery installs & activates NEW service")
+        check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak") && !fm.fileExists(atPath: maintLock),
+              "Case 7k-3 cleans obsolete prior .bak and lock after commit")
+
+        // Case 7l: Cleanup rm failure MUST report visible error, STILL release own maintLock, never touch other's lock, & allow retry!
+        // 7l-1: Pre-commit cleanup failure (bad SHA + mock rm fails on *.new)
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failRmNewFlag, atomically: true, encoding: .utf8)
+        let (rc7l1, err7l1) = runShellWithMockPath(sBadShaLocal, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failRmNewFlag)
+        check(rc7l1 != 0, "Case 7l-1 exits non-zero on cleanup failure")
+        check(err7l1.contains("清理临时或备份文件失败") || err7l1.contains("mock rm failed"),
+              "Case 7l-1 cleanup error is visible (err=\(err7l1))")
+        check(!fm.fileExists(atPath: maintLock), "Case 7l-1 MUST release own maintLock despite cleanup failure")
+        try? fm.removeItem(atPath: dstBin + ".new")
+
+        // 7l-2: Post-commit cleanup failure (install succeeds + mock rm fails on *.bak)
+        try! "1".write(toFile: failRmBakFlag, atomically: true, encoding: .utf8)
+        let (rc7l2, err7l2) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failRmBakFlag)
+        check(rc7l2 != 0, "Case 7l-2 post-commit cleanup failure exits non-zero")
+        check(err7l2.contains("新版后台服务已部署") && err7l2.contains("清理临时或备份文件失败"),
+              "Case 7l-2 reports both deployed status and cleanup failure (err=\(err7l2))")
+        check(!fm.fileExists(atPath: maintLock), "Case 7l-2 MUST release own maintLock despite .bak cleanup failure")
+        check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" && (try? String(contentsOfFile: stateFile)) == newPlistContent,
+              "Case 7l-2 committed service stays active")
+        do {
+            var sess7l2 = DaemonLifecycleSession()
+            _ = sess7l2.beginInstall(openBattleNetOnReady: true)
+            let p7l2 = sess7l2.applyInstallCompletion(ok: false, stderr: err7l2)
+            if case .deployedPendingHandshake(let w) = p7l2.outcome {
+                check(w != nil && w!.contains("清理临时或备份文件失败"), "Case 7l-2 caller keeps cleanup warning")
+            } else {
+                check(false, "Case 7l-2 caller must classify as deployedPendingHandshake, got \(p7l2.outcome)")
+            }
+            check(p7l2.shouldVerifyHandshake && sess7l2.pendingOpenBattleNet,
+                  "Case 7l-2 caller still proceeds to version handshake & preserves Battle.net")
+        }
+
+        // 7l-3: Another operation's lock MUST NOT be touched even when cleanup rm mock is failing
+        try! fm.createDirectory(atPath: maintLock, withIntermediateDirectories: true)
+        let otherOwner7l = maintLock + "/owner"
+        try! "OTHER_OP".write(toFile: otherOwner7l, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failRmBakFlag, atomically: true, encoding: .utf8)
+        let (rc7l3, err7l3) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        try? fm.removeItem(atPath: failRmBakFlag)
+        check(rc7l3 != 0 && err7l3.contains("正在进行中"), "Case 7l-3 rejects when another op holds lock")
+        check((try? String(contentsOfFile: otherOwner7l)) == "OTHER_OP",
+              "Case 7l-3 MUST NOT remove another operation's lock")
+        try! fm.removeItem(atPath: maintLock)
+
+        // 7l-4: Next maintenance run enters cleanly and cleans leftover .bak from 7l-2!
+        let (rc7l4, err7l4) = runShellWithMockPath(sGood, mockBinDir: critMockBin)
+        check(rc7l4 == 0 && !fm.fileExists(atPath: maintLock) && !fm.fileExists(atPath: dstBin + ".bak"),
+              "Case 7l-4 subsequent maintenance enters cleanly & cleans leftover .bak (rc=\(rc7l4), err=\(err7l4))")
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
@@ -759,6 +977,7 @@ func testRealUninstallScriptExecution() {
     let stuckFlag   = root + "/stuck_service"
     let slowBootout = root + "/slow_bootout"
     let bootMarker  = root + "/in_bootout"
+    let bootRelease = root + "/bootout_release"
 
     for d in [mockBin, binDir, plistDir, runDir, supportDir] {
         try! fm.createDirectory(atPath: d, withIntermediateDirectories: true)
@@ -783,7 +1002,8 @@ func testRealUninstallScriptExecution() {
       bootout)
         if [ -f "\(slowBootout)" ]; then
           touch "\(bootMarker)"
-          /bin/sleep 0.25
+          w=0
+          while [ ! -f "\(bootRelease)" ] && [ $w -lt 500 ]; do /bin/sleep 0.01; w=$((w + 1)); done
         fi
         if [ ! -f "\(stuckFlag)" ]; then
           rm -f "\(stateFile)"
@@ -878,6 +1098,7 @@ func testRealUninstallScriptExecution() {
     populateInstalled()
     try! "1".write(toFile: slowBootout, atomically: true, encoding: .utf8)
     try? fm.removeItem(atPath: bootMarker)
+    try? fm.removeItem(atPath: bootRelease)
     let tp = Process()
     tp.executableURL = URL(fileURLWithPath: "/bin/sh")
     tp.arguments = ["-c", script]
@@ -887,10 +1108,11 @@ func testRealUninstallScriptExecution() {
     tp.standardError = Pipe()
     tp.standardOutput = Pipe()
     try! tp.run()
-    let dl = Date().addingTimeInterval(2.0)
-    while !fm.fileExists(atPath: bootMarker) && Date() < dl { usleep(10_000) }
-    check(fm.fileExists(atPath: bootMarker), "Case U6 reached bootout")
+    let dl = Date().addingTimeInterval(5.0)
+    while !fm.fileExists(atPath: bootMarker) && Date() < dl { usleep(5_000) }
+    check(fm.fileExists(atPath: bootMarker), "Case U6 reached deterministic bootout barrier")
     kill(tp.processIdentifier, SIGTERM)
+    try! "1".write(toFile: bootRelease, atomically: true, encoding: .utf8)
     tp.waitUntilExit()
     try? fm.removeItem(atPath: slowBootout)
     check(tp.terminationStatus == 143, "Case U6 SIGTERM exits 143 (got \(tp.terminationStatus))")

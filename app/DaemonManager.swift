@@ -1,5 +1,164 @@
 import Foundation
 
+enum DaemonInstallOutcome: Equatable {
+    case deployedPendingHandshake(warning: String?)
+    case rolledBack(message: String)
+    case incompleteRecovery(message: String)
+    case failedBeforeCommit(message: String)
+}
+
+struct DaemonInstallCompletionPlan: Equatable {
+    let outcome: DaemonInstallOutcome
+    let logs: [String]
+    let shouldVerifyHandshake: Bool
+    let verifyGen: UInt64
+    let shouldReconnectOnly: Bool
+}
+
+struct DaemonReadyPlan: Equatable {
+    let logs: [String]
+    let shouldOpenBattleNet: Bool
+}
+
+struct DaemonLifecycleSession {
+    var latestState = HelperState()
+    var daemonOpInProgress = false
+    var pendingDaemonVerify = false
+    var pendingOpenBattleNet = false
+    var daemonVerifyGen: UInt64 = 0
+    var daemonHandshakeTimedOut = false
+
+    mutating func beginInstall(openBattleNetOnReady: Bool) -> Bool {
+        guard !daemonOpInProgress else { return false }
+        daemonOpInProgress = true
+        pendingDaemonVerify = false
+        pendingOpenBattleNet = openBattleNetOnReady
+        daemonVerifyGen &+= 1
+        daemonHandshakeTimedOut = false
+        return true
+    }
+
+    mutating func applyInstallCompletion(ok: Bool, stderr: String) -> DaemonInstallCompletionPlan {
+        daemonOpInProgress = false
+        let outcome = DaemonManager.classifyInstallResult(ok: ok, stderr: stderr)
+        switch outcome {
+        case .deployedPendingHandshake(let warning):
+            daemonVerifyGen &+= 1
+            let expectedGen = daemonVerifyGen
+            pendingDaemonVerify = true
+            var logs: [String] = []
+            if let w = warning, !w.isEmpty {
+                logs.append("[警告] \(w)")
+            }
+            logs.append("[系统] 后台文件已部署至 \(kPrivilegedHelperPath)，正在等待 v\(kExpectedHelperVer) 握手校验…")
+            return DaemonInstallCompletionPlan(
+                outcome: outcome,
+                logs: logs,
+                shouldVerifyHandshake: true,
+                verifyGen: expectedGen,
+                shouldReconnectOnly: false
+            )
+        case .rolledBack(let msg):
+            pendingOpenBattleNet = false
+            var logs: [String] = []
+            if !msg.isEmpty {
+                logs.append("[错误] 安装或更新后台服务失败（已回滚）: \(msg)")
+            }
+            return DaemonInstallCompletionPlan(
+                outcome: outcome,
+                logs: logs,
+                shouldVerifyHandshake: false,
+                verifyGen: daemonVerifyGen,
+                shouldReconnectOnly: true
+            )
+        case .incompleteRecovery(let msg):
+            pendingOpenBattleNet = false
+            let detail = msg.isEmpty ? "请点击「重装后台服务」或卸载后重装" : msg
+            return DaemonInstallCompletionPlan(
+                outcome: outcome,
+                logs: ["[错误] 后台服务恢复不完整: \(detail)"],
+                shouldVerifyHandshake: false,
+                verifyGen: daemonVerifyGen,
+                shouldReconnectOnly: false
+            )
+        case .failedBeforeCommit(let msg):
+            pendingOpenBattleNet = false
+            var logs: [String] = []
+            if !msg.isEmpty {
+                logs.append("[错误] 安装或更新后台服务失败: \(msg)")
+            }
+            return DaemonInstallCompletionPlan(
+                outcome: outcome,
+                logs: logs,
+                shouldVerifyHandshake: false,
+                verifyGen: daemonVerifyGen,
+                shouldReconnectOnly: true
+            )
+        }
+    }
+
+    mutating func handleVerifyTimeout(expectedGen: UInt64) -> String? {
+        guard pendingDaemonVerify, daemonVerifyGen == expectedGen else { return nil }
+        pendingDaemonVerify = false
+        pendingOpenBattleNet = false
+        daemonHandshakeTimedOut = true
+        return "[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载"
+    }
+
+    mutating func applyReadyState(_ st: HelperState) -> DaemonReadyPlan {
+        latestState = st
+        guard st.phase == .ready else {
+            return DaemonReadyPlan(logs: [], shouldOpenBattleNet: false)
+        }
+        daemonHandshakeTimedOut = false
+        var logs: [String] = []
+        if pendingDaemonVerify && st.daemonMode {
+            pendingDaemonVerify = false
+            daemonVerifyGen &+= 1
+            if st.helperVersion == kExpectedHelperVer {
+                logs.append("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
+            } else {
+                let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
+                logs.append("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
+            }
+        }
+        var openBnet = false
+        if pendingOpenBattleNet {
+            pendingOpenBattleNet = false
+            if st.sipOK && !st.isDaemonOutdated {
+                openBnet = true
+            }
+        }
+        return DaemonReadyPlan(logs: logs, shouldOpenBattleNet: openBnet)
+    }
+
+    mutating func beginUninstall() -> Bool {
+        guard !daemonOpInProgress else { return false }
+        daemonOpInProgress = true
+        pendingDaemonVerify = false
+        pendingOpenBattleNet = false
+        daemonVerifyGen &+= 1
+        daemonHandshakeTimedOut = false
+        return true
+    }
+
+    mutating func finishUninstall(ok: Bool) {
+        daemonOpInProgress = false
+        if ok {
+            pendingDaemonVerify = false
+            daemonVerifyGen &+= 1
+            latestState = HelperState()
+        }
+    }
+
+    mutating func handleDisconnect() {
+        latestState.phase = .disconnected
+        if !daemonOpInProgress && !pendingDaemonVerify {
+            pendingOpenBattleNet = false
+        }
+    }
+}
+
 enum DaemonManager {
     static func shellSingleQuote(_ s: String) -> String {
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -7,6 +166,28 @@ enum DaemonManager {
 
     static var isLaunchDaemonInstalled: Bool {
         FileManager.default.fileExists(atPath: kLaunchDaemonPlist)
+    }
+
+    static func classifyInstallResult(ok: Bool, stderr: String) -> DaemonInstallOutcome {
+        let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ok {
+            return .deployedPendingHandshake(warning: trimmed.isEmpty ? nil : trimmed)
+        }
+        if trimmed.contains("新版后台服务已部署") {
+            return .deployedPendingHandshake(warning: trimmed)
+        }
+        if trimmed.contains("未能完整还原")
+            || trimmed.contains("未能自动拉起旧服务")
+            || trimmed.contains("未能清理")
+            || trimmed.contains("原服务未运行")
+            || trimmed.contains("原服务不完整") {
+            return .incompleteRecovery(message: trimmed)
+        }
+        if trimmed.contains("已自动回滚并恢复旧版服务")
+            || trimmed.contains("已清理未完成的安装文件") {
+            return .rolledBack(message: trimmed)
+        }
+        return .failedBeforeCommit(message: trimmed)
     }
 
     static func makeStopHelpersSnippet(label: String = kLaunchDaemonLabel) -> String {
@@ -52,13 +233,18 @@ enum DaemonManager {
         let qPlist   = shellSingleQuote(dstPlist)
         let qSock    = shellSingleQuote(sockPath)
         let qLock    = shellSingleQuote(maintLock)
-        let qTrapCmd = shellSingleQuote("rm -rf \(qLock)")
         return """
         set -e; \
         if ! mkdir \(qLock) 2>/dev/null; then \
             echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
         fi; \
-        trap \(qTrapCmd) EXIT; \
+        cleanup_exit() { \
+            exit_rc=$?; \
+            set +e; \
+            rm -rf \(qLock) || true; \
+            exit "$exit_rc"; \
+        }; \
+        trap cleanup_exit EXIT; \
         trap 'exit 130' INT; \
         trap 'exit 143' TERM; \
         \(stop); \
@@ -71,11 +257,12 @@ enum DaemonManager {
 
     /// Transactional install/upgrade script:
     ///   0. Acquire atomic root maintenance lock (rejects concurrent window/menu/multi-account installs).
-    ///   1. Copy helper into root-owned dir & verify embedded SHA-256 + codesign (no blind re-signing);
+    ///   1. Preserve any prior .bak recovery copy from an earlier incomplete rollback; use per-tx backup paths if needed.
+    ///   2. Copy helper into root-owned dir & verify embedded SHA-256 + codesign (no blind re-signing);
     ///      write fixed LaunchDaemon plist directly into root-owned /Library/LaunchDaemons (no /tmp plist!).
-    ///   2. Backup existing binary + plist (.bak) when upgrading.
-    ///   3. Stop old service, atomically swap files, and launchctl bootstrap.
-    ///   4. On bootstrap failure: restore .bak & restart old service (or clean fresh files), NEVER unlinking PID lockfile.
+    ///   3. Backup existing binary + plist when upgrading, stop old service, swap files, and launchctl bootstrap.
+    ///   4. On failure/signal before commit: idempotently roll back without deleting prior .bak; on exit cleanup failure,
+    ///      always report error and still release maintLock; NEVER unlink PID lockfile.
     static func makeInstallScript(
         srcBin: String,
         expectedSHA256: String = kExpectedHelperSHA256,
@@ -111,11 +298,38 @@ enum DaemonManager {
         had_old_bin=0; \
         had_old_plist=0; \
         had_old_svc=0; \
-        cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist); }; \
+        prev_bak_bin=0; \
+        prev_bak_plist=0; \
+        own_bak_bin=0; \
+        own_bak_plist=0; \
+        if [ -e \(qBakBin) ] || [ -L \(qBakBin) ]; then prev_bak_bin=1; fi; \
+        if [ -e \(qBakPlist) ] || [ -L \(qBakPlist) ]; then prev_bak_plist=1; fi; \
+        if [ "$prev_bak_bin" -eq 1 ]; then cur_bak_bin=\(qBakBin).tx.$$; else cur_bak_bin=\(qBakBin); fi; \
+        if [ "$prev_bak_plist" -eq 1 ]; then cur_bak_plist=\(qBakPlist).tx.$$; else cur_bak_plist=\(qBakPlist); fi; \
+        cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist) || true; }; \
         cleanup_exit() { \
-            rm -f \(qStagedBin) \(qStagedPlist); \
-            if [ "$rolling_back" -eq 0 ]; then rm -f \(qBakBin) \(qBakPlist); fi; \
-            rm -rf \(qLock); \
+            exit_rc=$?; \
+            set +e; \
+            clean_err=0; \
+            if ! rm -f \(qStagedBin) \(qStagedPlist); then clean_err=1; fi; \
+            if [ "$committed" -eq 1 ]; then \
+                if ! rm -f \(qBakBin) \(qBakPlist); then clean_err=1; fi; \
+                if [ "$prev_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
+                if [ "$prev_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
+            elif [ "$rolling_back" -eq 0 ]; then \
+                if [ "$own_bak_bin" -eq 1 ] && ! rm -f "$cur_bak_bin"; then clean_err=1; fi; \
+                if [ "$own_bak_plist" -eq 1 ] && ! rm -f "$cur_bak_plist"; then clean_err=1; fi; \
+            fi; \
+            if [ "$clean_err" -ne 0 ]; then \
+                if [ "$committed" -eq 1 ]; then \
+                    echo "新版后台服务已部署，但清理临时或备份文件失败（维护锁已释放）" >&2; \
+                else \
+                    echo "清理临时或备份文件失败（维护锁已释放）" >&2; \
+                fi; \
+            fi; \
+            rm -rf \(qLock) || true; \
+            if [ "$exit_rc" -eq 0 ] && [ "$clean_err" -ne 0 ]; then exit 1; fi; \
+            exit "$exit_rc"; \
         }; \
         rollback_and_fail() { \
             rb_rc=${1:-1}; \
@@ -128,7 +342,7 @@ enum DaemonManager {
             in_bootstrap=0; \
             rm -f \(qStagedBin) \(qStagedPlist); \
             if [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
-                if [ -f \(qBakBin) ] && [ -f \(qBakPlist) ] && mv -f \(qBakBin) \(qDstBin) 2>/dev/null && mv -f \(qBakPlist) \(qPlist) 2>/dev/null; then \
+                if [ -f "$cur_bak_bin" ] && [ -f "$cur_bak_plist" ] && mv -f "$cur_bak_bin" \(qDstBin) 2>/dev/null && mv -f "$cur_bak_plist" \(qPlist) 2>/dev/null; then \
                     if [ "$had_old_svc" -eq 1 ]; then \
                         if launchctl print \(qLabel) >/dev/null 2>&1 || launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
                             echo "${rb_prefix}已自动回滚并恢复旧版服务" >&2; \
@@ -143,8 +357,8 @@ enum DaemonManager {
                 fi; \
             elif [ "$had_old_bin" -eq 1 ] || [ "$had_old_plist" -eq 1 ]; then \
                 rb_ok=1; \
-                if [ "$had_old_bin" -eq 1 ]; then mv -f \(qBakBin) \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
-                if [ "$had_old_plist" -eq 1 ]; then mv -f \(qBakPlist) \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$had_old_bin" -eq 1 ]; then mv -f "$cur_bak_bin" \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$had_old_plist" -eq 1 ]; then mv -f "$cur_bak_plist" \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
                 if [ "$rb_ok" -eq 1 ]; then \
                     echo "${rb_prefix}已还原原有残余后台文件（原服务不完整，请点击「重装后台服务」或卸载后重装）" >&2; \
                 else \
@@ -163,11 +377,15 @@ enum DaemonManager {
         on_signal() { \
             sig_rc=$1; \
             trap '' INT TERM; \
-            if [ "$committed" -eq 1 ]; then exit "$sig_rc"; fi; \
+            if [ "$committed" -eq 1 ]; then \
+                echo "新版后台服务已部署，收尾阶段收到中断信号，请等待版本握手校验" >&2; \
+                exit "$sig_rc"; \
+            fi; \
             if [ "$in_bootstrap" -eq 1 ] && launchctl print \(qLabel) >/dev/null 2>&1; then \
                 committed=1; \
                 in_critical=0; \
                 in_bootstrap=0; \
+                echo "新版后台服务已部署，收尾阶段收到中断信号，请等待版本握手校验" >&2; \
                 exit "$sig_rc"; \
             fi; \
             if [ "$in_critical" -eq 1 ]; then \
@@ -200,20 +418,17 @@ enum DaemonManager {
             echo "后台服务配置生成校验失败，已中止（原服务未受影响）" >&2; \
             exit 1; \
         fi; \
-        rm -f \(qBakBin) \(qBakPlist); \
         if [ -f \(qDstBin) ]; then \
-            if ! cp -p \(qDstBin) \(qBakBin); then \
-                rm -f \(qBakBin) \(qBakPlist); \
-                cleanup_staged; \
+            own_bak_bin=1; \
+            if ! cp -p \(qDstBin) "$cur_bak_bin"; then \
                 echo "备份旧版后台组件失败，已中止（原服务未受影响）" >&2; \
                 exit 1; \
             fi; \
             had_old_bin=1; \
         fi; \
         if [ -f \(qPlist) ]; then \
-            if ! cp -p \(qPlist) \(qBakPlist); then \
-                rm -f \(qBakBin) \(qBakPlist); \
-                cleanup_staged; \
+            own_bak_plist=1; \
+            if ! cp -p \(qPlist) "$cur_bak_plist"; then \
                 echo "备份旧版后台配置失败，已中止（原服务未受影响）" >&2; \
                 exit 1; \
             fi; \
@@ -223,8 +438,6 @@ enum DaemonManager {
         in_critical=1; \
         if ! (\(stop)); then \
             in_critical=0; \
-            rm -f \(qBakBin) \(qBakPlist); \
-            cleanup_staged; \
             exit 1; \
         fi; \
         if ! mv -f \(qStagedBin) \(qDstBin); then \
@@ -240,8 +453,7 @@ enum DaemonManager {
         fi; \
         committed=1; \
         in_bootstrap=0; \
-        in_critical=0; \
-        rm -f \(qBakBin) \(qBakPlist)
+        in_critical=0
         """
     }
 

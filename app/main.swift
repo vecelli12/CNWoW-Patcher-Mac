@@ -125,13 +125,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
 
     private let client = HelperClient()
-    private var latestState = HelperState()
+    private var daemonSession = DaemonLifecycleSession()
+    private var latestState: HelperState {
+        get { daemonSession.latestState }
+        set { daemonSession.latestState = newValue }
+    }
+    private var pendingDaemonVerify: Bool {
+        get { daemonSession.pendingDaemonVerify }
+        set { daemonSession.pendingDaemonVerify = newValue }
+    }
+    private var daemonVerifyGen: UInt64 {
+        get { daemonSession.daemonVerifyGen }
+        set { daemonSession.daemonVerifyGen = newValue }
+    }
+    private var pendingOpenBattleNet: Bool {
+        get { daemonSession.pendingOpenBattleNet }
+        set { daemonSession.pendingOpenBattleNet = newValue }
+    }
+    private var daemonHandshakeTimedOut: Bool {
+        get { daemonSession.daemonHandshakeTimedOut }
+        set { daemonSession.daemonHandshakeTimedOut = newValue }
+    }
+    private var daemonOpInProgress: Bool {
+        get { daemonSession.daemonOpInProgress }
+        set { daemonSession.daemonOpInProgress = newValue }
+    }
     private var logLines: [String] = []
-    private var pendingDaemonVerify = false
-    private var daemonVerifyGen: UInt64 = 0
-    private var pendingOpenBattleNet = false
-    private var daemonHandshakeTimedOut = false
-    private var daemonOpInProgress = false
     private var cachedLocalSIP: Bool? = nil
     private var probingLocalSIP = false
     private var uncensorEnabled = true
@@ -161,10 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         client.onState = { [weak self] st in self?.applyState(st) }
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
-            self?.latestState.phase = .disconnected
-            if self?.daemonOpInProgress != true {
-                self?.pendingOpenBattleNet = false
-            }
+            self?.daemonSession.handleDisconnect()
             self?.appendLog("[系统] 与后台服务断开连接")
             self?.refreshLocalIndicators()
         }
@@ -594,23 +610,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if st.phase == .ready {
             cachedLocalSIP = st.sipOK
-            daemonHandshakeTimedOut = false
-            if pendingDaemonVerify && st.daemonMode {
-                pendingDaemonVerify = false
-                daemonVerifyGen &+= 1
-                if st.helperVersion == kExpectedHelperVer {
-                    appendLog("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
-                } else {
-                    let actual = st.helperVersion.isEmpty ? "未知版本" : st.helperVersion
-                    appendLog("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
-                }
-            }
-            if pendingOpenBattleNet {
-                pendingOpenBattleNet = false
-                if st.sipOK {
-                    client.sendCommand("WAKE")
-                    launchBattleNetNow()
-                }
+            let readyPlan = daemonSession.applyReadyState(st)
+            for msg in readyPlan.logs { appendLog(msg) }
+            if readyPlan.shouldOpenBattleNet {
+                client.sendCommand("WAKE")
+                launchBattleNetNow()
             }
         }
 
@@ -711,28 +715,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func performUninstallDaemon() {
-        guard !daemonOpInProgress else {
+        guard daemonSession.beginUninstall() else {
             appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
             return
         }
-        daemonOpInProgress = true
-        pendingDaemonVerify = false
-        pendingOpenBattleNet = false
-        daemonVerifyGen &+= 1
-        daemonHandshakeTimedOut = false
         updateDaemonButtonTitle()
         refreshLocalIndicators()
 
         let cmd = DaemonManager.makeUninstallScript()
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
-            self.daemonOpInProgress = false
+            self.daemonSession.finishUninstall(ok: ok)
             if ok {
-                self.pendingDaemonVerify = false
-                self.daemonVerifyGen &+= 1
                 self.appendLog("[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
                 self.client.disconnect()
-                self.latestState = HelperState()
                 self.updateDaemonButtonTitle()
                 self.refreshLocalIndicators()
             } else {
@@ -746,48 +742,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func installOrUpdateDaemon(openBattleNetOnReady: Bool = false) {
-        guard !daemonOpInProgress else {
+        guard daemonSession.beginInstall(openBattleNetOnReady: openBattleNetOnReady) else {
             appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
             return
         }
-        daemonOpInProgress = true
-        pendingDaemonVerify = false
-        pendingOpenBattleNet = openBattleNetOnReady
-        daemonVerifyGen &+= 1
-        daemonHandshakeTimedOut = false
         updateDaemonButtonTitle()
         refreshLocalIndicators()
 
         let cmd = DaemonManager.makeInstallScript(srcBin: bundledHelperPath)
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
-            self.daemonOpInProgress = false
-            if ok {
-                self.daemonVerifyGen &+= 1
-                let expectedGen = self.daemonVerifyGen
-                self.pendingDaemonVerify = true
-                self.appendLog("[系统] 后台文件已部署至 \(kPrivilegedHelperPath)，正在等待 v\(kExpectedHelperVer) 握手校验…")
-                self.updateDaemonButtonTitle()
-                self.refreshLocalIndicators()
+            let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
+            for msg in plan.logs { self.appendLog(msg) }
+            self.updateDaemonButtonTitle()
+            self.refreshLocalIndicators()
+
+            if plan.shouldVerifyHandshake {
+                let expectedGen = plan.verifyGen
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     guard let self = self, self.daemonVerifyGen == expectedGen, !self.client.isSocketOpen else { return }
                     _ = self.client.connect()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-                    guard let self = self, self.pendingDaemonVerify, self.daemonVerifyGen == expectedGen else { return }
-                    self.pendingDaemonVerify = false
-                    self.pendingOpenBattleNet = false
-                    self.daemonHandshakeTimedOut = true
-                    self.appendLog("[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载")
+                    guard let self = self, let msg = self.daemonSession.handleVerifyTimeout(expectedGen: expectedGen) else { return }
+                    self.appendLog(msg)
                     self.refreshLocalIndicators()
                 }
-            } else {
-                self.pendingOpenBattleNet = false
-                if !err.isEmpty {
-                    self.appendLog("[错误] 安装或更新后台服务失败: \(err)")
-                }
-                self.updateDaemonButtonTitle()
-                self.refreshLocalIndicators()
+            } else if plan.shouldReconnectOnly {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     guard let self = self, !self.daemonOpInProgress, !self.client.isSocketOpen else { return }
                     _ = self.client.connect()
