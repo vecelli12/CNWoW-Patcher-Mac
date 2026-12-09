@@ -301,6 +301,40 @@ struct DaemonLifecycleSession {
             menuUninstallEnabled: true
         )
     }
+
+    /// Always refresh maintenance controls first; only render disconnected-only local indicators
+    /// when no IPC socket is currently open.
+    func refreshUI(
+        installed: Bool,
+        isSocketOpen: Bool,
+        applyControls: (DaemonControlsState) -> Void,
+        applyDisconnectedIndicators: () -> Void
+    ) {
+        applyControls(controlsState(installed: installed))
+        guard !isSocketOpen else { return }
+        applyDisconnectedIndicators()
+    }
+
+    /// Handle the 5-second post-deploy handshake timeout and unconditionally refresh maintenance controls
+    /// even when a second poll socket is currently open awaiting READY.
+    mutating func fireVerifyTimeout(
+        expectedGen: UInt64,
+        installed: Bool,
+        isSocketOpen: Bool,
+        appendLog: (String) -> Void,
+        applyControls: (DaemonControlsState) -> Void,
+        applyDisconnectedIndicators: () -> Void
+    ) -> Bool {
+        guard let msg = handleVerifyTimeout(expectedGen: expectedGen) else { return false }
+        appendLog(msg)
+        refreshUI(
+            installed: installed,
+            isSocketOpen: isSocketOpen,
+            applyControls: applyControls,
+            applyDisconnectedIndicators: applyDisconnectedIndicators
+        )
+        return true
+    }
 }
 
 enum DaemonManager {

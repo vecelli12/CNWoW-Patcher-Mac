@@ -2135,9 +2135,141 @@ func testHelperClientSecurityAndEofFraming() {
         check(disconnectCallbacks == 1, "Case 6c idle failed reconnect does NOT spam duplicate onDisconnect (got \(disconnectCallbacks))")
     }
 
+    // 7. R4 P3: 5-second handshake timeout while 2nd poll socket is still open WITHOUT READY:
+    // rendered NSButton & NSMenuItems MUST immediately unlock to enabled "重装后台服务" + visible "卸载后台服务"!
+    do {
+        let toSock = "/tmp/cnwow-swift-timeout-ui-\(getpid()).sock"
+        unlink(toSock)
+        let tsrv = socket(AF_UNIX, SOCK_STREAM, 0)
+        check(tsrv >= 0, "Case 7p-socket create socket")
+        var taddr = sockaddr_un()
+        taddr.sun_family = sa_family_t(AF_UNIX)
+        let tbytes = toSock.utf8CString
+        withUnsafeMutablePointer(to: &taddr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: tbytes.count) { dst in
+                for i in 0..<tbytes.count { dst[i] = tbytes[i] }
+            }
+        }
+        let trc = withUnsafePointer(to: &taddr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(tsrv, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        check(trc == 0 && listen(tsrv, 4) == 0, "Case 7p-socket bind & listen")
+
+        let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
+        let menuDaemonItem = NSMenuItem(title: "安装后台服务", action: nil, keyEquivalent: "")
+        let menuUninstallItem = NSMenuItem(title: "卸载后台服务", action: nil, keyEquivalent: "")
+        menuUninstallItem.isHidden = true
+
+        var sess = DaemonLifecycleSession()
+        let client = HelperClient()
+        var logs: [String] = []
+        var disconnectedRenders = 0
+
+        func applyControls(_ ctl: DaemonControlsState) {
+            btnDaemon.title = ctl.buttonTitle
+            btnDaemon.isEnabled = ctl.buttonEnabled
+            menuDaemonItem.title = ctl.menuDaemonTitle
+            menuDaemonItem.isEnabled = ctl.menuDaemonEnabled
+            menuUninstallItem.isHidden = ctl.menuUninstallHidden
+            menuUninstallItem.isEnabled = ctl.menuUninstallEnabled
+        }
+        func refreshUI() {
+            sess.refreshUI(
+                installed: true,
+                isSocketOpen: client.isSocketOpen,
+                applyControls: applyControls,
+                applyDisconnectedIndicators: { disconnectedRenders += 1 }
+            )
+        }
+
+        client.onState = { st in
+            sess.latestState = st
+            if st.phase == .handshaking {
+                applyControls(sess.controlsState(installed: true))
+                return
+            }
+            if st.phase == .ready {
+                _ = sess.applyReadyState(st)
+            }
+            applyControls(sess.controlsState(installed: true))
+        }
+        client.onDisconnect = {
+            sess.handleDisconnect()
+            refreshUI()
+        }
+
+        // Deploy completes -> enters 5s verify window; UI controls become disabled "握手校验中…"
+        check(sess.beginInstall(openBattleNetOnReady: true), "Case 7p-socket beginInstall")
+        let plan = sess.applyInstallCompletion(ok: true, stderr: "")
+        refreshUI()
+        check(plan.shouldVerifyHandshake && sess.pendingDaemonVerify, "Case 7p-socket pendingDaemonVerify")
+        check(btnDaemon.title == "握手校验中…" && !btnDaemon.isEnabled &&
+              menuDaemonItem.title == "后台服务握手校验中…" && !menuDaemonItem.isEnabled &&
+              menuUninstallItem.isHidden && !menuUninstallItem.isEnabled,
+              "Case 7p-socket rendered controls disabled during verify window")
+
+        // 1st socket opens and drops without sending READY; verify window remains active
+        check(client.connect(path: toSock, requireRootPeer: false), "Case 7p-socket 1st connect")
+        let peer1 = accept(tsrv, nil, nil)
+        check(peer1 >= 0, "Case 7p-socket accept 1st peer")
+        close(peer1)
+        let dl1 = Date().addingTimeInterval(1.0)
+        while client.isSocketOpen && Date() < dl1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        check(!client.isSocketOpen && sess.pendingDaemonVerify && !btnDaemon.isEnabled,
+              "Case 7p-socket controls remain busy after 1st socket drop while still inside 5s verify window")
+
+        // 2nd socket (pollTimer) connects and stays OPEN without sending READY!
+        check(client.connect(path: toSock, requireRootPeer: false), "Case 7p-socket 2nd connect")
+        let peer2 = accept(tsrv, nil, nil)
+        check(peer2 >= 0, "Case 7p-socket accept 2nd peer")
+        let dl2 = Date().addingTimeInterval(1.0)
+        while sess.latestState.phase != .handshaking && Date() < dl2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(client.isSocketOpen && !client.isConnected && sess.latestState.phase == .handshaking,
+              "Case 7p-socket 2nd socket is open in .handshaking without READY")
+        check(btnDaemon.title == "握手校验中…" && !btnDaemon.isEnabled && !menuDaemonItem.isEnabled,
+              "Case 7p-socket controls still disabled right before 5s timeout")
+
+        // Fire 5s verify timeout WHILE 2nd socket is still open without READY!
+        let rendersBeforeTimeout = disconnectedRenders
+        let fired = sess.fireVerifyTimeout(
+            expectedGen: plan.verifyGen,
+            installed: true,
+            isSocketOpen: client.isSocketOpen,
+            appendLog: { logs.append($0) },
+            applyControls: applyControls,
+            applyDisconnectedIndicators: { disconnectedRenders += 1 }
+        )
+        check(fired && logs.contains(where: { $0.contains("5 秒内未返回握手") }),
+              "Case 7p-socket timeout fired and logged warning")
+        check(client.isSocketOpen && !client.isConnected,
+              "Case 7p-socket 2nd socket is STILL open without READY at assertion time")
+        check(disconnectedRenders == rendersBeforeTimeout,
+              "Case 7p-socket disconnected-only indicators must not overwrite open-socket status")
+        check(btnDaemon.isEnabled && btnDaemon.title == "重装后台服务",
+              "Case 7p-socket main NSButton MUST immediately unlock to '重装后台服务' while 2nd socket is open (got title=\(btnDaemon.title), enabled=\(btnDaemon.isEnabled))")
+        check(menuDaemonItem.isEnabled && menuDaemonItem.title == "重装后台服务 (\(kAppVersion))",
+              "Case 7p-socket menu daemon item MUST immediately unlock while 2nd socket is open (got title=\(menuDaemonItem.title), enabled=\(menuDaemonItem.isEnabled))")
+        check(!menuUninstallItem.isHidden && menuUninstallItem.isEnabled,
+              "Case 7p-socket menu uninstall item MUST immediately become visible & enabled while 2nd socket is open")
+        check(sess.beginInstall(openBattleNetOnReady: false),
+              "Case 7p-socket user can immediately trigger reinstall without waiting for 2nd socket event")
+
+        close(peer2)
+        client.disconnect()
+        close(tsrv)
+        unlink(toSock)
+    }
+
     close(srv)
     unlink(sockPath)
-    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF, stale drop & queued-disconnect-across-failed-reconnect")
+    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF, stale drop, queued-disconnect & 5s-timeout open-socket UI unlock")
 }
 
 @main

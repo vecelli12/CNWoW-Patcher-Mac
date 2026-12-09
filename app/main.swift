@@ -516,7 +516,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - State & Indicators Rendering
     private func refreshLocalIndicators() {
-        if client.isSocketOpen { return }
+        daemonSession.refreshUI(
+            installed: DaemonManager.isLaunchDaemonInstalled,
+            isSocketOpen: client.isSocketOpen,
+            applyControls: { [weak self] ctl in self?.applyDaemonControls(ctl) },
+            applyDisconnectedIndicators: { [weak self] in self?.renderDisconnectedLocalIndicators() }
+        )
+    }
+
+    private func renderDisconnectedLocalIndicators() {
         let statusText: String
         var statusTone: StatusTone = .orange
         if let sipOK = cachedLocalSIP {
@@ -585,7 +593,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             statusMenuInfoItem.title = "CN-WoW Patcher · 未连接"
         }
-        updateDaemonButtonTitle()
     }
 
     private func applyState(_ st: HelperState) {
@@ -669,14 +676,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: - LaunchDaemon Lifecycle Actions
-    private func updateDaemonButtonTitle() {
-        let ctl = daemonSession.controlsState(installed: DaemonManager.isLaunchDaemonInstalled)
+    private func applyDaemonControls(_ ctl: DaemonControlsState) {
         btnDaemon.title = ctl.buttonTitle
         btnDaemon.isEnabled = ctl.buttonEnabled
         statusMenuDaemonItem?.title = ctl.menuDaemonTitle
         statusMenuDaemonItem?.isEnabled = ctl.menuDaemonEnabled
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
+    }
+
+    private func updateDaemonButtonTitle() {
+        applyDaemonControls(daemonSession.controlsState(installed: DaemonManager.isLaunchDaemonInstalled))
     }
 
     @objc private func onOpenFullDiskAccess() {
@@ -734,9 +744,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     _ = self.client.connect()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-                    guard let self = self, let msg = self.daemonSession.handleVerifyTimeout(expectedGen: expectedGen) else { return }
-                    self.appendLog(msg)
-                    self.refreshLocalIndicators()
+                    guard let self = self else { return }
+                    _ = self.daemonSession.fireVerifyTimeout(
+                        expectedGen: expectedGen,
+                        installed: DaemonManager.isLaunchDaemonInstalled,
+                        isSocketOpen: self.client.isSocketOpen,
+                        appendLog: { [weak self] msg in self?.appendLog(msg) },
+                        applyControls: { [weak self] ctl in self?.applyDaemonControls(ctl) },
+                        applyDisconnectedIndicators: { [weak self] in self?.renderDisconnectedLocalIndicators() }
+                    )
                 }
             } else if plan.shouldReconnectOnly {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
