@@ -88,7 +88,7 @@ final class PrimaryButton: NSButton {
 }
 
 // MARK: - Main Application Delegate
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, DaemonMaintenanceHost {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, DaemonMaintenanceHost {
     private var mainWindow: NSWindow!
     private var logWindow: NSWindow?
     private var logScrollView: NSScrollView?
@@ -140,10 +140,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Daem
     private var daemonVerifyGen: UInt64 {
         get { daemonSession.daemonVerifyGen }
         set { daemonSession.daemonVerifyGen = newValue }
-    }
-    private var pendingOpenBattleNet: Bool {
-        get { daemonSession.pendingOpenBattleNet }
-        set { daemonSession.pendingOpenBattleNet = newValue }
     }
     private var daemonHandshakeTimedOut: Bool {
         get { daemonSession.daemonHandshakeTimedOut }
@@ -653,6 +649,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Daem
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
     }
 
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        return validateTrayMenuItem(
+            menuItem,
+            enableItem: statusMenuEnableItem,
+            daemonItem: statusMenuDaemonItem,
+            uninstallItem: statusMenuUninstallItem
+        )
+    }
+
     private func updateDaemonButtonTitle() {
         applyDaemonControls(daemonSession.controlsState(installed: DaemonManager.isLaunchDaemonInstalled))
     }
@@ -701,7 +706,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Daem
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
             let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
-            if case .incompleteRecovery = plan.outcome {
+            if plan.shouldVerifyHandshake {
+                if self.client.isSocketOpen {
+                    self.client.disconnect()
+                    self.daemonSession.latestState = HelperState()
+                }
+            } else if case .incompleteRecovery = plan.outcome {
                 self.client.disconnect()
             }
             for msg in plan.logs { self.appendLog(msg) }

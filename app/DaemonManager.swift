@@ -1,4 +1,14 @@
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#endif
+
+enum DaemonTrayMenuRole: Equatable {
+    case toggleEnable
+    case maintenancePrimary
+    case maintenanceUninstall
+    case alwaysEnabled
+}
 
 enum DaemonInstallOutcome: Equatable {
     case deployedPendingHandshake(warning: String?)
@@ -87,13 +97,55 @@ extension DaemonMaintenanceHost {
         refreshDaemonUI()
         return true
     }
+
+    func isTrayMenuRoleEnabled(_ role: DaemonTrayMenuRole) -> Bool {
+        switch role {
+        case .toggleEnable:
+            return daemonSession.latestState.isConnected
+        case .maintenancePrimary:
+            return daemonSession.controlsState(installed: isDaemonInstalled()).menuDaemonEnabled
+        case .maintenanceUninstall:
+            let ctl = daemonSession.controlsState(installed: isDaemonInstalled())
+            return !ctl.menuUninstallHidden && ctl.menuUninstallEnabled
+        case .alwaysEnabled:
+            return true
+        }
+    }
+
+    #if canImport(AppKit)
+    func validateTrayMenuItem(
+        _ menuItem: NSMenuItem,
+        enableItem: NSMenuItem?,
+        daemonItem: NSMenuItem?,
+        uninstallItem: NSMenuItem?
+    ) -> Bool {
+        if let enableItem = enableItem, menuItem === enableItem {
+            return isTrayMenuRoleEnabled(.toggleEnable)
+        }
+        if let daemonItem = daemonItem, menuItem === daemonItem {
+            let ctl = daemonSession.controlsState(installed: isDaemonInstalled())
+            menuItem.title = ctl.menuDaemonTitle
+            return ctl.menuDaemonEnabled
+        }
+        if let uninstallItem = uninstallItem, menuItem === uninstallItem {
+            let ctl = daemonSession.controlsState(installed: isDaemonInstalled())
+            menuItem.isHidden = ctl.menuUninstallHidden
+            return !ctl.menuUninstallHidden && ctl.menuUninstallEnabled
+        }
+        return isTrayMenuRoleEnabled(.alwaysEnabled)
+    }
+    #endif
 }
 
 struct DaemonLifecycleSession {
     var latestState = HelperState()
     var daemonOpInProgress = false
     var pendingDaemonVerify = false
-    var pendingOpenBattleNet = false
+    private var requestedBattleNetForInstall = false
+    private var armedBattleNetVerifyGen: UInt64? = nil
+    var pendingOpenBattleNet: Bool {
+        requestedBattleNetForInstall || armedBattleNetVerifyGen != nil
+    }
     var daemonVerifyGen: UInt64 = 0
     var daemonHandshakeTimedOut = false
 
@@ -106,7 +158,8 @@ struct DaemonLifecycleSession {
         guard !isMaintenanceBusy else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
-        pendingOpenBattleNet = openBattleNetOnReady
+        requestedBattleNetForInstall = openBattleNetOnReady
+        armedBattleNetVerifyGen = nil
         daemonVerifyGen &+= 1
         daemonHandshakeTimedOut = false
         return true
@@ -120,6 +173,8 @@ struct DaemonLifecycleSession {
             daemonVerifyGen &+= 1
             let expectedGen = daemonVerifyGen
             pendingDaemonVerify = true
+            armedBattleNetVerifyGen = requestedBattleNetForInstall ? expectedGen : nil
+            requestedBattleNetForInstall = false
             var logs: [String] = []
             if let w = warning, !w.isEmpty {
                 logs.append("[警告] \(w)")
@@ -133,7 +188,8 @@ struct DaemonLifecycleSession {
                 shouldReconnectOnly: false
             )
         case .rolledBack(let msg):
-            pendingOpenBattleNet = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
             var logs: [String] = []
             if !msg.isEmpty {
                 logs.append("[错误] 安装或更新后台服务失败（已回滚）: \(msg)")
@@ -146,7 +202,8 @@ struct DaemonLifecycleSession {
                 shouldReconnectOnly: msg.contains("已自动回滚并恢复旧版服务")
             )
         case .incompleteRecovery(let msg):
-            pendingOpenBattleNet = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
             latestState = HelperState()
             let detail = msg.isEmpty ? "请点击「重装后台服务」或卸载后重装" : msg
             return DaemonInstallCompletionPlan(
@@ -157,7 +214,8 @@ struct DaemonLifecycleSession {
                 shouldReconnectOnly: false
             )
         case .failedBeforeCommit(let msg):
-            pendingOpenBattleNet = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
             var logs: [String] = []
             if !msg.isEmpty {
                 logs.append("[错误] 安装或更新后台服务失败: \(msg)")
@@ -175,7 +233,8 @@ struct DaemonLifecycleSession {
     mutating func handleVerifyTimeout(expectedGen: UInt64) -> String? {
         guard pendingDaemonVerify, daemonVerifyGen == expectedGen else { return nil }
         pendingDaemonVerify = false
-        pendingOpenBattleNet = false
+        requestedBattleNetForInstall = false
+        armedBattleNetVerifyGen = nil
         daemonHandshakeTimedOut = true
         return "[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载"
     }
@@ -187,21 +246,21 @@ struct DaemonLifecycleSession {
         }
         daemonHandshakeTimedOut = false
         var logs: [String] = []
+        var openBnet = false
         if pendingDaemonVerify {
+            let verifiedGen = daemonVerifyGen
             pendingDaemonVerify = false
             daemonVerifyGen &+= 1
+            let wantOpen = (armedBattleNetVerifyGen == verifiedGen)
+            armedBattleNetVerifyGen = nil
             if st.daemonMode && st.helperVersion == kExpectedHelperVer {
                 logs.append("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
+                if wantOpen && st.sipOK {
+                    openBnet = true
+                }
             } else {
                 let actual = st.daemonMode ? (st.helperVersion.isEmpty ? "未知版本" : st.helperVersion) : "旧按需模式"
                 logs.append("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
-            }
-        }
-        var openBnet = false
-        if pendingOpenBattleNet {
-            pendingOpenBattleNet = false
-            if st.sipOK && !st.isDaemonOutdated {
-                openBnet = true
             }
         }
         return DaemonReadyPlan(logs: logs, shouldOpenBattleNet: openBnet)
@@ -211,7 +270,8 @@ struct DaemonLifecycleSession {
         guard !isMaintenanceBusy else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
-        pendingOpenBattleNet = false
+        requestedBattleNetForInstall = false
+        armedBattleNetVerifyGen = nil
         daemonVerifyGen &+= 1
         daemonHandshakeTimedOut = false
         return true
@@ -227,6 +287,8 @@ struct DaemonLifecycleSession {
         switch outcome {
         case .uninstalledClean:
             pendingDaemonVerify = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
             daemonVerifyGen &+= 1
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
@@ -236,6 +298,8 @@ struct DaemonLifecycleSession {
             )
         case .uninstalledCleanupFailed(let warning):
             pendingDaemonVerify = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
             daemonVerifyGen &+= 1
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
@@ -259,7 +323,8 @@ struct DaemonLifecycleSession {
     mutating func handleDisconnect() {
         latestState.phase = .disconnected
         if !daemonOpInProgress && !pendingDaemonVerify {
-            pendingOpenBattleNet = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
         }
     }
 
@@ -268,7 +333,8 @@ struct DaemonLifecycleSession {
             latestState.phase = .disconnected
         }
         if !daemonOpInProgress && !pendingDaemonVerify {
-            pendingOpenBattleNet = false
+            requestedBattleNetForInstall = false
+            armedBattleNetVerifyGen = nil
         }
     }
 

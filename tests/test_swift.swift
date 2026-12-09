@@ -2756,18 +2756,22 @@ func testHelperClientSecurityAndEofFraming() {
     //     without overwriting open-socket handshaking indicators.
     //   Branch C (stale 5s timer from earlier session): MUST return false and leave new session untouched.
     do {
-        final class TestDaemonMaintenanceAppHost: DaemonMaintenanceHost {
+        final class TestDaemonMaintenanceAppHost: NSObject, NSMenuItemValidation, DaemonMaintenanceHost {
             let client = HelperClient()
             var daemonSession = DaemonLifecycleSession()
             var installed = true
             var cachedLocalSIP: Bool? = true
             var logs: [String] = []
             var disconnectedRenders = 0
+            var bnetOpenCount = 0
 
             let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
-            let menuDaemonItem = NSMenuItem(title: "安装后台服务", action: nil, keyEquivalent: "")
-            let menuUninstallItem = NSMenuItem(title: "卸载后台服务", action: nil, keyEquivalent: "")
+            let trayMenu = NSMenu()
             let menuInfoItem = NSMenuItem(title: "CN-WoW Patcher · 未连接", action: nil, keyEquivalent: "")
+            let menuEnableItem = NSMenuItem(title: "启用反和谐", action: #selector(onMenuToggleEnable), keyEquivalent: "")
+            let menuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
+            let menuUninstallItem = NSMenuItem(title: "卸载后台服务", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
+            let menuQuitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
             let lblSIP = NSTextField(labelWithString: "")
             let lblStatus = NSTextField(labelWithString: "")
             let lblHelper = NSTextField(labelWithString: "")
@@ -2776,17 +2780,43 @@ func testHelperClientSecurityAndEofFraming() {
             func isDaemonInstalled() -> Bool { installed }
             func appendMaintenanceLog(_ message: String) { logs.append(message) }
 
-            init() {
+            @objc func onMenuToggleEnable() {}
+            @objc func onToggleDaemon() {}
+            @objc func onUninstallDaemonOnly() {}
+            @objc func onQuitApp() {}
+
+            override init() {
+                super.init()
+                menuInfoItem.isEnabled = false
+                menuEnableItem.target = self
+                menuDaemonItem.target = self
+                menuUninstallItem.target = self
                 menuUninstallItem.isHidden = true
+                menuQuitItem.target = self
+
+                trayMenu.addItem(menuInfoItem)
+                trayMenu.addItem(.separator())
+                trayMenu.addItem(menuEnableItem)
+                trayMenu.addItem(.separator())
+                trayMenu.addItem(menuDaemonItem)
+                trayMenu.addItem(menuUninstallItem)
+                trayMenu.addItem(.separator())
+                trayMenu.addItem(menuQuitItem)
+
                 client.onState = { [weak self] st in
                     guard let self = self else { return }
                     self.daemonSession.latestState = st
+                    self.menuEnableItem.isEnabled = st.isConnected
                     if st.phase == .handshaking {
                         self.applyDaemonControls(self.daemonSession.controlsState(installed: self.isDaemonInstalled()))
                         return
                     }
                     if st.phase == .ready {
-                        _ = self.daemonSession.applyReadyState(st)
+                        let readyPlan = self.daemonSession.applyReadyState(st)
+                        for m in readyPlan.logs { self.logs.append(m) }
+                        if readyPlan.shouldOpenBattleNet {
+                            self.bnetOpenCount += 1
+                        }
                     }
                     self.applyDaemonControls(self.daemonSession.controlsState(installed: self.isDaemonInstalled()))
                 }
@@ -2795,6 +2825,15 @@ func testHelperClientSecurityAndEofFraming() {
                     self.daemonSession.handleDisconnect()
                     self.refreshDaemonUI()
                 }
+            }
+
+            func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+                return validateTrayMenuItem(
+                    menuItem,
+                    enableItem: menuEnableItem,
+                    daemonItem: menuDaemonItem,
+                    uninstallItem: menuUninstallItem
+                )
             }
 
             func applyDaemonControls(_ ctl: DaemonControlsState) {
@@ -2808,6 +2847,7 @@ func testHelperClientSecurityAndEofFraming() {
 
             func renderDisconnectedLocalIndicators() {
                 disconnectedRenders += 1
+                menuEnableItem.isEnabled = false
                 // Explicitly re-read stored self.daemonSession fields on the real class holder (mirroring AppDelegate)
                 _ = self.daemonSession.daemonOpInProgress
                 _ = self.daemonSession.pendingDaemonVerify
@@ -2938,6 +2978,193 @@ func testHelperClientSecurityAndEofFraming() {
 
             close(pB2)
             hostB.client.disconnect()
+        }
+
+        // --- Branch D (R6 P2 #8): "安装后打开战网" MUST bind strictly to post-deploy verification READY ---
+        // Regression sequence: beginInstall(openBattleNetOnReady: true) -> old READY -> applyInstallCompletion -> new READY
+        //   1) Outdated old READY (2.3.0) during install MUST NOT consume pendingOpenBattleNet; final new READY opens once!
+        //   2) Same-version old READY (2.3.1) during install MUST NOT open Battle.net prematurely; final new READY opens once!
+        do {
+            // Live socket end-to-end Case 1: old connection delivers outdated 2.3.0 READY during install
+            let hostBnet1 = TestDaemonMaintenanceAppHost()
+            check(hostBnet1.client.connect(path: toSock, requireRootPeer: false), "R6 #8-1 old socket handshaking")
+            let pOld1 = accept(tsrv, nil, nil)
+            check(pOld1 >= 0, "R6 #8-1 accept old peer")
+
+            // User starts install(openBattleNetOnReady: true) while old socket is handshaking
+            check(hostBnet1.daemonSession.beginInstall(openBattleNetOnReady: true), "R6 #8-1 beginInstall")
+            check(hostBnet1.daemonSession.pendingOpenBattleNet && hostBnet1.bnetOpenCount == 0, "R6 #8-1 armed for install")
+
+            // Old socket delivers outdated 2.3.0 READY BEFORE applyInstallCompletion
+            let oldMsg230 = "READY\tpid=101\tsip=1\tdaemon=1\tver=2.3.0\tenabled=1\n"
+            _ = oldMsg230.withCString { Darwin.send(pOld1, $0, strlen($0), 0) }
+            close(pOld1)
+            let dlOld1 = Date().addingTimeInterval(1.0)
+            while hostBnet1.isHelperSocketOpen && Date() < dlOld1 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            check(hostBnet1.bnetOpenCount == 0 && hostBnet1.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-1 old 2.3.0 READY + disconnect MUST NOT consume pendingOpenBattleNet")
+
+            // Install finishes -> post-deploy verification starts -> new 2.3.1 READY arrives -> opens ONCE!
+            let planBnet1 = hostBnet1.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            check(planBnet1.shouldVerifyHandshake && hostBnet1.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-1 post-deploy verify armed")
+            check(hostBnet1.client.connect(path: toSock, requireRootPeer: false), "R6 #8-1 post-deploy connect")
+            let pNew1 = accept(tsrv, nil, nil)
+            check(pNew1 >= 0, "R6 #8-1 accept new peer")
+            let newMsg231 = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
+            _ = newMsg231.withCString { Darwin.send(pNew1, $0, strlen($0), 0) }
+            let dlNew1 = Date().addingTimeInterval(1.0)
+            while !hostBnet1.client.isConnected && Date() < dlNew1 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            check(hostBnet1.bnetOpenCount == 1 && !hostBnet1.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-1 Battle.net opened exactly once on post-deploy READY (count=\(hostBnet1.bnetOpenCount))")
+            close(pNew1)
+            hostBnet1.client.disconnect()
+
+            // Live socket end-to-end Case 2: old connection delivers SAME-VERSION 2.3.1 READY BEFORE applyInstallCompletion
+            let hostBnet2 = TestDaemonMaintenanceAppHost()
+            check(hostBnet2.client.connect(path: toSock, requireRootPeer: false), "R6 #8-2 old socket handshaking")
+            let pOld2 = accept(tsrv, nil, nil)
+            check(pOld2 >= 0, "R6 #8-2 accept old peer")
+            check(hostBnet2.daemonSession.beginInstall(openBattleNetOnReady: true), "R6 #8-2 beginInstall")
+
+            _ = newMsg231.withCString { Darwin.send(pOld2, $0, strlen($0), 0) }
+            let dlOld2 = Date().addingTimeInterval(1.0)
+            while !hostBnet2.client.isConnected && Date() < dlOld2 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            check(hostBnet2.bnetOpenCount == 0 && hostBnet2.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-2 pre-completion same-version READY MUST NOT prematurely open Battle.net!")
+
+            // Install finishes: close pre-completion socket (mirroring AppDelegate.installOrUpdateDaemon), connect post-deploy
+            let planBnet2 = hostBnet2.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            check(planBnet2.shouldVerifyHandshake, "R6 #8-2 verify handshake scheduled")
+            if hostBnet2.client.isSocketOpen {
+                hostBnet2.client.disconnect()
+                hostBnet2.daemonSession.latestState = HelperState()
+            }
+            close(pOld2)
+
+            check(hostBnet2.client.connect(path: toSock, requireRootPeer: false), "R6 #8-2 post-deploy connect")
+            let pNew2 = accept(tsrv, nil, nil)
+            check(pNew2 >= 0, "R6 #8-2 accept post-deploy peer")
+            _ = newMsg231.withCString { Darwin.send(pNew2, $0, strlen($0), 0) }
+            let dlNew2 = Date().addingTimeInterval(1.0)
+            while !hostBnet2.client.isConnected && Date() < dlNew2 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            check(hostBnet2.bnetOpenCount == 1 && !hostBnet2.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY (count=\(hostBnet2.bnetOpenCount))")
+
+            // Any subsequent READY on later reconnect MUST NOT re-open Battle.net
+            var stAgain = HelperState(); stAgain.phase = .ready; stAgain.daemonMode = true; stAgain.helperVersion = kExpectedHelperVer; stAgain.sipOK = true
+            let rpAgain = hostBnet2.daemonSession.applyReadyState(stAgain)
+            check(!rpAgain.shouldOpenBattleNet && hostBnet2.bnetOpenCount == 1,
+                  "R6 #8-2 subsequent READY does not re-open Battle.net")
+            close(pNew2)
+            hostBnet2.client.disconnect()
+        }
+
+        // --- Branch E (R6 P3 #9): Real AppKit NSMenu automatic validation (menu.update()) across busy, disconnected & recovered states ---
+        do {
+            _ = NSApplication.shared // Required so AppKit NSMenu.update() runs real target/action auto-validation!
+
+            // Negative control: verify AppKit NSMenu.update() genuinely re-enables an unvalidated target's disabled item
+            final class UnvalidatedMenuTarget: NSObject {
+                @objc func onAction() {}
+            }
+            let rawTarget = UnvalidatedMenuTarget()
+            let rawMenu = NSMenu()
+            check(rawMenu.autoenablesItems, "NSMenu defaults to autoenablesItems == true")
+            let rawItem = NSMenuItem(title: "Raw", action: #selector(UnvalidatedMenuTarget.onAction), keyEquivalent: "")
+            rawItem.target = rawTarget
+            rawItem.isEnabled = false
+            rawMenu.addItem(rawItem)
+            rawMenu.update()
+            check(rawItem.isEnabled, "Negative control: real AppKit NSMenu.update() flips unvalidated disabled item to true")
+
+            let hostMenu = TestDaemonMaintenanceAppHost()
+            check(hostMenu.trayMenu.autoenablesItems, "Production-mirroring trayMenu uses default autoenablesItems == true")
+
+            // 1. Disconnected state (installed == true & installed == false)
+            hostMenu.installed = true
+            hostMenu.refreshDaemonUI()
+            hostMenu.trayMenu.update()
+            check(!hostMenu.menuInfoItem.isEnabled &&
+                  !hostMenu.menuEnableItem.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled == hostMenu.btnDaemon.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled &&
+                  hostMenu.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled &&
+                  hostMenu.menuQuitItem.isEnabled,
+                  "R6 #9 disconnected(installed=true) after trayMenu.update()")
+
+            hostMenu.installed = false
+            hostMenu.refreshDaemonUI()
+            hostMenu.trayMenu.update()
+            check(!hostMenu.menuEnableItem.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled &&
+                  hostMenu.menuDaemonItem.title.contains("安装后台服务") &&
+                  hostMenu.menuUninstallItem.isHidden && !hostMenu.menuUninstallItem.isEnabled,
+                  "R6 #9 disconnected(installed=false) after trayMenu.update()")
+
+            // 2. Busy state (both daemonOpInProgress AND post-deploy pendingDaemonVerify window)
+            hostMenu.installed = true
+            check(hostMenu.daemonSession.beginInstall(openBattleNetOnReady: false), "R6 #9 enter busy op")
+            hostMenu.refreshDaemonUI()
+            hostMenu.trayMenu.update()
+            check(!hostMenu.btnDaemon.isEnabled &&
+                  !hostMenu.menuDaemonItem.isEnabled &&
+                  hostMenu.menuDaemonItem.title == "后台服务维护进行中…" &&
+                  hostMenu.menuUninstallItem.isHidden && !hostMenu.menuUninstallItem.isEnabled &&
+                  !hostMenu.menuEnableItem.isEnabled &&
+                  hostMenu.menuQuitItem.isEnabled,
+                  "R6 #9 busy(op in progress): trayMenu.update() MUST NOT re-enable disabled maintenance items!")
+
+            let planMenu = hostMenu.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+            hostMenu.refreshDaemonUI()
+            hostMenu.trayMenu.update()
+            check(!hostMenu.btnDaemon.isEnabled &&
+                  !hostMenu.menuDaemonItem.isEnabled &&
+                  hostMenu.menuDaemonItem.title == "后台服务握手校验中…" &&
+                  hostMenu.menuUninstallItem.isHidden && !hostMenu.menuUninstallItem.isEnabled &&
+                  !hostMenu.menuEnableItem.isEnabled,
+                  "R6 #9 busy(pending verify): trayMenu.update() MUST keep maintenance items disabled!")
+
+            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.3.1, connected outdated 2.3.0)
+            check(hostMenu.handleScheduledVerifyTimeout(expectedGen: planMenu.verifyGen), "R6 #9 timeout recovery")
+            hostMenu.trayMenu.update()
+            check(hostMenu.btnDaemon.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled &&
+                  hostMenu.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled &&
+                  !hostMenu.menuEnableItem.isEnabled,
+                  "R6 #9 recovered after timeout: trayMenu.update() enables reinstall + uninstall while enable toggle stays disabled")
+
+            var stReadyCur = HelperState()
+            stReadyCur.phase = .ready; stReadyCur.daemonMode = true; stReadyCur.helperVersion = kExpectedHelperVer; stReadyCur.sipOK = true
+            _ = hostMenu.daemonSession.applyReadyState(stReadyCur)
+            hostMenu.menuEnableItem.isEnabled = true
+            hostMenu.applyDaemonControls(hostMenu.daemonSession.controlsState(installed: true))
+            hostMenu.trayMenu.update()
+            check(hostMenu.menuEnableItem.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "卸载后台服务" &&
+                  hostMenu.menuUninstallItem.isHidden && !hostMenu.menuUninstallItem.isEnabled,
+                  "R6 #9 connected(current v2.3.1) after trayMenu.update()")
+
+            var stReadyOld = stReadyCur
+            stReadyOld.helperVersion = "2.3.0"
+            _ = hostMenu.daemonSession.applyReadyState(stReadyOld)
+            hostMenu.applyDaemonControls(hostMenu.daemonSession.controlsState(installed: true))
+            hostMenu.trayMenu.update()
+            check(hostMenu.menuEnableItem.isEnabled &&
+                  hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "更新后台服务到 \(kAppVersion)" &&
+                  !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled,
+                  "R6 #9 connected(outdated v2.3.0) after trayMenu.update()")
         }
 
         close(tsrv)
