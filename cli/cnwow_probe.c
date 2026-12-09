@@ -152,6 +152,54 @@ static int cmd_calibrate(void) {
     return 4;
 }
 
+typedef struct {
+    pid_t pid;
+    uint64_t start_time_us;
+} pin_seen_t;
+
+typedef struct {
+    pin_seen_t entries[32];
+    int count;
+} pin_tracker_t;
+
+static void pin_tracker_prune(pin_tracker_t *tr, const cnwow_proc_t *cur, int n) {
+    if (!tr || n < 0) return; /* preserve tracker on transient sysctl failure */
+    int w = 0;
+    for (int i = 0; i < tr->count; i++) {
+        bool alive = false;
+        for (int j = 0; j < n; j++) {
+            if (tr->entries[i].pid == cur[j].pid &&
+                tr->entries[i].start_time_us == cur[j].start_time_us) {
+                alive = true;
+                break;
+            }
+        }
+        if (alive) {
+            if (w != i) tr->entries[w] = tr->entries[i];
+            w++;
+        }
+    }
+    tr->count = w;
+}
+
+static bool pin_tracker_contains(const pin_tracker_t *tr, pid_t pid, uint64_t start_time_us) {
+    for (int i = 0; i < tr->count; i++) {
+        if (tr->entries[i].pid == pid && tr->entries[i].start_time_us == start_time_us) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void pin_tracker_record(pin_tracker_t *tr, pid_t pid, uint64_t start_time_us) {
+    if (pin_tracker_contains(tr, pid, start_time_us)) return;
+    if (tr->count < 32) {
+        tr->entries[tr->count].pid = pid;
+        tr->entries[tr->count].start_time_us = start_time_us;
+        tr->count++;
+    }
+}
+
 static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration_ms, bool once) {
     if (geteuid() != 0) {
         printf("错误: 请使用 sudo 运行 pin\n");
@@ -166,7 +214,7 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
-    /* Record already-running PIDs so we wait for a fresh game launch */
+    /* Record already-running PIDs (with start_time_us) so we wait for a fresh game launch */
     cnwow_proc_t initial[16];
     int n_init = cnwow_find_wow_procs(initial, 16);
     if (n_init > 0) {
@@ -179,22 +227,23 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
     printf("等待新游戏进程启动...\n");
     fflush(stdout);
 
-    pid_t handled[32];
-    int n_handled = 0;
-    for (int i = 0; i < n_init && n_handled < 32; i++) {
-        handled[n_handled++] = initial[i].pid;
+    pin_tracker_t tracker;
+    memset(&tracker, 0, sizeof(tracker));
+    for (int i = 0; i < n_init; i++) {
+        pin_tracker_record(&tracker, initial[i].pid, initial[i].start_time_us);
     }
 
     while (!g_stop) {
         cnwow_proc_t cur[16];
         int n = cnwow_find_wow_procs(cur, 16);
+        if (n < 0) {
+            usleep(5000);
+            continue;
+        }
+        pin_tracker_prune(&tracker, cur, n);
         for (int i = 0; i < n; i++) {
-            bool known = false;
-            for (int j = 0; j < n_handled; j++) {
-                if (handled[j] == cur[i].pid) { known = true; break; }
-            }
-            if (!known) {
-                if (n_handled < 32) handled[n_handled++] = cur[i].pid;
+            if (!pin_tracker_contains(&tracker, cur[i].pid, cur[i].start_time_us)) {
+                pin_tracker_record(&tracker, cur[i].pid, cur[i].start_time_us);
                 printf("\n[捕获新进程] PID=%d [%s] %s\n",
                        cur[i].pid, cnwow_flavor_name(cur[i].flavor), cur[i].path);
                 fflush(stdout);
@@ -364,6 +413,7 @@ static int cmd_refdump(void) {
     return 0;
 }
 
+#ifndef CNWOW_PROBE_TEST
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "status") == 0) {
         return cmd_status();
@@ -394,3 +444,4 @@ int main(int argc, char **argv) {
     printf("  sudo %s pin <rva_hex> [cvar_ptr_rva_hex] [ms] 监视新启动的 WoW 并执行反和谐盲写测试\n", argv[0]);
     return 1;
 }
+#endif /* CNWOW_PROBE_TEST */

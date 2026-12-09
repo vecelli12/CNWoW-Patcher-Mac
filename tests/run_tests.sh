@@ -18,12 +18,18 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined 
 "$TMP/test_core_asan"
 
 echo ""
-echo "=== [2/5] Retail write_failed unit test (ASan/UBSan) ==="
+echo "=== [2/5] Retail write_failed & probe pin_tracker unit tests (ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function \
     "$ROOT/tests/test_retail_wfail.c" \
     -o "$TMP/test_retail_wfail"
 "$TMP/test_retail_wfail"
+
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror -Wno-unused-function \
+    "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_probe.c" \
+    -o "$TMP/test_probe"
+"$TMP/test_probe"
 
 echo ""
 echo "=== [3/5] Helper & instance_lock tests (Release + ASan/UBSan + TSan) ==="

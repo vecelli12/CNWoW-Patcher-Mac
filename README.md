@@ -310,6 +310,7 @@ CN_WoW_Uncensor_Patch_macOS/
 ├── tests/
 │   ├── test_core.c             # Core 引擎、Config.wtf 严谨解析与 EPERM 区分、纯内存 Mach-O、三层 NEON 扫堆、CVar 写前校验与 ARM64 Ctor 回归测试
 │   ├── test_retail_wfail.c     # 正式服载入界面写入失败、自匹配拦截与合法边界测试
+│   ├── test_probe.c            # 诊断探针 pin_tracker (pid, start_time_us) 复用防漏与退出清理离线测试
 │   ├── test_helper.c           # 单实例锁、Fail-Closed 区服/权限/版本白名单、近 t2 突发状态机、Socket 突发帧与原子缓存测试
 │   ├── test_swift.swift        # Swift 状态机、协议兼容、BattleNetLauncher 优先级与真实脚本事务升级/回滚单测
 │   └── run_tests.sh            # 一键自动化测试脚本（Release + ASan/UBSan + TSan + Swift + Shell）
