@@ -48,7 +48,7 @@ struct HelperState: Equatable {
     var retailState = ""
     var enabled = true
     var fastGear = false
-    var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial
+    var retailPatchState = 0   // 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified
     var anyPermDenied = false  // true if any running proc hit EPERM/EACCES even when another proc outranks it
 
     var isConnected: Bool { phase == .ready }
@@ -105,6 +105,9 @@ enum StatusFormatter {
         case 4:
             retailSuffix = "部分载入界面生效"
             retailCompact = "部分界面生效"
+        case 5:
+            retailSuffix = "载入界面已写入（末轮复核未验证）"
+            retailCompact = "12.0未复核"
         default:
             retailSuffix = "载入界面扫描中…"
             retailCompact = "界面扫描中"
@@ -138,7 +141,7 @@ enum StatusFormatter {
                 tray = .ready
             } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
                 let retailDone = (rState != "active" || st.retailPatchState == 1)
-                let retailProblem = (rState == "active" && (st.retailPatchState == 2 || st.retailPatchState == 4))
+                let retailProblem = (rState == "active" && (st.retailPatchState == 2 || st.retailPatchState == 4 || st.retailPatchState == 5))
                 tone = retailProblem ? .orange : .green
                 tray = retailDone ? .active : .ready
             } else {
@@ -180,7 +183,7 @@ enum StatusFormatter {
         case "active", "locked":
             let isVerified = (effState == "active")
             let retailComplete = !st.hasRetail || st.retailPatchState == 1
-            let retailProblem = st.hasRetail && (st.retailPatchState == 2 || st.retailPatchState == 3 || st.retailPatchState == 4)
+            let retailProblem = st.hasRetail && (st.retailPatchState == 2 || st.retailPatchState == 3 || st.retailPatchState == 4 || st.retailPatchState == 5)
             let allVerified = isVerified && retailComplete
             let tone: StatusTone = (isVerified && !retailProblem) ? .green : .orange
             let tray: TrayMode = allVerified ? .active : .ready

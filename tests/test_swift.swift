@@ -186,13 +186,30 @@ func testStatusFormatterMatrix() {
     let dROk = StatusFormatter.format(st)
     check(dROk.tone == .green && dROk.trayMode == .active && dROk.text.contains("12.0") && dROk.menuTitle == "已生效 · 反和谐运行中", "retail 12.0 green")
 
+    // R6 P2 #7: rpatch=5 (CONFIRM_UNVERIFIED) parsed over IPC preserves early write observation while surfacing unverified confirm
+    var stUnv = HelperState()
+    _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stUnv)
+    _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=5\tperm=0", into: &stUnv)
+    check(stUnv.retailPatchState == 5, "IPC rpatch=5 parsed into retailPatchState")
+    let dRUnv = StatusFormatter.format(stUnv)
+    check(dRUnv.tone == .orange && dRUnv.trayMode == .ready, "rpatch=5 must be orange/.ready, not green/.active")
+    check(dRUnv.text.contains("载入界面已写入（末轮复核未验证）"), "rpatch=5 preserves early write + unverified text: \(dRUnv.text)")
+    check(dRUnv.menuTitle.contains("末轮复核未验证") && dRUnv.menuTitle != "已生效 · 反和谐运行中", "rpatch=5 menuTitle must never claim all active: \(dRUnv.menuTitle)")
+
+    // Mixed dual-box (Forever non_cn + Retail active rpatch=5) -> also orange/.ready with 12.0未复核 badge
+    var stMixUnv = stUnv
+    stMixUnv.hasForever = true
+    stMixUnv.foreverState = "non_cn"
+    let dMixUnv = StatusFormatter.format(stMixUnv)
+    check(dMixUnv.tone == .orange && dMixUnv.trayMode == .ready && dMixUnv.text.contains("12.0未复核"), "mixed dual-box rpatch=5: \(dMixUnv.text)")
+
     // Same-flavor dual-box: need_restart outranks perm_denied in uncensor/rstate, but perm=1 keeps hasPermDenied=true (#12)
     var stPermFlag = HelperState()
     _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stPermFlag)
     _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=2\tuncensor=need_restart\tfstate=idle\trstate=need_restart\tenabled=1\tgear=fast\trpatch=0\tperm=1", into: &stPermFlag)
     check(stPermFlag.anyPermDenied && stPermFlag.hasPermDenied, "perm=1 preserves hasPermDenied even under need_restart")
 
-    print("  [OK] 19 StatusFormatter single-box, dual-box & menu-bar state assertions passed")
+    print("  [OK] 21 StatusFormatter single-box, dual-box & menu-bar state assertions passed")
 }
 
 func testBattleNetLauncher() {

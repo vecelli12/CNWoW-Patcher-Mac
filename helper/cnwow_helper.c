@@ -102,6 +102,7 @@ typedef struct {
     bool retail_raw_seen;       /* true once raw common_data matched */
     bool retail_raw_ok;         /* true once raw common_data matched without write failure */
     bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
+    bool retail_unverified;     /* true if final confirmation pass saw 0 hits past completion limit */
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
     bool retail_gave_up;
@@ -311,7 +312,8 @@ static void build_state_line_locked(char *buf, size_t cap) {
     memset(&all_b, 0, sizeof(all_b));
     memset(&forever_b, 0, sizeof(forever_b));
     memset(&retail_b, 0, sizeof(retail_b));
-    bool any_retail_patched = false;
+    bool any_retail_confirmed = false;
+    bool any_retail_unverified = false;
     bool any_retail_scanning = false;
     bool any_retail_gave_up = false;
     bool any_retail_write_failed = false;
@@ -327,7 +329,10 @@ static void build_state_line_locked(char *buf, size_t cap) {
             if (!g_procs[i].non_cn_skipped && !g_procs[i].region_perm_denied &&
                 !g_procs[i].region_unknown && !g_procs[i].paused_launch &&
                 !g_procs[i].need_restart && !g_procs[i].calibrating) {
-                if (g_procs[i].retail_patched) any_retail_patched = true;
+                if (g_procs[i].retail_patched) {
+                    if (g_procs[i].retail_unverified) any_retail_unverified = true;
+                    else any_retail_confirmed = true;
+                }
                 if (g_procs[i].retail_gave_up) any_retail_gave_up = true;
                 if (g_procs[i].retail_write_failed) any_retail_write_failed = true;
                 if (!g_procs[i].retail_patched && !g_procs[i].retail_gave_up && !g_procs[i].retail_write_failed) {
@@ -337,16 +342,18 @@ static void build_state_line_locked(char *buf, size_t cap) {
         }
     }
     bool has_game = (active_proc_count > 0);
+    bool any_retail_patched = (any_retail_confirmed || any_retail_unverified);
 
     const char *uncensor_state = resolve_bucket_state(&all_b, true);
     const char *forever_state  = resolve_bucket_state(&forever_b, false);
     const char *retail_state   = resolve_bucket_state(&retail_b, false);
 
-    /* rpatch: 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial */
+    /* rpatch: 0=scanning, 1=patched/confirmed, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified */
     int rpatch = 0;
     if (any_retail_write_failed) rpatch = 3;
     else if (any_retail_patched && (any_retail_gave_up || any_retail_scanning)) rpatch = 4;
-    else if (any_retail_patched) rpatch = 1;
+    else if (any_retail_unverified) rpatch = 5;
+    else if (any_retail_confirmed) rpatch = 1;
     else if (any_retail_gave_up) rpatch = 2;
 
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
@@ -1322,169 +1329,95 @@ static uint64_t helper_monotonic_ms(void) {
 }
 
 /* ---- Adaptive Low-Power Process Watcher (1 sysctl per tick; 15ms burst / 40ms bnet / 500ms standby) ---- */
-static void *watch_thread(void *arg) {
-    (void)arg;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+typedef struct {
+    bool baseline_established;
+    bool scan_err_logged;
+    uint64_t ms_since_heartbeat;
+} watch_ctx_t;
 
-    cnwow_proc_t boot_procs[MAX_PROCS];
-    bool boot_bnet = false;
-    int nb = cnwow_scan_processes(boot_procs, MAX_PROCS, &boot_bnet);
-    if (nb < 0) {
-        emit_log("警告: 启动时读取系统进程列表失败，将在下一轮重试");
-        nb = 0;
-    }
-    uint64_t boot_ms = helper_monotonic_ms();
-    uint64_t boot_us = wall_now_us();
+typedef struct {
+    int (*scan_processes)(cnwow_proc_t *out, int max_count, bool *out_bnet_running);
+    cnwow_region_t (*classify_region_fn)(const char *exec_path, char *out_portal, size_t cap);
+    bool (*spawn_worker)(pid_t pid, uint64_t start_time_us, cnwow_flavor_t flavor, const char *path);
+} watch_ops_t;
 
-    cnwow_region_t boot_reg[MAX_PROCS];
-    bool boot_supported[MAX_PROCS];
-    for (int i = 0; i < nb; i++) {
-        boot_supported[i] = is_supported_flavor(boot_procs[i].flavor);
-        boot_reg[i] = boot_supported[i] ? classify_region(boot_procs[i].path, NULL, 0) : REGION_UNKNOWN;
+static bool real_spawn_uncensor_worker(pid_t pid, uint64_t start_time_us, cnwow_flavor_t flavor, const char *path) {
+    worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
+    if (!wa) return false;
+    wa->pid = pid;
+    wa->start_time_us = start_time_us;
+    wa->flavor = flavor;
+    snprintf(wa->path, sizeof(wa->path), "%s", path);
+    pthread_t th;
+    if (pthread_create(&th, NULL, uncensor_worker, wa) != 0) {
+        free(wa);
+        return false;
     }
+    pthread_detach(th);
+    return true;
+}
 
-    int boot_need_restart_cnt = 0;
-    pthread_mutex_lock(&g_lock);
-    g_bnet_running = boot_bnet;
-    for (int i = 0; i < nb && g_proc_count < MAX_PROCS; i++) {
-        tracked_proc_t *tp = &g_procs[g_proc_count++];
-        memset(tp, 0, sizeof(*tp));
-        tp->pid = boot_procs[i].pid;
-        tp->start_time_us = boot_procs[i].start_time_us;
-        tp->flavor = boot_procs[i].flavor;
-        snprintf(tp->path, sizeof(tp->path), "%s", boot_procs[i].path);
-        tp->cvar_val_after = -1;
-        if (!boot_supported[i]) {
-            tp->unsupported_flavor_skipped = true;
-            tp->retail_done = true;
-            continue;
-        }
-        tp->pin_started = true;
-        tp->pin_done = false;
-        tp->non_cn_skipped = (boot_reg[i] == REGION_NON_CN);
-        tp->region_perm_denied = (boot_reg[i] == REGION_PERM_DENIED);
-        tp->region_unknown = (boot_reg[i] == REGION_UNKNOWN);
-        tp->need_restart   = (boot_reg[i] == REGION_CN);
-        if (tp->need_restart) boot_need_restart_cnt++;
-        uint64_t age_ms = (boot_procs[i].start_time_us > 0 && boot_us > boot_procs[i].start_time_us)
-                              ? ((boot_us - boot_procs[i].start_time_us) / 1000ULL)
-                              : 0;
-        tp->launch_ms = (age_ms < boot_ms) ? (boot_ms - age_ms) : 0;
-        if (age_ms >= (uint64_t)RETAIL_ACTIVE_S * 1000ULL) {
-            /* Already running past 2-min window: hands off, do not scan old game process */
-            tp->retail_gave_up = true;
-            tp->retail_done = true;
-        }
-    }
-    pthread_mutex_unlock(&g_lock);
-    for (int i = 0; i < nb; i++) {
-        if (!boot_supported[i]) {
-            emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
-                     boot_procs[i].pid, cnwow_flavor_name(boot_procs[i].flavor));
-        } else if (boot_reg[i] == REGION_PERM_DENIED) {
-            emit_perm_denied_log(boot_procs[i].pid, boot_procs[i].flavor);
-        }
-    }
-    if (boot_need_restart_cnt > 0) {
-        emit_log("检测到已有 %d 个运行中的国服游戏进程（反和谐需在游戏启动前开启本工具，请重启游戏）",
-                 boot_need_restart_cnt);
-    }
+static const watch_ops_t k_real_watch_ops = {
+    .scan_processes     = cnwow_scan_processes,
+    .classify_region_fn = classify_region,
+    .spawn_worker       = real_spawn_uncensor_worker,
+};
 
-    uint64_t ms_since_heartbeat = 0;
-    bool scan_err_logged = false;
-    while (helper_is_running()) {
-        cnwow_proc_t cur[MAX_PROCS];
-        bool bnet_now = false;
-        int n = cnwow_scan_processes(cur, MAX_PROCS, &bnet_now);
-        if (n < 0) {
-            /* Transient sysctl/memory failure: preserve last valid snapshot instead of clearing g_procs */
-            if (!scan_err_logged) {
-                emit_log("警告: 暂时无法读取系统进程列表，保留当前状态并继续重试");
-                scan_err_logged = true;
-            }
-            struct timespec rel = { 0, 100000000L }; /* 100ms */
-            pthread_mutex_lock(&g_lock);
-            if (helper_is_running()) pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
-            pthread_mutex_unlock(&g_lock);
-            continue;
-        }
-        scan_err_logged = false;
-        time_t now_s = time(NULL);
-        bool changed = false;
-
-        /* Step 1: Under lock, prune exited/reused PIDs and collect newly launched indices */
-        int new_idx[MAX_PROCS];
-        int nnew = 0;
+/*
+ * Single tick of the production process watcher (R6 P2 #4):
+ *  - While !baseline_established, retries on scan failure (n < 0) WITHOUT establishing an empty baseline.
+ *  - First valid snapshot (n >= 0) records pre-existing CN games as need_restart with ZERO worker dispatches.
+ *  - Only after baseline_established == true are newly appearing (pid, start_time_us) instances dispatched.
+ */
+static void watch_step(
+    watch_ctx_t *wctx,
+    const watch_ops_t *ops,
+    uint32_t *out_sleep_ms,
+    uint64_t *out_seq_before_sleep
+) {
+    if (out_sleep_ms) *out_sleep_ms = 100u;
+    if (out_seq_before_sleep) {
         pthread_mutex_lock(&g_lock);
-        if (bnet_now != g_bnet_running) {
-            g_bnet_running = bnet_now;
-            changed = true;
-        }
-        bool wake_burst = g_uncensor_enabled && (now_s < g_wake_until);
-        bool fast = g_uncensor_enabled && (g_bnet_running || wake_burst);
-        if (fast != g_fast_gear) {
-            g_fast_gear = fast;
-            changed = true;
-        }
-
-        int w = 0;
-        for (int i = 0; i < g_proc_count; i++) {
-            bool alive = false;
-            for (int j = 0; j < n; j++) {
-                if (g_procs[i].pid == cur[j].pid &&
-                    g_procs[i].start_time_us == cur[j].start_time_us) {
-                    alive = true;
-                    break;
-                }
-            }
-            if (alive) {
-                if (w != i) g_procs[w] = g_procs[i];
-                w++;
-            } else {
-                changed = true;
-            }
-        }
-        g_proc_count = w;
-
-        for (int i = 0; i < n; i++) {
-            bool known = false;
-            for (int j = 0; j < g_proc_count; j++) {
-                if (g_procs[j].pid == cur[i].pid &&
-                    g_procs[j].start_time_us == cur[i].start_time_us) {
-                    known = true;
-                    break;
-                }
-            }
-            if (!known && nnew < MAX_PROCS) {
-                new_idx[nnew++] = i;
-            }
-        }
+        *out_seq_before_sleep = g_watch_wake_seq;
         pthread_mutex_unlock(&g_lock);
+    }
+    if (!wctx || !ops || !ops->scan_processes || !ops->classify_region_fn || !ops->spawn_worker) return;
 
-        /* Step 2: Outside lock, enforce flavor allowlist & Config.wtf portal gate only for newly launched PIDs.
-         * Fail-closed rule: only Retail/Forever with explicit portal="CN" are attached; everything else is skipped. */
-        typedef struct {
-            bool supported;
-            cnwow_region_t region;
-            char portal[64];
-            bool spawn_failed;
-        } wtf_gate_t;
-        wtf_gate_t gates[MAX_PROCS];
-        for (int k = 0; k < nnew; k++) {
-            int i = new_idx[k];
-            memset(&gates[k], 0, sizeof(gates[k]));
-            gates[k].supported = is_supported_flavor(cur[i].flavor);
-            if (gates[k].supported) {
-                gates[k].region = classify_region(cur[i].path, gates[k].portal, sizeof(gates[k].portal));
+    cnwow_proc_t cur[MAX_PROCS];
+    bool bnet_now = false;
+    int n = ops->scan_processes(cur, MAX_PROCS, &bnet_now);
+    if (n < 0) {
+        if (!wctx->scan_err_logged) {
+            if (!wctx->baseline_established) {
+                emit_log("警告: 启动时读取系统进程列表失败，将在下一轮重试");
+            } else {
+                emit_log("警告: 暂时无法读取系统进程列表，保留当前状态并继续重试");
             }
+            wctx->scan_err_logged = true;
+        }
+        return;
+    }
+    wctx->scan_err_logged = false;
+
+    if (!wctx->baseline_established) {
+        uint64_t boot_ms = helper_monotonic_ms();
+        uint64_t boot_us = wall_now_us();
+        time_t now_s = time(NULL);
+
+        cnwow_region_t boot_reg[MAX_PROCS];
+        bool boot_supported[MAX_PROCS];
+        for (int i = 0; i < n; i++) {
+            boot_supported[i] = is_supported_flavor(cur[i].flavor);
+            boot_reg[i] = boot_supported[i] ? ops->classify_region_fn(cur[i].path, NULL, 0) : REGION_UNKNOWN;
         }
 
-        /* Step 3: Under lock, register new processes & launch anti-censorship workers */
-        uint64_t now_ms = helper_monotonic_ms();
-        bool wake_retail = false;
+        int boot_need_restart_cnt = 0;
         pthread_mutex_lock(&g_lock);
-        for (int k = 0; k < nnew && g_proc_count < MAX_PROCS; k++) {
-            int i = new_idx[k];
+        g_proc_count = 0;
+        g_bnet_running = bnet_now;
+        bool wake_burst = g_uncensor_enabled && (now_s < g_wake_until);
+        g_fast_gear = g_uncensor_enabled && (g_bnet_running || wake_burst);
+        for (int i = 0; i < n && g_proc_count < MAX_PROCS; i++) {
             tracked_proc_t *tp = &g_procs[g_proc_count++];
             memset(tp, 0, sizeof(*tp));
             tp->pid = cur[i].pid;
@@ -1492,94 +1425,220 @@ static void *watch_thread(void *arg) {
             tp->flavor = cur[i].flavor;
             snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
             tp->cvar_val_after = -1;
-            if (!gates[k].supported) {
+            if (!boot_supported[i]) {
                 tp->unsupported_flavor_skipped = true;
                 tp->retail_done = true;
                 continue;
             }
-            tp->non_cn_skipped = (gates[k].region == REGION_NON_CN);
-            tp->region_perm_denied = (gates[k].region == REGION_PERM_DENIED);
-            tp->region_unknown = (gates[k].region == REGION_UNKNOWN);
-            tp->launch_ms = now_ms;
-            tp->last_retail_scan_ms = 0;
-            if (tp->flavor == CNWOW_FLAVOR_RETAIL && gates[k].region == REGION_CN && g_uncensor_enabled) {
-                wake_retail = true;
+            tp->pin_started = true;
+            tp->pin_done = false;
+            tp->non_cn_skipped = (boot_reg[i] == REGION_NON_CN);
+            tp->region_perm_denied = (boot_reg[i] == REGION_PERM_DENIED);
+            tp->region_unknown = (boot_reg[i] == REGION_UNKNOWN);
+            tp->need_restart   = (boot_reg[i] == REGION_CN);
+            if (tp->need_restart) boot_need_restart_cnt++;
+            uint64_t age_ms = (cur[i].start_time_us > 0 && boot_us > cur[i].start_time_us)
+                                  ? ((boot_us - cur[i].start_time_us) / 1000ULL)
+                                  : 0;
+            tp->launch_ms = (age_ms < boot_ms) ? (boot_ms - age_ms) : 0;
+            if (age_ms >= (uint64_t)RETAIL_ACTIVE_S * 1000ULL) {
+                /* Already running past 2-min window: hands off, do not scan old game process */
+                tp->retail_gave_up = true;
+                tp->retail_done = true;
             }
-            changed = true;
-
-            if (gates[k].region != REGION_CN) {
-                /* Non-CN or region-unknown: fail-closed, never attach or patch */
-            } else if (!g_uncensor_enabled) {
-                tp->paused_launch = true;
-            } else {
-                tp->pin_started = true;
-                worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
-                bool spawned = false;
-                if (wa) {
-                    wa->pid = cur[i].pid;
-                    wa->start_time_us = cur[i].start_time_us;
-                    wa->flavor = cur[i].flavor;
-                    snprintf(wa->path, sizeof(wa->path), "%s", cur[i].path);
-                    pthread_t th;
-                    if (pthread_create(&th, NULL, uncensor_worker, wa) == 0) {
-                        pthread_detach(th);
-                        spawned = true;
-                    } else {
-                        free(wa);
-                    }
-                }
-                if (!spawned) {
-                    tp->pin_done = true;
-                    tp->pin_ok = false;
-                    gates[k].spawn_failed = true;
-                }
-            }
-        }
-        if (wake_retail) {
-            g_retail_wake_seq++;
-            pthread_cond_broadcast(&g_watch_cond);
         }
         bool is_fast = g_fast_gear;
-        uint64_t seq_before_sleep = g_watch_wake_seq;
+        if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
         pthread_mutex_unlock(&g_lock);
 
-        for (int k = 0; k < nnew; k++) {
-            int i = new_idx[k];
-            if (!gates[k].supported) {
+        wctx->baseline_established = true;
+        wctx->ms_since_heartbeat = 0;
+
+        for (int i = 0; i < n; i++) {
+            if (!boot_supported[i]) {
                 emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
                          cur[i].pid, cnwow_flavor_name(cur[i].flavor));
-            } else if (gates[k].region == REGION_NON_CN) {
-                emit_log("PID %d [%s]: 区域为 %s（非国服），已全部跳过",
-                         cur[i].pid, cnwow_flavor_name(cur[i].flavor), gates[k].portal);
-            } else if (gates[k].region == REGION_PERM_DENIED) {
+            } else if (boot_reg[i] == REGION_PERM_DENIED) {
                 emit_perm_denied_log(cur[i].pid, cur[i].flavor);
-            } else if (gates[k].region == REGION_UNKNOWN) {
-                emit_log("PID %d [%s]: 未检测到 Config.wtf 区服配置，已安全跳过（登录一次国服后重启游戏生效）",
-                         cur[i].pid, cnwow_flavor_name(cur[i].flavor));
-            } else if (gates[k].spawn_failed) {
-                emit_log("错误: 无法为 PID %d [%s] 启动反和谐工作线程",
-                         cur[i].pid, cnwow_flavor_name(cur[i].flavor));
             }
         }
+        if (boot_need_restart_cnt > 0) {
+            emit_log("检测到已有 %d 个运行中的国服游戏进程（反和谐需在游戏启动前开启本工具，请重启游戏）",
+                     boot_need_restart_cnt);
+        }
+        broadcast_state();
+        if (out_sleep_ms) *out_sleep_ms = wake_burst ? 15u : (is_fast ? 40u : 500u);
+        return;
+    }
 
-        uint32_t sleep_ms = wake_burst ? 15u : (is_fast ? 40u : 500u);
-        if (changed) {
-            broadcast_state();
-            ms_since_heartbeat = 0;
+    time_t now_s = time(NULL);
+    bool changed = false;
+
+    /* Step 1: Under lock, prune exited/reused PIDs and collect newly launched indices */
+    int new_idx[MAX_PROCS];
+    int nnew = 0;
+    pthread_mutex_lock(&g_lock);
+    if (bnet_now != g_bnet_running) {
+        g_bnet_running = bnet_now;
+        changed = true;
+    }
+    bool wake_burst = g_uncensor_enabled && (now_s < g_wake_until);
+    bool fast = g_uncensor_enabled && (g_bnet_running || wake_burst);
+    if (fast != g_fast_gear) {
+        g_fast_gear = fast;
+        changed = true;
+    }
+
+    int w = 0;
+    for (int i = 0; i < g_proc_count; i++) {
+        bool alive = false;
+        for (int j = 0; j < n; j++) {
+            if (g_procs[i].pid == cur[j].pid &&
+                g_procs[i].start_time_us == cur[j].start_time_us) {
+                alive = true;
+                break;
+            }
+        }
+        if (alive) {
+            if (w != i) g_procs[w] = g_procs[i];
+            w++;
         } else {
-            ms_since_heartbeat += sleep_ms;
-            if (ms_since_heartbeat >= 1000ULL) {
-                broadcast_state();
-                ms_since_heartbeat = 0;
+            changed = true;
+        }
+    }
+    g_proc_count = w;
+
+    for (int i = 0; i < n; i++) {
+        bool known = false;
+        for (int j = 0; j < g_proc_count; j++) {
+            if (g_procs[j].pid == cur[i].pid &&
+                g_procs[j].start_time_us == cur[i].start_time_us) {
+                known = true;
+                break;
             }
         }
+        if (!known && nnew < MAX_PROCS) {
+            new_idx[nnew++] = i;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
 
-        /* Condition-variable sleep: wakes in <0.1ms on WAKE / ENABLED instead of waiting out 500ms */
+    /* Step 2: Outside lock, enforce flavor allowlist & Config.wtf portal gate only for newly launched PIDs.
+     * Fail-closed rule: only Retail/Forever with explicit portal="CN" are attached; everything else is skipped. */
+    typedef struct {
+        bool supported;
+        cnwow_region_t region;
+        char portal[64];
+        bool spawn_failed;
+    } wtf_gate_t;
+    wtf_gate_t gates[MAX_PROCS];
+    for (int k = 0; k < nnew; k++) {
+        int i = new_idx[k];
+        memset(&gates[k], 0, sizeof(gates[k]));
+        gates[k].supported = is_supported_flavor(cur[i].flavor);
+        if (gates[k].supported) {
+            gates[k].region = ops->classify_region_fn(cur[i].path, gates[k].portal, sizeof(gates[k].portal));
+        }
+    }
+
+    /* Step 3: Under lock, register new processes & launch anti-censorship workers */
+    uint64_t now_ms = helper_monotonic_ms();
+    bool wake_retail = false;
+    pthread_mutex_lock(&g_lock);
+    for (int k = 0; k < nnew && g_proc_count < MAX_PROCS; k++) {
+        int i = new_idx[k];
+        tracked_proc_t *tp = &g_procs[g_proc_count++];
+        memset(tp, 0, sizeof(*tp));
+        tp->pid = cur[i].pid;
+        tp->start_time_us = cur[i].start_time_us;
+        tp->flavor = cur[i].flavor;
+        snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
+        tp->cvar_val_after = -1;
+        if (!gates[k].supported) {
+            tp->unsupported_flavor_skipped = true;
+            tp->retail_done = true;
+            continue;
+        }
+        tp->non_cn_skipped = (gates[k].region == REGION_NON_CN);
+        tp->region_perm_denied = (gates[k].region == REGION_PERM_DENIED);
+        tp->region_unknown = (gates[k].region == REGION_UNKNOWN);
+        tp->launch_ms = now_ms;
+        tp->last_retail_scan_ms = 0;
+        if (tp->flavor == CNWOW_FLAVOR_RETAIL && gates[k].region == REGION_CN && g_uncensor_enabled) {
+            wake_retail = true;
+        }
+        changed = true;
+
+        if (gates[k].region != REGION_CN) {
+            /* Non-CN or region-unknown: fail-closed, never attach or patch */
+        } else if (!g_uncensor_enabled) {
+            tp->paused_launch = true;
+        } else {
+            tp->pin_started = true;
+            if (!ops->spawn_worker(cur[i].pid, cur[i].start_time_us, cur[i].flavor, cur[i].path)) {
+                tp->pin_done = true;
+                tp->pin_ok = false;
+                gates[k].spawn_failed = true;
+            }
+        }
+    }
+    if (wake_retail) {
+        g_retail_wake_seq++;
+        pthread_cond_broadcast(&g_watch_cond);
+    }
+    bool is_fast = g_fast_gear;
+    if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
+    pthread_mutex_unlock(&g_lock);
+
+    for (int k = 0; k < nnew; k++) {
+        int i = new_idx[k];
+        if (!gates[k].supported) {
+            emit_log("PID %d [%s]: 未适配客户端版本（仅支持正式服与无限服），已安全跳过",
+                     cur[i].pid, cnwow_flavor_name(cur[i].flavor));
+        } else if (gates[k].region == REGION_NON_CN) {
+            emit_log("PID %d [%s]: 区域为 %s（非国服），已全部跳过",
+                     cur[i].pid, cnwow_flavor_name(cur[i].flavor), gates[k].portal);
+        } else if (gates[k].region == REGION_PERM_DENIED) {
+            emit_perm_denied_log(cur[i].pid, cur[i].flavor);
+        } else if (gates[k].region == REGION_UNKNOWN) {
+            emit_log("PID %d [%s]: 未检测到 Config.wtf 区服配置，已安全跳过（登录一次国服后重启游戏生效）",
+                     cur[i].pid, cnwow_flavor_name(cur[i].flavor));
+        } else if (gates[k].spawn_failed) {
+            emit_log("错误: 无法为 PID %d [%s] 启动反和谐工作线程",
+                     cur[i].pid, cnwow_flavor_name(cur[i].flavor));
+        }
+    }
+
+    uint32_t sleep_ms = wake_burst ? 15u : (is_fast ? 40u : 500u);
+    if (changed) {
+        broadcast_state();
+        wctx->ms_since_heartbeat = 0;
+    } else {
+        wctx->ms_since_heartbeat += sleep_ms;
+        if (wctx->ms_since_heartbeat >= 1000ULL) {
+            broadcast_state();
+            wctx->ms_since_heartbeat = 0;
+        }
+    }
+    if (out_sleep_ms) *out_sleep_ms = sleep_ms;
+}
+
+static void *watch_thread(void *arg) {
+    (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+
+    watch_ctx_t wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    while (helper_is_running()) {
+        uint32_t sleep_ms = 100u;
+        uint64_t seq_before_sleep = 0;
+        watch_step(&wctx, &k_real_watch_ops, &sleep_ms, &seq_before_sleep);
+
         struct timespec rel;
         rel.tv_sec  = (time_t)(sleep_ms / 1000u);
         rel.tv_nsec = (long)(sleep_ms % 1000u) * 1000000L;
         pthread_mutex_lock(&g_lock);
-        if (helper_is_running() && g_watch_wake_seq == seq_before_sleep) {
+        if (helper_is_running() && (!wctx.baseline_established || g_watch_wake_seq == seq_before_sleep)) {
             pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
         }
         pthread_mutex_unlock(&g_lock);
@@ -1758,11 +1817,14 @@ static retail_evt_t retail_apply_scan_result(
                 p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
                 return RETAIL_EVT_NONE;
             }
+            p->retail_unverified = true;
             p->retail_done = true;
+            if (out_broadcast) *out_broadcast = true;
             return RETAIL_EVT_CONFIRM_UNVERIFIED;
         }
-        if (p->retail_write_failed) {
+        if (p->retail_write_failed || p->retail_unverified) {
             p->retail_write_failed = false;
+            p->retail_unverified = false;
             if (out_broadcast) *out_broadcast = true;
         }
         if (stats->parsed_matched > p->retail_parsed_peak) {

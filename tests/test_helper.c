@@ -796,17 +796,48 @@ static void test_retail_state_machine(void) {
         assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 8600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_done);
 
-        /* Zero-hit confirm past completion deadline -> stops with CONFIRM_UNVERIFIED (not CONFIRM_DONE) */
+        /* Zero-hit confirm past completion deadline -> stops with CONFIRM_UNVERIFIED, broadcasts & emits rpatch=5 (R6 P2 #7) */
         tracked_proc_t p_unv;
         memset(&p_unv, 0, sizeof(p_unv));
+        p_unv.pid = 7701;
+        p_unv.start_time_us = 100000ULL;
         p_unv.flavor = CNWOW_FLAVOR_RETAIL;
         p_unv.launch_ms = 1000;
+        p_unv.pin_started = true;
+        p_unv.pin_done = true;
+        p_unv.pin_ok = true;
+        p_unv.cvar_val_after = 0;
         st = (cnwow_retail_scan_t){ .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
         assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
+        assert(bcast && p_unv.retail_patched && !p_unv.retail_unverified);
+        bcast = false;
         st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
         assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_CONFIRM, &st,
                                         3500 + RETAIL_COMPLETION_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-        assert(p_unv.retail_done);
+        assert(p_unv.retail_done && p_unv.retail_patched && p_unv.retail_unverified && bcast);
+        {
+            char sline[512];
+            pthread_mutex_lock(&g_lock);
+            g_uncensor_enabled = true;
+            g_proc_count = 1;
+            g_procs[0] = p_unv;
+            build_state_line_locked(sline, sizeof(sline));
+            assert(strstr(sline, "uncensor=active") != NULL);
+            assert(strstr(sline, "rstate=active") != NULL);
+            assert(strstr(sline, "rpatch=5") != NULL);
+
+            /* Dual-box Retail (1 confirmed + 1 unverified) MUST also surface rpatch=5 rather than claiming rpatch=1 */
+            tracked_proc_t p_ok = p_unv;
+            p_ok.pid = 7702;
+            p_ok.retail_unverified = false;
+            g_proc_count = 2;
+            g_procs[0] = p_ok;
+            g_procs[1] = p_unv;
+            build_state_line_locked(sline, sizeof(sline));
+            assert(strstr(sline, "rpatch=5") != NULL);
+            g_proc_count = 0;
+            pthread_mutex_unlock(&g_lock);
+        }
 
         /* Raw-only match with write failure MUST NOT set retail_raw_ok (#14) */
         tracked_proc_t p_rawf;
@@ -1292,6 +1323,150 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     printf("  [OK] running Mach-O UUID identity gate (2 fixtures) & Retail pre-op (pid, start_time_us) reuse rejection\n");
 }
 
+static struct {
+    int scan_rc;
+    int proc_count;
+    cnwow_proc_t procs[MAX_PROCS];
+    bool bnet_running;
+    int spawn_count;
+    pid_t last_spawn_pid;
+    uint64_t last_spawn_start_us;
+} g_watch_mock;
+
+static int mock_watch_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+    if (out_bnet_running) *out_bnet_running = g_watch_mock.bnet_running;
+    if (g_watch_mock.scan_rc < 0) return g_watch_mock.scan_rc;
+    int n = g_watch_mock.proc_count;
+    if (n > max_count) n = max_count;
+    for (int i = 0; i < n; i++) out[i] = g_watch_mock.procs[i];
+    return n;
+}
+
+static cnwow_region_t mock_watch_classify_cn(const char *exec_path, char *out_portal, size_t cap) {
+    (void)exec_path;
+    if (out_portal && cap > 0) snprintf(out_portal, cap, "%s", "CN");
+    return REGION_CN;
+}
+
+static bool mock_watch_spawn_worker(pid_t pid, uint64_t start_time_us, cnwow_flavor_t flavor, const char *path) {
+    (void)flavor;
+    (void)path;
+    g_watch_mock.spawn_count++;
+    g_watch_mock.last_spawn_pid = pid;
+    g_watch_mock.last_spawn_start_us = start_time_us;
+    return true;
+}
+
+static void test_watcher_boot_snapshot_retry(void) {
+    const watch_ops_t mock_watch_ops = {
+        .scan_processes     = mock_watch_scan_processes,
+        .classify_region_fn = mock_watch_classify_cn,
+        .spawn_worker       = mock_watch_spawn_worker,
+    };
+
+    cnwow_proc_t existing_retail;
+    memset(&existing_retail, 0, sizeof(existing_retail));
+    existing_retail.pid = 4242;
+    existing_retail.start_time_us = 1000000ULL;
+    existing_retail.flavor = CNWOW_FLAVOR_RETAIL;
+    snprintf(existing_retail.path, sizeof(existing_retail.path), "%s",
+             "/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
+
+    cnwow_proc_t new_forever;
+    memset(&new_forever, 0, sizeof(new_forever));
+    new_forever.pid = 5005;
+    new_forever.start_time_us = 2000000ULL;
+    new_forever.flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(new_forever.path, sizeof(new_forever.path), "%s",
+             "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
+
+    /* Path A: Initial snapshot succeeds immediately -> pre-existing game marked need_restart, 0 worker dispatches */
+    {
+        memset(&g_watch_mock, 0, sizeof(g_watch_mock));
+        g_watch_mock.scan_rc = 0;
+        g_watch_mock.proc_count = 1;
+        g_watch_mock.procs[0] = existing_retail;
+
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_uncensor_enabled = true;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        uint32_t sleep_ms = 0;
+        uint64_t seq = 0;
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(wctx.baseline_established);
+        assert(g_watch_mock.spawn_count == 0);
+
+        char sline[512];
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && g_procs[0].need_restart);
+        build_state_line_locked(sline, sizeof(sline));
+        assert(strstr(sline, "uncensor=need_restart") != NULL);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* Path B (R6 P2 #4): Initial snapshots fail (-1), then return same pre-existing game -> MUST still mark need_restart & 0 dispatches! */
+    {
+        memset(&g_watch_mock, 0, sizeof(g_watch_mock));
+        g_watch_mock.scan_rc = -1;
+        g_watch_mock.proc_count = 1;
+        g_watch_mock.procs[0] = existing_retail;
+
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_uncensor_enabled = true;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        uint32_t sleep_ms = 0;
+        uint64_t seq = 0;
+
+        /* Tick 1 & Tick 2: transient snapshot failures */
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(!wctx.baseline_established && sleep_ms == 100u && g_watch_mock.spawn_count == 0);
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(!wctx.baseline_established && sleep_ms == 100u && g_watch_mock.spawn_count == 0);
+
+        /* Tick 3: first valid snapshot sees the pre-existing game -> establishes baseline WITHOUT dispatching worker! */
+        g_watch_mock.scan_rc = 0;
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(wctx.baseline_established);
+        assert(g_watch_mock.spawn_count == 0);
+
+        char sline[512];
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 1 && g_procs[0].pid == 4242 && g_procs[0].need_restart);
+        build_state_line_locked(sline, sizeof(sline));
+        assert(strstr(sline, "uncensor=need_restart") != NULL);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Tick 4: steady tick with same pre-existing game -> still 0 dispatches */
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(g_watch_mock.spawn_count == 0);
+
+        /* Tick 5: genuinely new game launches after baseline -> dispatched once, while pre-existing game keeps need_restart */
+        g_watch_mock.proc_count = 2;
+        g_watch_mock.procs[0] = existing_retail;
+        g_watch_mock.procs[1] = new_forever;
+        watch_step(&wctx, &mock_watch_ops, &sleep_ms, &seq);
+        assert(g_watch_mock.spawn_count == 1);
+        assert(g_watch_mock.last_spawn_pid == 5005 && g_watch_mock.last_spawn_start_us == 2000000ULL);
+
+        pthread_mutex_lock(&g_lock);
+        assert(g_proc_count == 2);
+        assert(g_procs[0].pid == 4242 && g_procs[0].need_restart);
+        assert(g_procs[1].pid == 5005 && !g_procs[1].need_restart && g_procs[1].pin_started);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    printf("  [OK] watcher boot snapshot retry: deferred baseline on initial scan failure (0 false worker dispatches)\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -1321,6 +1496,7 @@ int main(int argc, char **argv) {
     test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
+    test_watcher_boot_snapshot_retry();
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");
     return 0;
