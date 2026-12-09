@@ -50,12 +50,16 @@ jobs:
       - name: Package & Checksums
         id: pkg
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          ZIP_NAME="CN-WoW-Patcher-Mac-${TAG}-arm64.zip"
-          ditto -c -k --sequesterRsrc --keepParent "build/CN-WoW Patcher.app" "build/${ZIP_NAME}"
-          ZIP_SHA=$(shasum -a 256 "build/${ZIP_NAME}" | awk '{print $1}')
+          RAW_TAG="${GITHUB_REF_NAME:-dev}"
+          SAFE_TAG="$(printf '%s' "$RAW_TAG" | LC_ALL=C sed -e 's/[^A-Za-z0-9._-]/-/g' -e 's/^-*//' -e 's/-*$//')"
+          [ -n "$SAFE_TAG" ] || SAFE_TAG="dev"
+          ZIP_NAME="CN-WoW-Patcher-Mac-${SAFE_TAG}-arm64.zip"
+          ZIP_PATH="build/${ZIP_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "build/CN-WoW Patcher.app" "${ZIP_PATH}"
+          ZIP_SHA=$(shasum -a 256 "${ZIP_PATH}" | awk '{print $1}')
           HELPER_SHA=$(shasum -a 256 "build/CN-WoW Patcher.app/Contents/Helpers/cnwow-helper" | awk '{print $1}')
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
           echo "helper_sha=${HELPER_SHA}" >> "$GITHUB_OUTPUT"
 
@@ -63,7 +67,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CN-WoW-Patcher-Mac-arm64
-          path: build/CN-WoW-Patcher-Mac-*-arm64.zip
+          path: ${{ steps.pkg.outputs.zip_path }}
+          if-no-files-found: error
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -78,5 +83,5 @@ jobs:
 
             > 首次下载解压并拖入「应用程序」文件夹后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`）；若提示“已损坏/无法验证开发者”，请执行 `xattr -cr "/Applications/CN-WoW Patcher.app"` 与 `codesign --force --sign - "/Applications/CN-WoW Patcher.app"`（**切勿添加 `--deep`**）后再打开。
           generate_release_notes: true
-          files: |
-            build/CN-WoW-Patcher-Mac-*-arm64.zip
+          fail_on_unmatched_files: true
+          files: ${{ steps.pkg.outputs.zip_path }}

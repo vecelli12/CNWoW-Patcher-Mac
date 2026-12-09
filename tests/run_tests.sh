@@ -95,5 +95,41 @@ if [ "$RC_UPGR" -eq 0 ] || [ -e "$TDIR2/ran" ] || [ "$(cat "$TDIR2/helper")" != 
 fi
 echo "  [OK] staged upgrade aborts on cp failure (rc=$RC_UPGR), preserving old binary"
 
+# Release workflow packaging check (R6 P3 #10): slashed branch & official tag both emit single-segment zip_path
+REL_YML="$ROOT/.github/workflows/release.yml"
+PKG_SH="$TMP/release_pkg_step.sh"
+awk '
+    /- name: Package & Checksums/ { in_pkg=1; next }
+    in_pkg && /- name:/ { exit }
+    in_pkg && /^        run: \|/ { in_run=1; next }
+    in_run { sub(/^          /, ""); print }
+' "$REL_YML" > "$PKG_SH"
+test -s "$PKG_SH"
+
+for CASE_SPEC in \
+    "audit/v2.3.1-candidate:CN-WoW-Patcher-Mac-audit-v2.3.1-candidate-arm64.zip" \
+    "v2.3.1:CN-WoW-Patcher-Mac-v2.3.1-arm64.zip"
+do
+    REF_IN="${CASE_SPEC%%:*}"
+    EXP_ZIP="${CASE_SPEC#*:}"
+    RWORK="$(mktemp -d "$TMP/relpkg.XXXXXX")"
+    mkdir -p "$RWORK/build/CN-WoW Patcher.app/Contents/Helpers"
+    printf 'HELPER_STUB\n' > "$RWORK/build/CN-WoW Patcher.app/Contents/Helpers/cnwow-helper"
+    GH_OUT="$RWORK/gh_out.txt"
+    : > "$GH_OUT"
+    (cd "$RWORK" && GITHUB_REF_NAME="$REF_IN" GITHUB_OUTPUT="$GH_OUT" bash -euo pipefail "$PKG_SH")
+    GOT_NAME="$(sed -n 's/^zip_name=//p' "$GH_OUT")"
+    GOT_PATH="$(sed -n 's/^zip_path=//p' "$GH_OUT")"
+    if [ "$GOT_NAME" != "$EXP_ZIP" ] || [ "$GOT_PATH" != "build/$EXP_ZIP" ] || [ ! -f "$RWORK/$GOT_PATH" ]; then
+        echo "FAIL: release.yml packaging mismatch for ref=$REF_IN (name=$GOT_NAME path=$GOT_PATH)" >&2
+        exit 1
+    fi
+done
+if [ "$(grep -cF '${{ steps.pkg.outputs.zip_path }}' "$REL_YML")" -lt 2 ]; then
+    echo "FAIL: release.yml upload/release steps do not reference steps.pkg.outputs.zip_path!" >&2
+    exit 1
+fi
+echo "  [OK] release.yml packaging: audit/v2.3.1-candidate & v2.3.1 emit single-segment zip_path"
+
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"
