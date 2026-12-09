@@ -90,6 +90,7 @@ enum DaemonManager {
         let qSrcBin      = shellSingleQuote(srcBin)
         let qSha         = shellSingleQuote(expectedSHA256)
         let qPlistB64    = shellSingleQuote(Data(plistXML.utf8).base64EncodedString())
+        let qLabel       = shellSingleQuote("system/\(label)")
         let qDstDir      = shellSingleQuote(dstDir)
         let qDstBin      = shellSingleQuote(dstBin)
         let qStagedBin   = shellSingleQuote(dstBin + ".new")
@@ -98,18 +99,87 @@ enum DaemonManager {
         let qStagedPlist = shellSingleQuote(dstPlist + ".new")
         let qBakPlist    = shellSingleQuote(dstPlist + ".bak")
         let qLock        = shellSingleQuote(maintLock)
-        let qTrapCmd     = shellSingleQuote("rm -f \(qStagedBin) \(qStagedPlist); rm -rf \(qLock)")
         return """
         set -e; \
         if ! mkdir \(qLock) 2>/dev/null; then \
             echo "另一项后台服务维护操作正在进行中，请稍后重试" >&2; exit 1; \
         fi; \
-        trap \(qTrapCmd) EXIT; \
-        trap 'exit 130' INT; \
-        trap 'exit 143' TERM; \
+        in_critical=0; \
+        in_bootstrap=0; \
+        committed=0; \
+        rolling_back=0; \
+        had_old_bin=0; \
+        had_old_plist=0; \
+        had_old_svc=0; \
+        cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist); }; \
+        cleanup_exit() { \
+            rm -f \(qStagedBin) \(qStagedPlist); \
+            if [ "$rolling_back" -eq 0 ]; then rm -f \(qBakBin) \(qBakPlist); fi; \
+            rm -rf \(qLock); \
+        }; \
+        rollback_and_fail() { \
+            rb_rc=${1:-1}; \
+            rb_prefix=${2:-"新版后台启动失败，"}; \
+            set +e; \
+            trap '' INT TERM; \
+            if [ "$rolling_back" -eq 1 ]; then exit "$rb_rc"; fi; \
+            rolling_back=1; \
+            in_critical=0; \
+            in_bootstrap=0; \
+            rm -f \(qStagedBin) \(qStagedPlist); \
+            if [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
+                if [ -f \(qBakBin) ] && [ -f \(qBakPlist) ] && mv -f \(qBakBin) \(qDstBin) 2>/dev/null && mv -f \(qBakPlist) \(qPlist) 2>/dev/null; then \
+                    if [ "$had_old_svc" -eq 1 ]; then \
+                        if launchctl print \(qLabel) >/dev/null 2>&1 || launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
+                            echo "${rb_prefix}已自动回滚并恢复旧版服务" >&2; \
+                        else \
+                            echo "${rb_prefix}已还原旧版文件但未能自动拉起旧服务" >&2; \
+                        fi; \
+                    else \
+                        echo "${rb_prefix}已还原原有后台文件（原服务未运行，请点击「重装后台服务」或卸载后重装）" >&2; \
+                    fi; \
+                else \
+                    echo "${rb_prefix}且旧版文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
+                fi; \
+            elif [ "$had_old_bin" -eq 1 ] || [ "$had_old_plist" -eq 1 ]; then \
+                rb_ok=1; \
+                if [ "$had_old_bin" -eq 1 ]; then mv -f \(qBakBin) \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$had_old_plist" -eq 1 ]; then mv -f \(qBakPlist) \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
+                if [ "$rb_ok" -eq 1 ]; then \
+                    echo "${rb_prefix}已还原原有残余后台文件（原服务不完整，请点击「重装后台服务」或卸载后重装）" >&2; \
+                else \
+                    echo "${rb_prefix}且原有残余后台文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
+                fi; \
+            else \
+                rm -f \(qDstBin) \(qPlist) 2>/dev/null || true; \
+                if [ -e \(qDstBin) ] || [ -e \(qPlist) ]; then \
+                    echo "${rb_prefix}且部分安装文件未能清理，请手动检查或点击卸载" >&2; \
+                else \
+                    echo "${rb_prefix}已清理未完成的安装文件" >&2; \
+                fi; \
+            fi; \
+            exit "$rb_rc"; \
+        }; \
+        on_signal() { \
+            sig_rc=$1; \
+            trap '' INT TERM; \
+            if [ "$committed" -eq 1 ]; then exit "$sig_rc"; fi; \
+            if [ "$in_bootstrap" -eq 1 ] && launchctl print \(qLabel) >/dev/null 2>&1; then \
+                committed=1; \
+                in_critical=0; \
+                in_bootstrap=0; \
+                exit "$sig_rc"; \
+            fi; \
+            if [ "$in_critical" -eq 1 ]; then \
+                rollback_and_fail "$sig_rc" "安装/更新过程被中断，"; \
+            fi; \
+            exit "$sig_rc"; \
+        }; \
+        trap cleanup_exit EXIT; \
+        trap 'on_signal 130' INT; \
+        trap 'on_signal 143' TERM; \
         mkdir -p \(qDstDir); \
         rm -f \(qStagedBin) \(qStagedPlist); \
-        cleanup_staged() { rm -f \(qStagedBin) \(qStagedPlist); }; \
         if ! (cp \(qSrcBin) \(qStagedBin) && chown root:wheel \(qStagedBin) && chmod 755 \(qStagedBin)); then \
             cleanup_staged; \
             echo "复制新版后台组件失败（请先将 CN-WoW Patcher.app 拖入「应用程序」文件夹，勿在下载/桌面目录直接运行；原服务未受影响）" >&2; \
@@ -130,8 +200,6 @@ enum DaemonManager {
             echo "后台服务配置生成校验失败，已中止（原服务未受影响）" >&2; \
             exit 1; \
         fi; \
-        had_old_bin=0; \
-        had_old_plist=0; \
         rm -f \(qBakBin) \(qBakPlist); \
         if [ -f \(qDstBin) ]; then \
             if ! cp -p \(qDstBin) \(qBakBin); then \
@@ -151,45 +219,28 @@ enum DaemonManager {
             fi; \
             had_old_plist=1; \
         fi; \
+        if launchctl print \(qLabel) >/dev/null 2>&1; then had_old_svc=1; fi; \
+        in_critical=1; \
         if ! (\(stop)); then \
+            in_critical=0; \
             rm -f \(qBakBin) \(qBakPlist); \
             cleanup_staged; \
             exit 1; \
         fi; \
-        rollback_and_fail() { \
-            rm -f \(qStagedBin) \(qStagedPlist); \
-            if [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
-                if [ -f \(qBakBin) ] && [ -f \(qBakPlist) ] && mv -f \(qBakBin) \(qDstBin) 2>/dev/null && mv -f \(qBakPlist) \(qPlist) 2>/dev/null; then \
-                    if launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
-                        echo "新版后台启动失败，已自动回滚并恢复旧版服务" >&2; \
-                    else \
-                        echo "新版后台启动失败，已还原旧版文件但未能自动拉起旧服务" >&2; \
-                    fi; \
-                else \
-                    echo "新版后台启动失败，且旧版文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
-                fi; \
-            elif [ "$had_old_bin" -eq 1 ] || [ "$had_old_plist" -eq 1 ]; then \
-                rb_ok=1; \
-                if [ "$had_old_bin" -eq 1 ]; then mv -f \(qBakBin) \(qDstBin) 2>/dev/null || rb_ok=0; else rm -f \(qDstBin) 2>/dev/null || rb_ok=0; fi; \
-                if [ "$had_old_plist" -eq 1 ]; then mv -f \(qBakPlist) \(qPlist) 2>/dev/null || rb_ok=0; else rm -f \(qPlist) 2>/dev/null || rb_ok=0; fi; \
-                if [ "$rb_ok" -eq 1 ]; then \
-                    echo "新版后台启动失败，已还原原有残余后台文件（原服务不完整，请点击「重装后台服务」或卸载后重装）" >&2; \
-                else \
-                    echo "新版后台启动失败，且原有残余后台文件未能完整还原，请点击「重装后台服务」或卸载后重装" >&2; \
-                fi; \
-            else \
-                rm -f \(qDstBin) \(qPlist); \
-                if [ -e \(qDstBin) ] || [ -e \(qPlist) ]; then \
-                    echo "后台服务启动失败，且部分安装文件未能清理，请手动检查或点击卸载" >&2; \
-                else \
-                    echo "后台服务启动失败，已清理未完成的安装文件" >&2; \
-                fi; \
-            fi; \
-            exit 1; \
-        }; \
-        if ! (mv -f \(qStagedBin) \(qDstBin) && mv -f \(qStagedPlist) \(qPlist) && launchctl bootstrap system \(qPlist)); then \
-            rollback_and_fail; \
+        if ! mv -f \(qStagedBin) \(qDstBin); then \
+            rollback_and_fail 1; \
         fi; \
+        if ! mv -f \(qStagedPlist) \(qPlist); then \
+            rollback_and_fail 1; \
+        fi; \
+        in_bootstrap=1; \
+        if ! launchctl bootstrap system \(qPlist); then \
+            in_bootstrap=0; \
+            rollback_and_fail 1; \
+        fi; \
+        committed=1; \
+        in_bootstrap=0; \
+        in_critical=0; \
         rm -f \(qBakBin) \(qBakPlist)
         """
     }

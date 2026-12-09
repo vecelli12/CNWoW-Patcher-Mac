@@ -506,6 +506,214 @@ func testTransactionalUpgradeAndRollback() {
     check(!fm.fileExists(atPath: maintLock), "Case 7d maintLock cleaned on SIGTERM")
     check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 7d staged .new cleaned on SIGTERM")
 
+    // Case 7e..7j: Critical-section SIGTERM/SIGINT rollback, commit boundary, double-signal & partial rollback
+    do {
+        let critMockBin = "\(root)/crit_mock_bin"
+        try! fm.copyItem(atPath: mockBin, toPath: critMockBin)
+        let phaseMarker = "\(root)/phase_ready"
+        let rbMarker    = "\(root)/rb_ready"
+        let trapModeFile = "\(root)/trap_mode"
+        let bootstrapLog = "\(root)/bootstrap.log"
+
+        writeExec("../crit_mock_bin/mv", """
+        #!/bin/sh
+        mode=""
+        [ -f "\(trapModeFile)" ] && mode="$(cat "\(trapModeFile)")"
+        if [ -f "\(failRbBinFlag)" ] && [ "$2" = "\(dstBin).bak" ]; then
+          exit 1
+        fi
+        if [ -f "\(failRbPlistFlag)" ] && [ "$2" = "\(dstPlist).bak" ]; then
+          exit 1
+        fi
+        if [ "$mode" = "before_first_mv" ] && [ "$2" = "\(dstBin).new" ]; then
+          touch "\(phaseMarker)"
+          sleep 0.25
+          exit 1
+        fi
+        if [ "$mode" = "after_first_mv" ] && [ "$2" = "\(dstBin).new" ]; then
+          /bin/mv "$@"
+          touch "\(phaseMarker)"
+          sleep 0.25
+          exit 0
+        fi
+        if [ "$mode" = "double_sig_rb" ] && [ "$2" = "\(dstBin).new" ]; then
+          /bin/mv "$@"
+          touch "\(phaseMarker)"
+          sleep 0.25
+          exit 0
+        fi
+        if [ "$mode" = "double_sig_rb" ] && [ "$2" = "\(dstBin).bak" ]; then
+          touch "\(rbMarker)"
+          sleep 0.25
+          exec /bin/mv "$@"
+        fi
+        exec /bin/mv "$@"
+        """)
+
+        writeExec("../crit_mock_bin/launchctl", """
+        #!/bin/sh
+        sub="$1"
+        mode=""
+        [ -f "\(trapModeFile)" ] && mode="$(cat "\(trapModeFile)")"
+        case "$sub" in
+          bootout)
+            echo "bootout" >> "\(bootoutLog)"
+            rm -f "\(stateFile)"
+            exit 0
+            ;;
+          print)
+            [ -f "\(stateFile)" ]
+            exit $?
+            ;;
+          bootstrap)
+            plist="$3"
+            echo "bootstrap:$plist" >> "\(bootstrapLog)"
+            if [ -f "\(failNewFlag)" ] && grep -q "NEW_PLIST" "$plist"; then
+              exit 1
+            fi
+            cat "$plist" > "\(stateFile)"
+            if [ "$mode" = "after_bootstrap_commit" ] && grep -q "NEW_PLIST" "$plist"; then
+              touch "\(phaseMarker)"
+              sleep 0.25
+            fi
+            exit 0
+            ;;
+        esac
+        exit 0
+        """)
+
+        func runInterruptedInstall(mode: String, sig: Int32, secondSigDuringRb: Int32? = nil) -> (Int32, String) {
+            try? fm.removeItem(atPath: phaseMarker)
+            try? fm.removeItem(atPath: rbMarker)
+            try? fm.removeItem(atPath: bootstrapLog)
+            try! mode.write(toFile: trapModeFile, atomically: true, encoding: .utf8)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", sGood]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(critMockBin):/usr/bin:/bin:/usr/sbin:/sbin"
+            proc.environment = env
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            proc.standardOutput = Pipe()
+            try! proc.run()
+
+            let dl = Date().addingTimeInterval(3.0)
+            while !fm.fileExists(atPath: phaseMarker) && Date() < dl { usleep(10_000) }
+            check(fm.fileExists(atPath: phaseMarker), "reached deterministic critical marker for \(mode)")
+            kill(proc.processIdentifier, sig)
+
+            if let sig2 = secondSigDuringRb {
+                let dl2 = Date().addingTimeInterval(3.0)
+                while !fm.fileExists(atPath: rbMarker) && Date() < dl2 { usleep(10_000) }
+                check(fm.fileExists(atPath: rbMarker), "reached rollback marker for \(mode)")
+                kill(proc.processIdentifier, sig2)
+            }
+
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let errStr = String(data: errData, encoding: .utf8) ?? ""
+            return (proc.terminationStatus, errStr)
+        }
+
+        // Case 7e: After stop, BEFORE 1st mv — both SIGTERM & SIGINT must roll back cleanly & allow retry
+        for (sigName, sigNum, expRc) in [("SIGTERM", SIGTERM, Int32(143)), ("SIGINT", SIGINT, Int32(130))] {
+            try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+            let (rc, err) = runInterruptedInstall(mode: "before_first_mv", sig: sigNum)
+            check(rc == expRc, "Case 7e(\(sigName)) expected rc=\(expRc), got \(rc), err=\(err)")
+            check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 7e(\(sigName)) old bin intact")
+            check((try? String(contentsOfFile: dstPlist)) == oldPlistContent, "Case 7e(\(sigName)) old plist intact")
+            check((try? String(contentsOfFile: stateFile)) == oldPlistContent, "Case 7e(\(sigName)) old service restarted")
+            check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak"), "Case 7e(\(sigName)) backups cleaned")
+            check(!fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: dstPlist + ".new"), "Case 7e(\(sigName)) staged cleaned")
+            check(!fm.fileExists(atPath: maintLock), "Case 7e(\(sigName)) maintLock released")
+            check(err.contains("被中断") && err.contains("已自动回滚并恢复旧版服务"), "Case 7e(\(sigName)) clear msg: \(err)")
+        }
+
+        // Case 7f: After 1st mv (ONLY dstBin replaced with NEW_BIN, plist still OLD) — both SIGTERM & SIGINT roll back
+        for (sigName, sigNum, expRc) in [("SIGTERM", SIGTERM, Int32(143)), ("SIGINT", SIGINT, Int32(130))] {
+            try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+            try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+            let (rc, err) = runInterruptedInstall(mode: "after_first_mv", sig: sigNum)
+            check(rc == expRc, "Case 7f(\(sigName)) expected rc=\(expRc), got \(rc), err=\(err)")
+            check((try? String(contentsOfFile: dstBin)) == "OLD_BIN", "Case 7f(\(sigName)) rolled back NEW_BIN -> OLD_BIN")
+            check((try? String(contentsOfFile: dstPlist)) == oldPlistContent, "Case 7f(\(sigName)) old plist intact")
+            check((try? String(contentsOfFile: stateFile)) == oldPlistContent, "Case 7f(\(sigName)) old service restarted")
+            check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: maintLock), "Case 7f(\(sigName)) cleaned")
+            check(err.contains("被中断") && err.contains("已自动回滚并恢复旧版服务"), "Case 7f(\(sigName)) clear msg: \(err)")
+        }
+        // Retry immediately after critical interruption must succeed cleanly!
+        let (rcRetry, errRetry) = runShellWithMockPath(sGood, mockBinDir: mockBin)
+        check(rcRetry == 0 && (try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+              (try? String(contentsOfFile: stateFile)) == newPlistContent,
+              "Case 7f post-interrupt retry succeeds (rc=\(rcRetry), err=\(errRetry))")
+
+        // Case 7g: Old files existed, but old service was NOT running before transaction -> restore files without starting service
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try? fm.removeItem(atPath: stateFile)
+        let (rc7g, err7g) = runInterruptedInstall(mode: "after_first_mv", sig: SIGTERM)
+        check(rc7g == 143, "Case 7g rc=143")
+        check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" && (try? String(contentsOfFile: dstPlist)) == oldPlistContent,
+              "Case 7g files restored")
+        check(!fm.fileExists(atPath: stateFile), "Case 7g MUST NOT start service that was not running initially")
+        check(err7g.contains("原服务未运行") && !fm.fileExists(atPath: maintLock), "Case 7g msg & lock: \(err7g)")
+
+        // Case 7h: Fresh install (no old files) interrupted after 1st mv -> cleans newly placed helper & lock
+        try? fm.removeItem(atPath: dstBin)
+        try? fm.removeItem(atPath: dstPlist)
+        try? fm.removeItem(atPath: stateFile)
+        let (rc7h, err7h) = runInterruptedInstall(mode: "after_first_mv", sig: SIGTERM)
+        check(rc7h == 143 && !fm.fileExists(atPath: dstBin) && !fm.fileExists(atPath: dstPlist) && !fm.fileExists(atPath: stateFile),
+              "Case 7h fresh install rollback cleaned all files (err=\(err7h))")
+        check(!fm.fileExists(atPath: maintLock) && err7h.contains("已清理未完成的安装文件"), "Case 7h lock & msg: \(err7h)")
+
+        // Case 7i: Commit boundary — SIGTERM during bootstrap AFTER bootstrap already committed NEW service -> MUST NOT roll back!
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        let (rc7i, err7i) = runInterruptedInstall(mode: "after_bootstrap_commit", sig: SIGTERM)
+        check(rc7i == 143, "Case 7i exits with signal rc=143")
+        check((try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+              (try? String(contentsOfFile: dstPlist)) == newPlistContent &&
+              (try? String(contentsOfFile: stateFile)) == newPlistContent,
+              "Case 7i commit boundary MUST preserve committed NEW service (err=\(err7i))")
+        let bLines7i = ((try? String(contentsOfFile: bootstrapLog)) ?? "").split(separator: "\n")
+        check(bLines7i.count == 1, "Case 7i MUST NOT bootstrap a second time (count=\(bLines7i.count))")
+        check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstPlist + ".bak") && !fm.fileExists(atPath: maintLock),
+              "Case 7i cleans .bak and lock after committed exit")
+
+        // Case 7j: Double signal (SIGTERM + SIGINT during rollback) -> idempotent single rollback
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        let (rc7j, err7j) = runInterruptedInstall(mode: "double_sig_rb", sig: SIGTERM, secondSigDuringRb: SIGINT)
+        check(rc7j == 143, "Case 7j rc=143")
+        check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" &&
+              (try? String(contentsOfFile: dstPlist)) == oldPlistContent &&
+              (try? String(contentsOfFile: stateFile)) == oldPlistContent,
+              "Case 7j double signal still completes single clean rollback (err=\(err7j))")
+        let bLines7j = ((try? String(contentsOfFile: bootstrapLog)) ?? "").split(separator: "\n")
+        check(bLines7j.count == 1, "Case 7j double signal must bootstrap old service exactly once (count=\(bLines7j.count))")
+        check(!fm.fileExists(atPath: maintLock), "Case 7j maintLock released")
+
+        // Case 7k: Partial rollback failure during critical SIGTERM -> preserves last recoverable .bak, NO hybrid bootstrap
+        try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+        try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+        try! "1".write(toFile: failRbBinFlag, atomically: true, encoding: .utf8)
+        let (rc7k, err7k) = runInterruptedInstall(mode: "after_first_mv", sig: SIGTERM)
+        try? fm.removeItem(atPath: failRbBinFlag)
+        check(rc7k == 143 && !fm.fileExists(atPath: stateFile), "Case 7k must not bootstrap hybrid service")
+        check(fm.fileExists(atPath: dstBin + ".bak") && (try? String(contentsOfFile: dstBin + ".bak")) == "OLD_BIN",
+              "Case 7k MUST preserve last recoverable .bak backup on partial rollback failure")
+        check(!fm.fileExists(atPath: maintLock) && err7k.contains("未能完整还原"), "Case 7k lock released & honest error: \(err7k)")
+    }
+
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
     try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
     try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
@@ -533,7 +741,8 @@ func testDaemonScriptsSyntaxAndLockInvariant() {
     check(!inst.contains("cnwow-patcher.pid"), "install must NEVER touch /var/run/cnwow-patcher.pid")
     check(!inst.contains("/tmp/fake.plist"), "install must not stage plist in /tmp")
     check(!uninst.contains("/tmp/cnwow-patcher"), "zero legacy /tmp references in uninstall")
-    check(inst.contains("trap 'exit 143' TERM;"), "install traps TERM to exit immediately (#02)")
+    check(inst.contains("trap 'on_signal 143' TERM;"), "install traps TERM via critical-aware handler")
+    check(inst.contains("trap 'on_signal 130' INT;"), "install traps INT via critical-aware handler")
     check(uninst.contains("trap 'exit 143' TERM;"), "uninstall traps TERM to exit immediately (#02)")
     check(inst.contains("pkill -9 -u 0 -x com.cnwow.patcher.helper"), "install stop snippet has SIGKILL fallback for legacy helpers")
     let plistXML = DaemonManager.makeLaunchDaemonPlistXML()
