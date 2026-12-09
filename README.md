@@ -12,9 +12,10 @@
 | 客户端 | 已实测版本 | 目录 | 产品 ID | 支持功能 |
 |---|---|---|---|---|
 | 正式服 | `12.1.7.71319` | `_retail_` | `wow` | 反和谐 + 12.0 载入界面修复 |
-| 无限服（魔兽 Forever） | `1.60.1.71309` | `_forever_` | `wowf` | 反和谐 |
+| 无限服（魔兽 Forever） | `1.60.1.71309` / `1.60.1.71346` | `_forever_` | `wowf` | 反和谐 |
 
-* **战网启动自动区分版本，暂不支持 / 自动跳过（4 个怀旧系客户端及外服）**：经典旧世（`_classic_era_`）、周年服（`_anniversary_`）、时光服（`_classic_titan_`）、熊猫人怀旧（`_classic_`）——后台服务仅处理国服正式服与无限服，游玩怀旧系/外服客户端时自动安全跳过、绝不附加进程。暂不适配怀旧服主要是因为暴雪怀旧系客户端在 macOS 端本身存在兼容性问题，容易引发战网反复扫描更新、循环下载 `Data` 等异常，故保守跳过、不介入怀旧系进程（本项目采用 MIT 协议，欢迎有兴趣的开发者基于源码自行维护怀旧服分支）。
+* ⭐ **游戏小版本更新后（首次启动不会生效属正常）**：魔兽推送小版本更新后，**首次启动游戏不会触发反和谐**（反和谐需在启动最初 1 秒内介入，而新版本首次启动需等待代码段解密以自动校准新偏移）；后台会自动完成偏移校准并写入缓存，待校准完成后退出并**重新启动一次游戏**即可正常生效（若遇暴雪大版本底层改动导致自动校准失败，需等待本工具适配更新）。
+* **战网启动自动区分版本，暂不支持 / 自动跳过（怀旧系客户端及外服）**：后台服务仅处理国服正式服与无限服，游玩怀旧系或外服客户端时自动安全跳过、绝不附加进程。暂不适配怀旧服主要是因为暴雪怀旧系客户端在 macOS 端本身存在兼容性问题，容易引发战网反复扫描更新、循环下载 `Data` 等异常（本项目采用 MIT 协议，欢迎有兴趣的开发者基于源码自行维护怀旧服分支）。
 * **硬件与系统要求**：仅支持 **Apple Silicon（M 芯片）Mac** 且 **macOS 14.0 及以上**，不支持 Intel Mac。
   * *不确定自己的芯片？* 点击屏幕左上角苹果菜单 ` → 关于本机`，看到芯片为 `Apple M1 / M2 / M3 / M4 / M5…` 即可使用；若显示 `Intel` 则不支持。
 
@@ -251,7 +252,7 @@
 2. 点击中间蓝色按钮 **「打开战网」**（或自行切回暴雪战网客户端），从战网正常点击 **「进入游戏」** 即可。
    * **注意**：如果你在安装后台服务之前就已经开着魔兽，退出并重新从战网启动一次游戏即可生效。
    * **外接硬盘用户**：若启动游戏后反和谐客户端主界面亮橙灯提示被系统拦截，请按本页上方红色警示框里的步骤开启「完全磁盘访问权限」后再重启一次游戏。
-   * **游戏小版本更新后**：正常启动一次游戏，后台会自动校准新版本偏移并写入缓存，待提示校准完成后重启一次游戏即可恢复。
+   * **游戏小版本更新后**：如本页上方 ⭐ 说明，更新后首次启动仅自动校准偏移并缓存，退出重启一次游戏即可恢复生效。
 3. 生效判断：游戏启动后，中间状态栏亮**绿灯**显示 **「已生效」**（正式服还会显示 `载入界面 → 12.0`）即表示反和谐已验证生效；如对过程有疑问，可随时点击右下角 **「日志」** 查看最近 50 条详细记录（支持 `Cmd+A` / `Cmd+C` 一键复制）。
    * *正式服亡灵角色提示*：若日志已显示生效但旧亡灵角色仍未露骨，前往主城理发店将「皮肤类型」切换为 **「露骨」** 即可。
 
@@ -293,31 +294,31 @@ ditto "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 ```text
 CN_WoW_Uncensor_Patch_macOS/
 ├── core/
-│   ├── mach_patcher.h        # Mach VM 核心引擎公共接口
-│   └── mach_patcher.c        # 进程发现、Mach-O 解析（含纯内存兜底）、ARM64 自动校准、共享内存直写/CVar 写前校验与 20s 续护、三层 NEON 载入界面扫描
+│   ├── mach_patcher.h          # Mach VM 核心引擎公共接口
+│   └── mach_patcher.c          # 进程发现、Mach-O 解析（含纯内存兜底）、ARM64 自动校准、共享内存直写/CVar 写前校验与 20s 续护、三层 NEON 载入界面扫描
 ├── helper/
-│   ├── instance_lock.h/.c    # root 单实例内核 flock + sysctl 启动时间 + proc_pidpath 四重校验锁
-│   └── cnwow_helper.c        # root 常驻后台守护进程（/var/run IPC 帧缓冲、环形日志与原子偏移缓存）
+│   ├── instance_lock.h/.c      # root 单实例内核 flock + sysctl 启动时间 + proc_pidpath 四重校验锁
+│   └── cnwow_helper.c          # root 常驻后台守护进程（/var/run IPC 帧缓冲、环形日志与原子偏移缓存）
 ├── cli/
-│   └── cnwow_probe.c         # 命令行诊断、校准与验证探针（status / calibrate / dump / refdump / pin）
+│   └── cnwow_probe.c           # 命令行诊断、校准与验证探针（status / calibrate / dump / refdump / pin）
 ├── app/
-│   ├── StatusFormatter.swift # 纯值类型状态机（ConnectionPhase、单/双开状态与权限受限文案）
-│   ├── HelperClient.swift    # /var/run Socket 客户端（getpeereid root 校验、行帧重组与 READY/STATE 解析）
+│   ├── StatusFormatter.swift   # 纯值类型状态机（ConnectionPhase、单/双开与 5 态载入界面状态、权限受限文案）
+│   ├── HelperClient.swift      # /var/run Socket 客户端（getpeereid root 校验、64 KB 帧缓冲上限与 READY/STATE 解析）
 │   ├── BattleNetLauncher.swift # 暴雪战网（Battle.net.app）智能发现与单实例前台唤醒
-│   ├── DaemonManager.swift   # LaunchDaemon 事务式安装/升级/卸载与自动回滚、SHA-256 摘要校验与原子互斥锁
-│   └── main.swift            # 原生 Swift / AppKit 暗色控制面板、外置盘权限一键跳转与菜单栏托盘
+│   ├── DaemonManager.swift     # LaunchDaemon 事务式安装/升级/卸载与自动回滚、SHA-256 摘要校验与原子互斥锁
+│   └── main.swift              # 原生 Swift / AppKit 暗色控制面板、原生主菜单栏与快捷键、外置盘权限一键跳转与菜单栏托盘
 ├── tests/
-│   ├── test_core.c           # Core 引擎、Config.wtf 严谨解析与 EPERM 区分、纯内存 Mach-O、三层 NEON 扫堆、CVar 写前校验与 ARM64 Ctor 回归测试
-│   ├── test_retail_wfail.c   # 正式服载入界面写入失败、自匹配拦截与合法边界测试
-│   ├── test_helper.c         # 单实例锁、Fail-Closed 区服/权限/版本白名单、近 t2 突发状态机、Socket 突发帧与原子缓存测试
-│   ├── test_swift.swift      # Swift 状态机、协议兼容、BattleNetLauncher 优先级与真实脚本事务升级/回滚单测
-│   └── run_tests.sh          # 一键自动化测试脚本（Release + ASan/UBSan + TSan + Swift + Shell）
+│   ├── test_core.c             # Core 引擎、Config.wtf 严谨解析与 EPERM 区分、纯内存 Mach-O、三层 NEON 扫堆、CVar 写前校验与 ARM64 Ctor 回归测试
+│   ├── test_retail_wfail.c     # 正式服载入界面写入失败、自匹配拦截与合法边界测试
+│   ├── test_helper.c           # 单实例锁、Fail-Closed 区服/权限/版本白名单、近 t2 突发状态机、Socket 突发帧与原子缓存测试
+│   ├── test_swift.swift        # Swift 状态机、协议兼容、BattleNetLauncher 优先级与真实脚本事务升级/回滚单测
+│   └── run_tests.sh            # 一键自动化测试脚本（Release + ASan/UBSan + TSan + Swift + Shell）
 ├── scripts/
-│   ├── build_app.sh          # 编译、helper 内嵌 Info.plist 与预签/SHA-256 嵌入、图标打包与 5 处版本号/minos=14.0 门禁校验
-│   └── make_icon.swift       # 原生 CoreGraphics 图标生成器
+│   ├── build_app.sh            # 编译、helper 内嵌 Info.plist 与预签/SHA-256 嵌入、图标打包与 5 处版本号/minos=14.0 门禁校验
+│   └── make_icon.swift         # 原生 CoreGraphics 图标生成器
 ├── .github/workflows/
-│   ├── ci.yml                # push / PR 自动执行 make test + make app (macos-15 + macos-26)
-│   └── release.yml           # tag 自动跑测试、编译打包并发布 Release (macos-15)
+│   ├── ci.yml                  # 代码变更 push / PR 自动执行 make test + make app (macos-15 + macos-26)
+│   └── release.yml             # tag 自动跑测试、版本号一致校验、编译打包并发布 Release (macos-15)
 ├── Makefile
 ├── LICENSE
 └── README.md
