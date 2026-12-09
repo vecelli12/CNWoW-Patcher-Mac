@@ -2984,6 +2984,7 @@ func testHelperClientSecurityAndEofFraming() {
             var logs: [String] = []
             var disconnectedRenders = 0
             var bnetOpenCount = 0
+            var readyCallbackCount = 0
 
             let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
             let trayMenu = NSMenu()
@@ -3037,6 +3038,7 @@ func testHelperClientSecurityAndEofFraming() {
                         if readyPlan.shouldOpenBattleNet {
                             self.bnetOpenCount += 1
                         }
+                        self.readyCallbackCount += 1
                     }
                     self.applyDaemonControls(self.daemonSession.controlsState(installed: self.isDaemonInstalled()))
                 }
@@ -3231,17 +3233,21 @@ func testHelperClientSecurityAndEofFraming() {
             let planBnet1 = hostBnet1.daemonSession.applyInstallCompletion(ok: true, stderr: "")
             check(planBnet1.shouldVerifyHandshake && hostBnet1.daemonSession.pendingOpenBattleNet,
                   "R6 #8-1 post-deploy verify armed")
+            hostBnet1.client.disconnect()
+            hostBnet1.daemonSession.latestState = HelperState()
+            let readyBeforeNew1 = hostBnet1.readyCallbackCount
             check(hostBnet1.client.connect(path: toSock, requireRootPeer: false), "R6 #8-1 post-deploy connect")
             let pNew1 = accept(tsrv, nil, nil)
             check(pNew1 >= 0, "R6 #8-1 accept new peer")
             let newMsg231 = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
             _ = newMsg231.withCString { Darwin.send(pNew1, $0, strlen($0), 0) }
             let dlNew1 = Date().addingTimeInterval(1.0)
-            while !hostBnet1.client.isConnected && Date() < dlNew1 {
+            while hostBnet1.readyCallbackCount <= readyBeforeNew1 && Date() < dlNew1 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet1.bnetOpenCount == 1 && !hostBnet1.daemonSession.pendingOpenBattleNet,
-                  "R6 #8-1 Battle.net opened exactly once on post-deploy READY (count=\(hostBnet1.bnetOpenCount))")
+            check(hostBnet1.readyCallbackCount == readyBeforeNew1 + 1 &&
+                  hostBnet1.bnetOpenCount == 1 && !hostBnet1.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-1 Battle.net opened exactly once on post-deploy READY main callback (count=\(hostBnet1.bnetOpenCount))")
             close(pNew1)
             hostBnet1.client.disconnect()
 
@@ -3254,31 +3260,31 @@ func testHelperClientSecurityAndEofFraming() {
 
             _ = newMsg231.withCString { Darwin.send(pOld2, $0, strlen($0), 0) }
             let dlOld2 = Date().addingTimeInterval(1.0)
-            while !hostBnet2.client.isConnected && Date() < dlOld2 {
+            while hostBnet2.readyCallbackCount < 1 && Date() < dlOld2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet2.bnetOpenCount == 0 && hostBnet2.daemonSession.pendingOpenBattleNet,
+            check(hostBnet2.readyCallbackCount == 1 && hostBnet2.bnetOpenCount == 0 && hostBnet2.daemonSession.pendingOpenBattleNet,
                   "R6 #8-2 pre-completion same-version READY MUST NOT prematurely open Battle.net!")
 
-            // Install finishes: close pre-completion socket (mirroring AppDelegate.installOrUpdateDaemon), connect post-deploy
+            // Install finishes: unconditionally disconnect & advance generation (mirroring AppDelegate.installOrUpdateDaemon)
             let planBnet2 = hostBnet2.daemonSession.applyInstallCompletion(ok: true, stderr: "")
             check(planBnet2.shouldVerifyHandshake, "R6 #8-2 verify handshake scheduled")
-            if hostBnet2.client.isSocketOpen {
-                hostBnet2.client.disconnect()
-                hostBnet2.daemonSession.latestState = HelperState()
-            }
+            hostBnet2.client.disconnect()
+            hostBnet2.daemonSession.latestState = HelperState()
             close(pOld2)
 
+            let readyBeforeNew2 = hostBnet2.readyCallbackCount
             check(hostBnet2.client.connect(path: toSock, requireRootPeer: false), "R6 #8-2 post-deploy connect")
             let pNew2 = accept(tsrv, nil, nil)
             check(pNew2 >= 0, "R6 #8-2 accept post-deploy peer")
             _ = newMsg231.withCString { Darwin.send(pNew2, $0, strlen($0), 0) }
             let dlNew2 = Date().addingTimeInterval(1.0)
-            while !hostBnet2.client.isConnected && Date() < dlNew2 {
+            while hostBnet2.readyCallbackCount <= readyBeforeNew2 && Date() < dlNew2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet2.bnetOpenCount == 1 && !hostBnet2.daemonSession.pendingOpenBattleNet,
-                  "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY (count=\(hostBnet2.bnetOpenCount))")
+            check(hostBnet2.readyCallbackCount == readyBeforeNew2 + 1 &&
+                  hostBnet2.bnetOpenCount == 1 && !hostBnet2.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY main callback (count=\(hostBnet2.bnetOpenCount))")
 
             // Any subsequent READY on later reconnect MUST NOT re-open Battle.net
             var stAgain = HelperState(); stAgain.phase = .ready; stAgain.daemonMode = true; stAgain.helperVersion = kExpectedHelperVer; stAgain.sipOK = true
@@ -3287,6 +3293,89 @@ func testHelperClientSecurityAndEofFraming() {
                   "R6 #8-2 subsequent READY does not re-open Battle.net")
             close(pNew2)
             hostBnet2.client.disconnect()
+
+            // Live socket queue-barrier Cases 3 & 4 (R6 P2 #3 & P3 #14):
+            // EOF closes fd on background IPC queue BEFORE main queue delivers the old socket's queued READY.
+            // Unconditional client.disconnect() on entering post-deploy verify MUST invalidate both same-version
+            // (2.3.1) and outdated (2.3.0) queued READY callbacks so ONLY the post-deploy connection opens Battle.net once!
+            do {
+                // Barrier negative control: prove that spinning with usleep (without pumping RunLoop.main) genuinely
+                // leaves the old READY queued on DispatchQueue.main AFTER !client.isSocketOpen!
+                let probeClient = HelperClient()
+                var probeReady = 0
+                probeClient.onState = { st in
+                    if st.phase == .ready { probeReady += 1 }
+                }
+                check(probeClient.connect(path: toSock, requireRootPeer: false), "R6 #3 barrier-probe connect")
+                let pProbe = accept(tsrv, nil, nil)
+                check(pProbe >= 0, "R6 #3 barrier-probe accept")
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                _ = newMsg231.withCString { Darwin.send(pProbe, $0, strlen($0), 0) }
+                close(pProbe)
+                let dlProbe = Date().addingTimeInterval(1.0)
+                while probeClient.isSocketOpen && Date() < dlProbe { usleep(1_000) }
+                check(!probeClient.isSocketOpen && probeReady == 0,
+                      "R6 #3 barrier-probe confirmed EOF closed fd while READY is still queued on main queue")
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                check(probeReady == 1, "R6 #3 barrier-probe confirmed queued READY executes if generation is not invalidated")
+                probeClient.disconnect()
+            }
+
+            for (caseLabel, staleReadyLine) in [
+                ("same-ver-2.3.1", newMsg231),
+                ("outdated-2.3.0", oldMsg230),
+            ] {
+                let hostRace = TestDaemonMaintenanceAppHost()
+                check(hostRace.client.connect(path: toSock, requireRootPeer: false), "R6 #3(\(caseLabel)) old connect")
+                let pOldRace = accept(tsrv, nil, nil)
+                check(pOldRace >= 0, "R6 #3(\(caseLabel)) accept old peer")
+                let dlHs = Date().addingTimeInterval(1.0)
+                while hostRace.daemonSession.latestState.phase != .handshaking && Date() < dlHs {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                }
+                check(hostRace.daemonSession.beginInstall(openBattleNetOnReady: true), "R6 #3(\(caseLabel)) beginInstall")
+
+                // Old peer emits READY and immediately sends EOF; hold main queue via usleep until IPC queue closes fd!
+                _ = staleReadyLine.withCString { Darwin.send(pOldRace, $0, strlen($0), 0) }
+                close(pOldRace)
+                let dlEof = Date().addingTimeInterval(1.0)
+                while hostRace.isHelperSocketOpen && Date() < dlEof {
+                    usleep(1_000)
+                }
+                check(!hostRace.isHelperSocketOpen && hostRace.readyCallbackCount == 0,
+                      "R6 #3(\(caseLabel)) barrier: fd closed by EOF while old READY is still queued on main")
+
+                // Install completes while !isHelperSocketOpen -> unconditional disconnect() MUST invalidate queued old READY!
+                let planRace = hostRace.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+                check(planRace.shouldVerifyHandshake, "R6 #3(\(caseLabel)) armed post-deploy verify")
+                hostRace.client.disconnect()
+                hostRace.daemonSession.latestState = HelperState()
+
+                // Flush all queued main-queue callbacks from the old connection
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                check(hostRace.readyCallbackCount == 0 &&
+                      hostRace.daemonSession.pendingDaemonVerify &&
+                      hostRace.bnetOpenCount == 0 &&
+                      hostRace.daemonSession.pendingOpenBattleNet,
+                      "R6 #3(\(caseLabel)) queued old READY after EOF MUST NOT complete verify or consume Battle.net!")
+
+                // Only the fresh post-deploy connection completes verification and opens Battle.net once
+                check(hostRace.client.connect(path: toSock, requireRootPeer: false), "R6 #3(\(caseLabel)) post-deploy connect")
+                let pNewRace = accept(tsrv, nil, nil)
+                check(pNewRace >= 0, "R6 #3(\(caseLabel)) accept post-deploy peer")
+                _ = newMsg231.withCString { Darwin.send(pNewRace, $0, strlen($0), 0) }
+                let dlNewRace = Date().addingTimeInterval(1.0)
+                while hostRace.readyCallbackCount < 1 && Date() < dlNewRace {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                }
+                check(hostRace.readyCallbackCount == 1 &&
+                      !hostRace.daemonSession.pendingDaemonVerify &&
+                      hostRace.bnetOpenCount == 1 &&
+                      !hostRace.daemonSession.pendingOpenBattleNet,
+                      "R6 #3(\(caseLabel)) fresh post-deploy READY verified & opened Battle.net once (count=\(hostRace.bnetOpenCount))")
+                close(pNewRace)
+                hostRace.client.disconnect()
+            }
         }
 
         // --- Branch E (R6 P3 #9): Real AppKit NSMenu automatic validation (menu.update()) across busy, disconnected & recovered states ---

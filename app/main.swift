@@ -712,10 +712,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
             if plan.shouldVerifyHandshake {
-                if self.client.isSocketOpen {
-                    self.client.disconnect()
-                    self.daemonSession.latestState = HelperState()
-                }
+                // Always disconnect & advance HelperClient generation even if EOF already closed fd,
+                // invalidating any stale main-queue READY/STATE/disconnect callbacks from the old socket.
+                self.client.disconnect()
+                self.daemonSession.latestState = HelperState()
             } else if case .incompleteRecovery = plan.outcome {
                 self.client.disconnect()
             }
