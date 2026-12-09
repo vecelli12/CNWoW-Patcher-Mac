@@ -147,6 +147,7 @@ struct DaemonLifecycleSession {
             )
         case .incompleteRecovery(let msg):
             pendingOpenBattleNet = false
+            latestState = HelperState()
             let detail = msg.isEmpty ? "请点击「重装后台服务」或卸载后重装" : msg
             return DaemonInstallCompletionPlan(
                 outcome: outcome,
@@ -430,6 +431,7 @@ enum DaemonManager {
         }
         if trimmed.contains("未能完整还原")
             || trimmed.contains("未能自动拉起旧服务")
+            || trimmed.contains("未能自动恢复")
             || trimmed.contains("未能清理") {
             return .incompleteRecovery(message: trimmed)
         }
@@ -579,7 +581,6 @@ enum DaemonManager {
         label: String = kLaunchDaemonLabel,
         maintLock: String = kMaintLockDir
     ) -> String {
-        let stop         = makeStopHelpersSnippet(label: label)
         let qSrcBin      = shellSingleQuote(srcBin)
         let qSha         = shellSingleQuote(expectedSHA256)
         let qPlistB64    = shellSingleQuote(Data(plistXML.utf8).base64EncodedString())
@@ -683,7 +684,11 @@ enum DaemonManager {
             if [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
                 if [ -f "$cur_bak_bin" ] && [ -f "$cur_bak_plist" ] && mv -f "$cur_bak_bin" \(qDstBin) 2>/dev/null && mv -f "$cur_bak_plist" \(qPlist) 2>/dev/null; then \
                     if [ "$had_old_svc" -eq 1 ]; then \
-                        if launchctl print \(qLabel) >/dev/null 2>&1 || launchctl bootstrap system \(qPlist) >/dev/null 2>&1; then \
+                        if launchctl print \(qLabel) >/dev/null 2>&1; then \
+                            echo "${rb_prefix}已自动回滚并恢复旧版服务" >&2; \
+                        elif pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then \
+                            echo "${rb_prefix}已还原旧版文件，但旧后台进程仍在退出中故未能自动恢复服务注册，请点击「重装后台服务」或卸载后重装" >&2; \
+                        elif launchctl bootstrap system \(qPlist) >/dev/null 2>&1 && launchctl print \(qLabel) >/dev/null 2>&1; then \
                             echo "${rb_prefix}已自动回滚并恢复旧版服务" >&2; \
                         else \
                             echo "${rb_prefix}已还原旧版文件但未能自动拉起旧服务" >&2; \
@@ -795,10 +800,63 @@ enum DaemonManager {
             fi; \
             had_old_plist=1; \
         fi; \
+        try_stop_helpers() { \
+            launchctl bootout \(qLabel) 2>/dev/null || true; \
+            i=0; \
+            while [ $i -lt 30 ]; do \
+                if ! launchctl print \(qLabel) >/dev/null 2>&1 \
+                    && ! pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+                    && ! pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then return 0; fi; \
+                if [ $i -eq 4 ]; then \
+                    launchctl bootout \(qLabel) 2>/dev/null || true; \
+                    pkill -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
+                    pkill -u 0 -x cnwow-helper 2>/dev/null || true; \
+                elif [ $i -eq 12 ]; then \
+                    launchctl bootout \(qLabel) 2>/dev/null || true; \
+                    pkill -9 -u 0 -x com.cnwow.patcher.helper 2>/dev/null || true; \
+                    pkill -9 -u 0 -x cnwow-helper 2>/dev/null || true; \
+                fi; \
+                sleep 0.1; \
+                i=$((i + 1)); \
+            done; \
+            if launchctl print \(qLabel) >/dev/null 2>&1 \
+                || pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+                || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then \
+                return 1; \
+            fi; \
+            return 0; \
+        }; \
         if launchctl print \(qLabel) >/dev/null 2>&1; then had_old_svc=1; fi; \
         in_critical=1; \
-        if ! (\(stop)); then \
+        if ! try_stop_helpers; then \
+            svc_still_reg=0; \
+            proc_still_alive=0; \
+            if launchctl print \(qLabel) >/dev/null 2>&1; then svc_still_reg=1; fi; \
+            if pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+                || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then proc_still_alive=1; fi; \
+            if [ "$had_old_svc" -eq 1 ] && [ "$svc_still_reg" -eq 0 ] && [ "$proc_still_alive" -eq 1 ]; then \
+                sleep 0.2; \
+                proc_still_alive=0; \
+                if pgrep -u 0 -x com.cnwow.patcher.helper >/dev/null 2>&1 \
+                    || pgrep -u 0 -x cnwow-helper >/dev/null 2>&1; then proc_still_alive=1; fi; \
+            fi; \
             in_critical=0; \
+            if [ "$had_old_svc" -eq 1 ] && [ "$svc_still_reg" -eq 0 ]; then \
+                if [ "$proc_still_alive" -eq 0 ] && [ "$had_old_bin" -eq 1 ] && [ "$had_old_plist" -eq 1 ]; then \
+                    if launchctl bootstrap system \(qPlist) >/dev/null 2>&1 \
+                        && launchctl print \(qLabel) >/dev/null 2>&1; then \
+                        echo "旧后台服务停止超时，已自动回滚并恢复旧版服务" >&2; \
+                    else \
+                        echo "旧后台服务停止超时，且原服务注册已注销后未能自动恢复，请点击「重装后台服务」或卸载后重装" >&2; \
+                    fi; \
+                else \
+                    echo "旧后台服务进程未能停止，且原服务注册已注销而未能自动恢复，请待旧进程退出后点击「重装后台服务」或卸载后重装" >&2; \
+                fi; \
+            elif [ "$svc_still_reg" -eq 1 ]; then \
+                echo "旧后台服务未能停止，已中止操作（原服务注册未丢失）" >&2; \
+            else \
+                echo "旧后台服务进程未能停止，已中止操作" >&2; \
+            fi; \
             exit 1; \
         fi; \
         if ! mv -f \(qStagedBin) \(qDstBin); then \

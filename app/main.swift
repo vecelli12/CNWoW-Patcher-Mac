@@ -701,6 +701,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Daem
         DaemonManager.runAdminScript(cmd) { [weak self] ok, err in
             guard let self = self else { return }
             let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
+            if case .incompleteRecovery = plan.outcome {
+                self.client.disconnect()
+            }
             for msg in plan.logs { self.appendLog(msg) }
             self.updateDaemonButtonTitle()
             self.refreshLocalIndicators()

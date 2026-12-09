@@ -1588,6 +1588,205 @@ func testTransactionalUpgradeAndRollback() {
             }
             try? fm.removeItem(atPath: aRmMode)
         }
+
+        // Case 7t (R6 P2 #3): Stop-timeout matrix independently controlling launchd registration state & live process state
+        // across /bin/sh & /bin/bash --posix:
+        //   7t-1: had_old_svc=1, bootout unregistered (svc_still_reg=0), process still alive (proc_still_alive=1)
+        //         -> safe condition NOT met, does NOT bootstrap over live process, reports .incompleteRecovery,
+        //            exposes actionable "重装后台服务" & "卸载后台服务", and recovers cleanly once process exits!
+        //   7t-2: had_old_svc=1, bootout unregistered (svc_still_reg=0), process cleared at boundary (proc_still_alive=0), re-bootstrap OK
+        //         -> restores original launchd registration & reports .rolledBack (shouldReconnectOnly=true)!
+        //   7t-3: had_old_svc=1, svc_still_reg=0, proc_still_alive=0, re-bootstrap FAILS -> reports .incompleteRecovery!
+        //   7t-4: had_old_svc=1, bootout did NOT unregister (svc_still_reg=1) -> 0 bootstrap calls, reports .failedBeforeCommit!
+        //   7t-5: had_old_svc=0, proc_still_alive=1 -> 0 bootstrap calls, reports .failedBeforeCommit!
+        do {
+            let stopMockBin = root + "/stop_matrix_mockbin"
+            try? fm.removeItem(atPath: stopMockBin)
+            try! fm.copyItem(atPath: mockBin, toPath: stopMockBin)
+            let stopRegMode = root + "/stop_reg_mode"
+            let stopProcMode = root + "/stop_proc_mode"
+            let stopPgrepCount = root + "/stop_pgrep_count"
+            let stopBootstrapLog = root + "/stop_bootstrap.log"
+            let stopFailRebootstrap = root + "/stop_fail_rebootstrap"
+
+            try! "#!/bin/sh\nexit 0\n".write(toFile: stopMockBin + "/sleep", atomically: true, encoding: .utf8)
+            chmod(stopMockBin + "/sleep", 0o755)
+
+            try! """
+            #!/bin/sh
+            pmode="dead"
+            [ -f "\(stopProcMode)" ] && pmode="$(cat "\(stopProcMode)")"
+            case "$pmode" in
+              alive_forever)
+                for a in "$@"; do
+                  if [ "$a" = "com.cnwow.patcher.helper" ]; then exit 0; fi
+                done
+                exit 1
+                ;;
+              clears_at_grace)
+                for a in "$@"; do
+                  if [ "$a" = "com.cnwow.patcher.helper" ]; then
+                    n=0
+                    [ -f "\(stopPgrepCount)" ] && n="$(cat "\(stopPgrepCount)")"
+                    n=$((n + 1))
+                    printf '%s\\n' "$n" > "\(stopPgrepCount)"
+                    if [ "$n" -le 32 ]; then exit 0; fi
+                    exit 1
+                  fi
+                done
+                exit 1
+                ;;
+            esac
+            exit 1
+            """.write(toFile: stopMockBin + "/pgrep", atomically: true, encoding: .utf8)
+            chmod(stopMockBin + "/pgrep", 0o755)
+
+            try! """
+            #!/bin/sh
+            rmode="bootout_unregisters"
+            [ -f "\(stopRegMode)" ] && rmode="$(cat "\(stopRegMode)")"
+            case "$1" in
+              bootout)
+                if [ "$rmode" != "bootout_keeps_reg" ]; then
+                  rm -f "\(stateFile)"
+                fi
+                exit 0
+                ;;
+              print)
+                [ -f "\(stateFile)" ]
+                exit $?
+                ;;
+              bootstrap)
+                plist="$3"
+                echo "bootstrap:$plist" >> "\(stopBootstrapLog)"
+                if [ -f "\(stopFailRebootstrap)" ]; then exit 1; fi
+                cat "$plist" > "\(stateFile)"
+                exit 0
+                ;;
+            esac
+            exit 0
+            """.write(toFile: stopMockBin + "/launchctl", atomically: true, encoding: .utf8)
+            chmod(stopMockBin + "/launchctl", 0o755)
+
+            try! "NEW_BIN".write(toFile: srcBin, atomically: true, encoding: .utf8)
+
+            for sh in posixTestShells {
+                // 7t-1: svc unregistered + old process still alive -> .incompleteRecovery + actionable recovery
+                try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                try! "bootout_unregisters".write(toFile: stopRegMode, atomically: true, encoding: .utf8)
+                try! "alive_forever".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                try? fm.removeItem(atPath: stopBootstrapLog)
+                try? fm.removeItem(atPath: stopFailRebootstrap)
+
+                let (rc1, err1) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc1 == 1, "Case 7t-1(\(sh.name)) expected exit 1, got \(rc1)")
+                check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" && (try? String(contentsOfFile: dstPlist)) == oldPlistContent,
+                      "Case 7t-1(\(sh.name)) old files untouched")
+                check(!fm.fileExists(atPath: stateFile) && !fm.fileExists(atPath: stopBootstrapLog),
+                      "Case 7t-1(\(sh.name)) MUST NOT bootstrap while old helper process is still alive")
+                check(!fm.fileExists(atPath: dstBin + ".bak") && !fm.fileExists(atPath: dstBin + ".new") && !fm.fileExists(atPath: maintLock),
+                      "Case 7t-1(\(sh.name)) temp backups & lock cleaned")
+                check(err1.contains("原服务注册已注销") && err1.contains("未能自动恢复"),
+                      "Case 7t-1(\(sh.name)) explicit lost-registration incomplete recovery error: \(err1)")
+
+                var sess1 = DaemonLifecycleSession()
+                var prevReady = HelperState(); prevReady.phase = .ready; prevReady.daemonMode = true; prevReady.helperVersion = "2.3.0"
+                _ = sess1.applyReadyState(prevReady)
+                check(sess1.beginInstall(openBattleNetOnReady: true), "Case 7t-1(\(sh.name)) beginInstall")
+                let plan1 = sess1.applyInstallCompletion(ok: false, stderr: err1)
+                if case .incompleteRecovery = plan1.outcome { } else {
+                    check(false, "Case 7t-1(\(sh.name)) MUST classify as .incompleteRecovery, got \(plan1.outcome)")
+                }
+                check(!plan1.shouldVerifyHandshake && !plan1.shouldReconnectOnly && !sess1.pendingOpenBattleNet,
+                      "Case 7t-1(\(sh.name)) does not reconnect or verify after lost registration")
+                check(sess1.latestState.phase == .disconnected, "Case 7t-1(\(sh.name)) drops stale ready state")
+                let ctl1 = sess1.controlsState(installed: fm.fileExists(atPath: dstPlist))
+                check(ctl1.primaryAction == .reinstall && ctl1.buttonEnabled && ctl1.menuDaemonEnabled &&
+                      !ctl1.menuUninstallHidden && ctl1.menuUninstallEnabled,
+                      "Case 7t-1(\(sh.name)) exposes enabled Reinstall + Uninstall recovery paths: \(ctl1)")
+
+                // Once old process exits, clicking Reinstall from 7t-1's exact disk state recovers to NEW_BIN/NEW_PLIST!
+                try! "dead".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                let (rc1Rec, err1Rec) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc1Rec == 0 && (try? String(contentsOfFile: dstBin)) == "NEW_BIN" &&
+                      (try? String(contentsOfFile: stateFile)) == newPlistContent,
+                      "Case 7t-1(\(sh.name)) recovery reinstall after old process exits succeeds (rc=\(rc1Rec), err=\(err1Rec))")
+
+                // 7t-2: svc unregistered + process exits at grace boundary -> safe condition met -> restores OLD registration (.rolledBack)!
+                try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                try! "clears_at_grace".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                try? fm.removeItem(atPath: stopPgrepCount)
+                try? fm.removeItem(atPath: stopBootstrapLog)
+
+                let (rc2, err2) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc2 == 1, "Case 7t-2(\(sh.name)) expected exit 1, got \(rc2)")
+                check((try? String(contentsOfFile: dstBin)) == "OLD_BIN" && (try? String(contentsOfFile: dstPlist)) == oldPlistContent,
+                      "Case 7t-2(\(sh.name)) old files preserved")
+                check((try? String(contentsOfFile: stateFile)) == oldPlistContent,
+                      "Case 7t-2(\(sh.name)) safe condition met -> MUST restore original launchd registration!")
+                check(err2.contains("已自动回滚并恢复旧版服务") && !fm.fileExists(atPath: maintLock),
+                      "Case 7t-2(\(sh.name)) rolledBack message & lock cleaned: \(err2)")
+                var sess2 = DaemonLifecycleSession()
+                _ = sess2.beginInstall(openBattleNetOnReady: false)
+                let plan2 = sess2.applyInstallCompletion(ok: false, stderr: err2)
+                if case .rolledBack = plan2.outcome { } else {
+                    check(false, "Case 7t-2(\(sh.name)) MUST classify as .rolledBack, got \(plan2.outcome)")
+                }
+                check(plan2.shouldReconnectOnly, "Case 7t-2(\(sh.name)) reconnects to restored old service")
+
+                // 7t-3: svc unregistered + process cleared + re-bootstrap FAILS -> .incompleteRecovery!
+                try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                try? fm.removeItem(atPath: stopPgrepCount)
+                try? fm.removeItem(atPath: stopBootstrapLog)
+                try! "1".write(toFile: stopFailRebootstrap, atomically: true, encoding: .utf8)
+
+                let (rc3, err3) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                try? fm.removeItem(atPath: stopFailRebootstrap)
+                check(rc3 == 1 && !fm.fileExists(atPath: stateFile) && err3.contains("未能自动恢复"),
+                      "Case 7t-3(\(sh.name)) failed re-bootstrap reports incomplete recovery: \(err3)")
+                if case .incompleteRecovery = DaemonManager.classifyInstallResult(ok: false, stderr: err3) { } else {
+                    check(false, "Case 7t-3(\(sh.name)) MUST classify as .incompleteRecovery")
+                }
+
+                // 7t-4: bootout failed to unregister (svc_still_reg=1) -> registration NOT lost -> .failedBeforeCommit!
+                try! "OLD_BIN".write(toFile: dstBin, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: dstPlist, atomically: true, encoding: .utf8)
+                try! oldPlistContent.write(toFile: stateFile, atomically: true, encoding: .utf8)
+                try! "bootout_keeps_reg".write(toFile: stopRegMode, atomically: true, encoding: .utf8)
+                try! "alive_forever".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                try? fm.removeItem(atPath: stopBootstrapLog)
+
+                let (rc4, err4) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc4 == 1 && (try? String(contentsOfFile: stateFile)) == oldPlistContent && !fm.fileExists(atPath: stopBootstrapLog),
+                      "Case 7t-4(\(sh.name)) registration remained intact without calling bootstrap")
+                check(err4.contains("原服务注册未丢失"), "Case 7t-4(\(sh.name)) honest intact-registration error: \(err4)")
+                if case .failedBeforeCommit = DaemonManager.classifyInstallResult(ok: false, stderr: err4) { } else {
+                    check(false, "Case 7t-4(\(sh.name)) intact registration MUST classify as .failedBeforeCommit")
+                }
+
+                // 7t-5: had_old_svc=0 (unregistered before install) + stray alive process -> never registers, .failedBeforeCommit!
+                try? fm.removeItem(atPath: stateFile)
+                try! "bootout_unregisters".write(toFile: stopRegMode, atomically: true, encoding: .utf8)
+                try! "alive_forever".write(toFile: stopProcMode, atomically: true, encoding: .utf8)
+                try? fm.removeItem(atPath: stopBootstrapLog)
+
+                let (rc5s, err5s) = runShellWithMockPath(sGood, mockBinDir: stopMockBin, shellPath: sh.path, shellPrefixArgs: sh.args)
+                check(rc5s == 1 && !fm.fileExists(atPath: stateFile) && !fm.fileExists(atPath: stopBootstrapLog),
+                      "Case 7t-5(\(sh.name)) had_old_svc=0 MUST NOT register service")
+                if case .failedBeforeCommit = DaemonManager.classifyInstallResult(ok: false, stderr: err5s) { } else {
+                    check(false, "Case 7t-5(\(sh.name)) MUST classify as .failedBeforeCommit, got \(err5s)")
+                }
+            }
+            for f in [stopRegMode, stopProcMode, stopPgrepCount, stopBootstrapLog, stopFailRebootstrap] {
+                try? fm.removeItem(atPath: f)
+            }
+        }
     }
 
     // Case 8: Happy-path upgrade -> new binary & plist active, backups & lock cleaned, ZERO /tmp plist used
