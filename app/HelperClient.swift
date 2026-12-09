@@ -10,6 +10,8 @@ final class HelperClient {
 
     private var fd: Int32 = -1
     private var connectGen: UInt64 = 0
+    private let genLock = NSLock()
+    private var activeGen: UInt64 = 0
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "com.cnwow.patcher.ipc")
@@ -18,6 +20,22 @@ final class HelperClient {
     var onState: ((HelperState) -> Void)?
     var onLog: ((String, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
+
+    private func advanceGenerationLocked() -> UInt64 {
+        connectGen &+= 1
+        let g = connectGen
+        genLock.lock()
+        activeGen = g
+        genLock.unlock()
+        return g
+    }
+
+    private func isActiveGeneration(_ gen: UInt64) -> Bool {
+        genLock.lock()
+        let ok = (activeGen == gen)
+        genLock.unlock()
+        return ok
+    }
 
     var isSocketOpen: Bool {
         queue.sync { fd >= 0 }
@@ -81,15 +99,15 @@ final class HelperClient {
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(s, F_SETFL, O_NONBLOCK)
         fd = s
-        connectGen &+= 1
-        let expectedGen = connectGen
+        let expectedGen = advanceGenerationLocked()
         buffer.removeAll(keepingCapacity: true)
         state = HelperState()
         state.phase = .handshaking
 
         let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: queue)
         src.setEventHandler { [weak self] in
-            self?.handleReadable()
+            guard let self = self, self.connectGen == expectedGen else { return }
+            self.handleReadable()
         }
         src.setCancelHandler {
             close(s)
@@ -98,7 +116,10 @@ final class HelperClient {
         src.resume()
 
         let st = state
-        DispatchQueue.main.async { [weak self] in self?.onState?(st) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isActiveGeneration(expectedGen) else { return }
+            self.onState?(st)
+        }
 
         // Drop stalled peers that accept a connection but never complete READY handshake
         queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
@@ -148,7 +169,7 @@ final class HelperClient {
     }
 
     private func disconnectLocked() {
-        connectGen &+= 1
+        _ = advanceGenerationLocked()
         if let src = readSource {
             readSource = nil
             fd = -1
@@ -214,6 +235,8 @@ final class HelperClient {
     }
 
     private func handleDrop() {
+        guard readSource != nil || fd >= 0 else { return }
+        let gen = connectGen
         let src = readSource
         readSource = nil
         fd = -1
@@ -221,18 +244,26 @@ final class HelperClient {
         state.phase = .disconnected
         let st = state
         DispatchQueue.main.async { [weak self] in
-            self?.onState?(st)
-            self?.onDisconnect?()
+            guard let self = self, self.isActiveGeneration(gen) else { return }
+            self.onState?(st)
+            self.onDisconnect?()
         }
     }
 
     private func dispatchParsed(_ line: String) {
         guard let ev = HelperClient.parseProtocolLine(line, into: &state) else { return }
+        let gen = connectGen
         switch ev {
         case .state(let st):
-            DispatchQueue.main.async { [weak self] in self?.onState?(st) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isActiveGeneration(gen) else { return }
+                self.onState?(st)
+            }
         case .log(let msg, let isHist):
-            DispatchQueue.main.async { [weak self] in self?.onLog?(msg, isHist) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isActiveGeneration(gen) else { return }
+                self.onLog?(msg, isHist)
+            }
         }
     }
 

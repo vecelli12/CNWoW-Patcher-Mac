@@ -588,6 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lblStatus.toolTip = disp.text
             statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
             statusMenuInfoItem.title = disp.menuTitle
+            updateDaemonButtonTitle()
             return
         }
 
@@ -731,6 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.daemonVerifyGen &+= 1
                 self.appendLog("[系统] 已卸载后台服务与特权助手文件（已按设计保留锁文件与版本缓存）")
                 self.client.disconnect()
+                self.latestState = HelperState()
                 self.updateDaemonButtonTitle()
                 self.refreshLocalIndicators()
             } else {

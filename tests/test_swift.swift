@@ -1028,9 +1028,86 @@ func testHelperClientSecurityAndEofFraming() {
     }
     check(sawCapDrop, "HelperClient dropped runaway >64KB unterminated stream cleanly")
 
+    // 4. Stale async callbacks queued before disconnect() MUST NOT fire afterward
+    do {
+        let sentSem = DispatchSemaphore(value: 0)
+        serverQueue.async {
+            let cfd = accept(srv, nil, nil)
+            if cfd >= 0 {
+                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.3.0\tenabled=1\nLOG\tSTALE_LOG\n"
+                _ = msg.withCString { Darwin.send(cfd, $0, strlen($0), 0) }
+                usleep(30_000)
+                sentSem.signal()
+                usleep(60_000)
+                close(cfd)
+            }
+        }
+        var staleFired = false
+        let c4 = HelperClient()
+        c4.onState = { _ in staleFired = true }
+        c4.onLog = { _, _ in staleFired = true }
+        c4.onDisconnect = { staleFired = true }
+        check(c4.connect(path: sockPath, requireRootPeer: false), "connect stale-disconnect server")
+        _ = sentSem.wait(timeout: .now() + 2.0)
+        c4.disconnect()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        check(!staleFired, "stale READY/LOG/onDisconnect MUST NOT fire after disconnect()")
+    }
+
+    // 5. Stale onDisconnect from old connection MUST NOT clobber a newer reconnected session
+    do {
+        let oldClosed = DispatchSemaphore(value: 0)
+        let newReadySent = DispatchSemaphore(value: 0)
+        serverQueue.async {
+            // Session 1: send READY (ver=2.0.0) and immediately close -> queues stale onDisconnect
+            let cfd1 = accept(srv, nil, nil)
+            if cfd1 >= 0 {
+                let msg1 = "READY\tpid=11\tsip=1\tdaemon=1\tver=2.0.0\tenabled=1\n"
+                _ = msg1.withCString { Darwin.send(cfd1, $0, strlen($0), 0) }
+                close(cfd1)
+                usleep(30_000)
+                oldClosed.signal()
+            }
+            // Session 2: stay open with fresh READY (ver=2.3.0)
+            let cfd2 = accept(srv, nil, nil)
+            if cfd2 >= 0 {
+                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.3.0\tenabled=1\n"
+                _ = msg2.withCString { Darwin.send(cfd2, $0, strlen($0), 0) }
+                usleep(30_000)
+                newReadySent.signal()
+                usleep(120_000)
+                close(cfd2)
+            }
+        }
+        var gotOldVer = false
+        var gotDisconnectBeforeNewReady = false
+        var gotNewReady = false
+        let c5 = HelperClient()
+        c5.onState = { st in
+            if st.helperVersion == "2.0.0" { gotOldVer = true }
+            if st.phase == .ready && st.helperVersion == "2.3.0" { gotNewReady = true }
+        }
+        c5.onDisconnect = {
+            if !gotNewReady { gotDisconnectBeforeNewReady = true }
+        }
+        check(c5.connect(path: sockPath, requireRootPeer: false), "connect session 1")
+        _ = oldClosed.wait(timeout: .now() + 2.0)
+        // Reconnect synchronously BEFORE pumping RunLoop.main
+        check(c5.connect(path: sockPath, requireRootPeer: false), "reconnect session 2")
+        _ = newReadySent.wait(timeout: .now() + 2.0)
+        let dl5 = Date().addingTimeInterval(1.0)
+        while !gotNewReady && Date() < dl5 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        c5.disconnect()
+        check(!gotOldVer, "stale session 1 READY MUST NOT be delivered after reconnect")
+        check(!gotDisconnectBeforeNewReady, "stale session 1 onDisconnect MUST NOT clobber session 2")
+        check(gotNewReady, "fresh session 2 READY delivered cleanly")
+    }
+
     close(srv)
     unlink(sockPath)
-    print("  [OK] HelperClient getpeereid(uid==0) gate & fragmented EOF line delivery")
+    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF delivery & generation-guarded stale callback drop")
 }
 
 @main
