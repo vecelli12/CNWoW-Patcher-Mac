@@ -372,15 +372,94 @@ int main(int argc, char **argv) {
             fp = fopen(wtffile, "wb");
             if (fp) {
                 fprintf(fp, "SET portal \"CN\"\nSET longNote \"");
-                for (int k = 0; k < 497; k++) fputc('x', fp);
-                fprintf(fp, "SET portal \"US\"\"\nSET textLocale \"zhCN\"\n");
+                for (int k = 0; k < 1024; k++) fputc('x', fp);
+                fprintf(fp, "SET portal \"US\"\"\n# ");
+                for (int k = 0; k < 600; k++) fputc('y', fp);
+                fprintf(fp, "SET portal \"EU\"\nSET textLocale \"zhCN\"\n");
                 fclose(fp);
                 char lp[32] = {0}, ll[32] = {0};
                 if (cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp)) != CNWOW_WTF_OK ||
                     strcmp(lp, "CN") != 0 ||
                     cnwow_read_wtf_value_ex(fake_exec, "textLocale", ll, sizeof(ll)) != CNWOW_WTF_OK ||
                     strcmp(ll, "zhCN") != 0) {
-                    printf("  FAIL Test 2 overlong >511B line corrupted portal='%s' locale='%s'\n", lp, ll);
+                    printf("  FAIL Test 2 overlong unrelated line corrupted portal='%s' locale='%s'\n", lp, ll);
+                    fails++;
+                }
+            }
+
+            /* Valid long SET portal lines (>600 leading spaces & >600 inter-token spaces) MUST override earlier value */
+            fp = fopen(wtffile, "wb");
+            if (fp) {
+                fprintf(fp, "SET portal \"CN\"\n");
+                for (int k = 0; k < 600; k++) fputc(' ', fp);
+                fprintf(fp, "SET");
+                for (int k = 0; k < 600; k++) fputc('\t', fp);
+                fprintf(fp, "portal");
+                for (int k = 0; k < 600; k++) fputc(' ', fp);
+                fprintf(fp, "\"US\"\n");
+                fclose(fp);
+                char lp[32] = {0};
+                if (cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp)) != CNWOW_WTF_OK ||
+                    strcmp(lp, "US") != 0) {
+                    printf("  FAIL Test 2 valid long SET portal line returned '%s' (expected 'US')\n", lp);
+                    fails++;
+                }
+            }
+
+            /* Valid long SET portal "CN" line (>600 leading spaces) MUST still parse cleanly */
+            fp = fopen(wtffile, "wb");
+            if (fp) {
+                for (int k = 0; k < 600; k++) fputc(' ', fp);
+                fprintf(fp, "SET portal \"CN\"");
+                fclose(fp);
+                char lp[32] = {0};
+                if (cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp)) != CNWOW_WTF_OK ||
+                    strcmp(lp, "CN") != 0) {
+                    printf("  FAIL Test 2 valid long CN line without trailing NL returned '%s'\n", lp);
+                    fails++;
+                }
+            }
+
+            /* Last SET portal declaration unparseable/overlong/unterminated MUST invalidate earlier CN (fail-closed) */
+            for (int mode = 0; mode < 4; mode++) {
+                fp = fopen(wtffile, "wb");
+                if (fp) {
+                    fprintf(fp, "SET portal \"CN\"\n");
+                    if (mode == 0) {
+                        for (int k = 0; k < 600; k++) fputc(' ', fp);
+                        fprintf(fp, "SET portal \"UNTERMINATED\n");
+                    } else if (mode == 1) {
+                        fprintf(fp, "SET portal \"");
+                        for (int k = 0; k < 200; k++) fputc('A', fp);
+                        fprintf(fp, "\"\n");
+                    } else if (mode == 2) {
+                        fprintf(fp, "SET portal ");
+                        for (int k = 0; k < 200; k++) fputc('B', fp);
+                        fprintf(fp, "\n");
+                    } else {
+                        for (int k = 0; k < 600; k++) fputc(' ', fp);
+                        fprintf(fp, "SET portal\n");
+                    }
+                    fclose(fp);
+                    char lp[32] = {0};
+                    cnwow_wtf_status_t bst = cnwow_read_wtf_value_ex(fake_exec, "portal", lp, sizeof(lp));
+                    if (bst != CNWOW_WTF_NOT_FOUND || lp[0] != '\0') {
+                        printf("  FAIL Test 2 unparseable last portal mode=%d leaked st=%d val='%s'\n",
+                               mode, (int)bst, lp);
+                        fails++;
+                    }
+                }
+            }
+
+            /* Caller output buffer too small for value MUST fail closed instead of truncating "CN_FAKE" -> "CN" */
+            fp = fopen(wtffile, "wb");
+            if (fp) {
+                fprintf(fp, "SET portal \"CN_FAKE\"\n");
+                fclose(fp);
+                char tiny[3] = {0};
+                if (cnwow_read_wtf_value_ex(fake_exec, "portal", tiny, sizeof(tiny)) != CNWOW_WTF_NOT_FOUND ||
+                    tiny[0] != '\0') {
+                    printf("  FAIL Test 2 small buffer truncated value to '%s'\n", tiny);
                     fails++;
                 }
             }

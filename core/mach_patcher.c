@@ -99,9 +99,62 @@ const char *cnwow_flavor_name(cnwow_flavor_t flavor) {
     }
 }
 
+typedef struct {
+    FILE *fp;
+    int buf[3];
+    int len;
+    int pos;
+    bool eof;
+} wtf_stream_t;
+
+static int wtf_getc(wtf_stream_t *s) {
+    if (s->pos < s->len) return s->buf[s->pos++];
+    if (s->eof) return EOF;
+    int ch = fgetc(s->fp);
+    if (ch == EOF) s->eof = true;
+    return ch;
+}
+
+static void wtf_skip_bom(wtf_stream_t *s) {
+    int b0 = wtf_getc(s);
+    if (b0 == EOF) return;
+    if (b0 != 0xEF) {
+        s->buf[0] = b0;
+        s->len = 1;
+        s->pos = 0;
+        return;
+    }
+    int b1 = wtf_getc(s);
+    if (b1 != 0xBB) {
+        s->buf[0] = b0;
+        s->len = 1;
+        if (b1 != EOF) s->buf[s->len++] = b1;
+        s->pos = 0;
+        return;
+    }
+    int b2 = wtf_getc(s);
+    if (b2 != 0xBF) {
+        s->buf[0] = b0;
+        s->buf[1] = b1;
+        s->len = 2;
+        if (b2 != EOF) s->buf[s->len++] = b2;
+        s->pos = 0;
+        return;
+    }
+}
+
+static void wtf_drain_line(wtf_stream_t *s, int ch) {
+    while (ch != EOF && ch != '\n') {
+        ch = wtf_getc(s);
+    }
+}
+
 cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap) {
     if (!exec_path || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
     out[0] = '\0';
+
+    size_t key_len = strlen(key);
+    if (key_len >= 128) return CNWOW_WTF_NOT_FOUND;
 
     const char *app_marker = find_last_wow_app_marker(exec_path, true);
     if (!app_marker || app_marker == exec_path) return CNWOW_WTF_NOT_FOUND;
@@ -118,75 +171,99 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
         return (errno == EPERM || errno == EACCES) ? CNWOW_WTF_PERM_DENIED : CNWOW_WTF_NOT_FOUND;
     }
 
-    size_t key_len = strlen(key);
-    char line[512];
+    wtf_stream_t st;
+    memset(&st, 0, sizeof(st));
+    st.fp = fp;
+    wtf_skip_bom(&st);
+
     bool found = false;
-    bool first_line = true;
+    while (!st.eof || st.pos < st.len) {
+        /* 1. Skip arbitrary leading horizontal whitespace (' ' / '\t') in O(1) memory */
+        int ch = wtf_getc(&st);
+        while (ch == ' ' || ch == '\t') ch = wtf_getc(&st);
+        if (ch == EOF) break;
+        if (ch == '\r' || ch == '\n') {
+            if (ch == '\r') wtf_drain_line(&st, ch);
+            continue;
+        }
 
-    while (fgets(line, sizeof(line), fp)) {
-        size_t llen = strlen(line);
-        bool drain_eof = false;
-        if (llen == sizeof(line) - 1 && line[llen - 1] != '\n') {
-            int ch;
-            while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
-            if (ch == EOF) drain_eof = true;
+        /* 2. Read directive token; non-SET lines (of any length) are drained cleanly */
+        char tok1[8];
+        size_t t1len = 0;
+        bool t1_over = false;
+        while (ch != EOF && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            if (ch == '\0' || t1len + 1 >= sizeof(tok1)) t1_over = true;
+            else tok1[t1len++] = (char)ch;
+            ch = wtf_getc(&st);
         }
-        char *p = line;
-        if (first_line) {
-            first_line = false;
-            if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
-                p += 3;
-            }
-        }
-        while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, "SET", 3) != 0) {
-            if (drain_eof) break;
+        tok1[t1len] = '\0';
+        if (t1_over || strcasecmp(tok1, "SET") != 0 || (ch != ' ' && ch != '\t')) {
+            wtf_drain_line(&st, ch);
             continue;
         }
-        p += 3;
-        if (*p != ' ' && *p != '\t') {
-            if (drain_eof) break;
-            continue;
-        }
-        while (*p == ' ' || *p == '\t') p++;
-        if (strncasecmp(p, key, key_len) != 0) {
-            if (drain_eof) break;
-            continue;
-        }
-        p += key_len;
-        if (*p != ' ' && *p != '\t') {
-            if (drain_eof) break;
-            continue;
-        }
-        while (*p == ' ' || *p == '\t') p++;
 
+        /* 3. Skip arbitrary horizontal whitespace between SET and key */
+        while (ch == ' ' || ch == '\t') ch = wtf_getc(&st);
+        if (ch == EOF || ch == '\r' || ch == '\n') {
+            wtf_drain_line(&st, ch);
+            continue;
+        }
+
+        /* 4. Read key token; unrelated SET lines (of any length) are drained cleanly */
+        char tok2[128];
+        size_t t2len = 0;
+        bool t2_over = false;
+        while (ch != EOF && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            if (ch == '\0' || t2len + 1 >= sizeof(tok2)) t2_over = true;
+            else tok2[t2len++] = (char)ch;
+            ch = wtf_getc(&st);
+        }
+        tok2[t2len] = '\0';
+        if (t2_over || strcasecmp(tok2, key) != 0) {
+            wtf_drain_line(&st, ch);
+            continue;
+        }
+
+        /* 5. Target key matched: any missing, empty, unterminated, NUL-bearing, or overlong value fails closed */
         char val[128];
         size_t vlen = 0;
-        bool valid_syntax = true;
-        if (*p == '"') {
-            p++;
-            while (*p && *p != '"' && *p != '\r' && *p != '\n' && vlen + 1 < sizeof(val)) {
-                val[vlen++] = *p++;
-            }
-            if (*p != '"') {
-                /* Unterminated quoted value or truncated line: treat as invalid */
-                valid_syntax = false;
-            }
-        } else {
-            while (*p && !isspace((unsigned char)*p) && vlen + 1 < sizeof(val)) {
-                val[vlen++] = *p++;
+        bool valid_syntax = false;
+        if (ch == ' ' || ch == '\t') {
+            while (ch == ' ' || ch == '\t') ch = wtf_getc(&st);
+            if (ch == '"') {
+                ch = wtf_getc(&st);
+                bool val_over = false;
+                while (ch != EOF && ch != '"' && ch != '\r' && ch != '\n') {
+                    if (ch == '\0' || vlen + 1 >= sizeof(val)) val_over = true;
+                    else val[vlen++] = (char)ch;
+                    ch = wtf_getc(&st);
+                }
+                if (ch == '"' && !val_over && vlen > 0) {
+                    valid_syntax = true;
+                }
+            } else if (ch != EOF && ch != '\r' && ch != '\n') {
+                bool val_over = false;
+                while (ch != EOF && !isspace((unsigned char)ch)) {
+                    if (ch == '\0' || vlen + 1 >= sizeof(val)) val_over = true;
+                    else val[vlen++] = (char)ch;
+                    ch = wtf_getc(&st);
+                }
+                if (!val_over && vlen > 0) {
+                    valid_syntax = true;
+                }
             }
         }
+        wtf_drain_line(&st, ch);
+
         val[vlen] = '\0';
-        if (valid_syntax && vlen > 0) {
-            snprintf(out, cap, "%s", val);
+        if (valid_syntax && vlen < cap) {
+            memcpy(out, val, vlen + 1);
             found = true;
         } else {
-            /* Fail-closed: an empty or malformed last occurrence invalidates earlier entries */
+            /* Fail-closed: an empty, malformed, or overlong last occurrence invalidates earlier entries */
             out[0] = '\0';
             found = false;
         }
-        if (drain_eof) break;
     }
 
     fclose(fp);
