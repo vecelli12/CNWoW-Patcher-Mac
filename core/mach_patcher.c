@@ -105,13 +105,22 @@ typedef struct {
     int len;
     int pos;
     bool eof;
+    bool io_err;
+    int io_errno;
 } wtf_stream_t;
 
 static int wtf_getc(wtf_stream_t *s) {
     if (s->pos < s->len) return s->buf[s->pos++];
     if (s->eof) return EOF;
+    errno = 0;
     int ch = fgetc(s->fp);
-    if (ch == EOF) s->eof = true;
+    if (ch == EOF) {
+        s->eof = true;
+        if (ferror(s->fp)) {
+            s->io_err = true;
+            s->io_errno = errno;
+        }
+    }
     return ch;
 }
 
@@ -149,27 +158,12 @@ static void wtf_drain_line(wtf_stream_t *s, int ch) {
     }
 }
 
-cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap) {
-    if (!exec_path || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
+cnwow_wtf_status_t cnwow_read_wtf_value_fp(FILE *fp, const char *key, char *out, size_t cap) {
+    if (!fp || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
     out[0] = '\0';
 
     size_t key_len = strlen(key);
     if (key_len >= 128) return CNWOW_WTF_NOT_FOUND;
-
-    const char *app_marker = find_last_wow_app_marker(exec_path, true);
-    if (!app_marker || app_marker == exec_path) return CNWOW_WTF_NOT_FOUND;
-
-    size_t dir_len = (size_t)(app_marker - exec_path);
-    char wtf_path[4096];
-    if (dir_len + 16 >= sizeof(wtf_path)) return CNWOW_WTF_NOT_FOUND;
-    memcpy(wtf_path, exec_path, dir_len);
-    snprintf(wtf_path + dir_len, sizeof(wtf_path) - dir_len, "/WTF/Config.wtf");
-
-    errno = 0;
-    FILE *fp = fopen(wtf_path, "r");
-    if (!fp) {
-        return (errno == EPERM || errno == EACCES) ? CNWOW_WTF_PERM_DENIED : CNWOW_WTF_NOT_FOUND;
-    }
 
     wtf_stream_t st;
     memset(&st, 0, sizeof(st));
@@ -266,8 +260,38 @@ cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *ke
         }
     }
 
-    fclose(fp);
+    if (st.io_err || ferror(fp) != 0) {
+        out[0] = '\0';
+        if (st.io_errno == EPERM || st.io_errno == EACCES) {
+            return CNWOW_WTF_PERM_DENIED;
+        }
+        return CNWOW_WTF_NOT_FOUND;
+    }
     return found ? CNWOW_WTF_OK : CNWOW_WTF_NOT_FOUND;
+}
+
+cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap) {
+    if (!exec_path || !key || !key[0] || !out || cap == 0) return CNWOW_WTF_NOT_FOUND;
+    out[0] = '\0';
+
+    const char *app_marker = find_last_wow_app_marker(exec_path, true);
+    if (!app_marker || app_marker == exec_path) return CNWOW_WTF_NOT_FOUND;
+
+    size_t dir_len = (size_t)(app_marker - exec_path);
+    char wtf_path[4096];
+    if (dir_len + 16 >= sizeof(wtf_path)) return CNWOW_WTF_NOT_FOUND;
+    memcpy(wtf_path, exec_path, dir_len);
+    snprintf(wtf_path + dir_len, sizeof(wtf_path) - dir_len, "/WTF/Config.wtf");
+
+    errno = 0;
+    FILE *fp = fopen(wtf_path, "r");
+    if (!fp) {
+        return (errno == EPERM || errno == EACCES) ? CNWOW_WTF_PERM_DENIED : CNWOW_WTF_NOT_FOUND;
+    }
+
+    cnwow_wtf_status_t res = cnwow_read_wtf_value_fp(fp, key, out, cap);
+    fclose(fp);
+    return res;
 }
 
 bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap) {

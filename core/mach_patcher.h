@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <mach/mach.h>
@@ -80,7 +81,9 @@ typedef enum {
     CNWOW_WTF_PERM_DENIED = 2, /* fopen() failed with EPERM/EACCES (macOS TCC blocked external/protected dir) */
 } cnwow_wtf_status_t;
 
-/* Read a "SET <key> \"<val>\"" entry from <flavor_dir>/WTF/Config.wtf (last occurrence wins). */
+/* Read a "SET <key> \"<val>\"" entry from <flavor_dir>/WTF/Config.wtf (last occurrence wins).
+ * Stream variant fails closed if ferror(fp) is triggered mid-read (e.g., external drive EIO). */
+cnwow_wtf_status_t cnwow_read_wtf_value_fp(FILE *fp, const char *key, char *out, size_t cap);
 cnwow_wtf_status_t cnwow_read_wtf_value_ex(const char *exec_path, const char *key, char *out, size_t cap);
 bool cnwow_read_wtf_value(const char *exec_path, const char *key, char *out, size_t cap);
 

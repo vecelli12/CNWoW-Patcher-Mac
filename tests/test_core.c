@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
@@ -180,6 +181,29 @@ static void *cvar_guard_sim_thread(void *arg) {
         __atomic_store_n(cfg->running_flag, 0, __ATOMIC_RELAXED);
     }
     return NULL;
+}
+
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t off;
+    int err_after_eof;
+} mock_io_stream_t;
+
+static int mock_io_read(void *cookie, char *buf, int n) {
+    mock_io_stream_t *m = (mock_io_stream_t *)cookie;
+    if (m->off < m->len) {
+        size_t rem = m->len - m->off;
+        size_t take = ((size_t)n < rem) ? (size_t)n : rem;
+        memcpy(buf, m->data + m->off, take);
+        m->off += take;
+        return (int)take;
+    }
+    if (m->err_after_eof != 0) {
+        errno = m->err_after_eof;
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -460,6 +484,65 @@ int main(int argc, char **argv) {
                 if (cnwow_read_wtf_value_ex(fake_exec, "portal", tiny, sizeof(tiny)) != CNWOW_WTF_NOT_FOUND ||
                     tiny[0] != '\0') {
                     printf("  FAIL Test 2 small buffer truncated value to '%s'\n", tiny);
+                    fails++;
+                }
+            }
+
+            /* Mid-read stream I/O error (EIO / EPERM) after valid earlier entry MUST fail closed
+             * (use an unrelated trailing line so syntax alone would NOT clear the earlier value!) */
+            {
+                const char *neutral_prefix = "SET sampleKey \"GOOD\"\nSET unrelatedKey \"partial";
+                mock_io_stream_t m_eio = { neutral_prefix, strlen(neutral_prefix), 0, EIO };
+                FILE *efp = funopen(&m_eio, mock_io_read, NULL, NULL, NULL);
+                char val[32] = "SENTINEL";
+                cnwow_wtf_status_t est = efp ? cnwow_read_wtf_value_fp(efp, "sampleKey", val, sizeof(val)) : CNWOW_WTF_OK;
+                if (efp) fclose(efp);
+                if (est != CNWOW_WTF_NOT_FOUND || val[0] != '\0') {
+                    printf("  FAIL Test 2 mid-read EIO (neutral key) leaked st=%d val='%s'\n", (int)est, val);
+                    fails++;
+                }
+
+                const char *portal_prefix = "SET portal \"CN\"\nSET unrelatedKey \"partial";
+                mock_io_stream_t m_portal_eio = { portal_prefix, strlen(portal_prefix), 0, EIO };
+                efp = funopen(&m_portal_eio, mock_io_read, NULL, NULL, NULL);
+                strcpy(val, "SENTINEL");
+                est = efp ? cnwow_read_wtf_value_fp(efp, "portal", val, sizeof(val)) : CNWOW_WTF_OK;
+                if (efp) fclose(efp);
+                if (est != CNWOW_WTF_NOT_FOUND || val[0] != '\0') {
+                    printf("  FAIL Test 2 mid-read EIO (portal) leaked st=%d val='%s'\n", (int)est, val);
+                    fails++;
+                }
+
+                /* Also test EIO right after newline (at byte 0 of line 2) */
+                const char *after_nl = "SET portal \"CN\"\n";
+                mock_io_stream_t m_after_nl = { after_nl, strlen(after_nl), 0, EIO };
+                efp = funopen(&m_after_nl, mock_io_read, NULL, NULL, NULL);
+                strcpy(val, "SENTINEL");
+                est = efp ? cnwow_read_wtf_value_fp(efp, "portal", val, sizeof(val)) : CNWOW_WTF_OK;
+                if (efp) fclose(efp);
+                if (est != CNWOW_WTF_NOT_FOUND || val[0] != '\0') {
+                    printf("  FAIL Test 2 EIO at line-2 start leaked st=%d val='%s'\n", (int)est, val);
+                    fails++;
+                }
+
+                mock_io_stream_t m_portal_eperm = { portal_prefix, strlen(portal_prefix), 0, EPERM };
+                efp = funopen(&m_portal_eperm, mock_io_read, NULL, NULL, NULL);
+                strcpy(val, "SENTINEL");
+                est = efp ? cnwow_read_wtf_value_fp(efp, "portal", val, sizeof(val)) : CNWOW_WTF_OK;
+                if (efp) fclose(efp);
+                if (est != CNWOW_WTF_PERM_DENIED || val[0] != '\0') {
+                    printf("  FAIL Test 2 mid-read EPERM expected PERM_DENIED(2) & empty, got st=%d val='%s'\n", (int)est, val);
+                    fails++;
+                }
+
+                const char *clean_ok = "SET sampleKey \"GOOD\"\nSET unrelatedKey \"ok\"\n";
+                mock_io_stream_t m_ok = { clean_ok, strlen(clean_ok), 0, 0 };
+                efp = funopen(&m_ok, mock_io_read, NULL, NULL, NULL);
+                val[0] = '\0';
+                est = efp ? cnwow_read_wtf_value_fp(efp, "sampleKey", val, sizeof(val)) : CNWOW_WTF_NOT_FOUND;
+                if (efp) fclose(efp);
+                if (est != CNWOW_WTF_OK || strcmp(val, "GOOD") != 0) {
+                    printf("  FAIL Test 2 clean stream EOF failed st=%d val='%s'\n", (int)est, val);
                     fails++;
                 }
             }
