@@ -357,6 +357,38 @@ static void test_socket_framing_and_outbuf(void) {
     printf("  [OK] socket framing, overlong drop, EOF flush & non-blocking outbuf (%zu bytes)\n", recvd);
 }
 
+static int g_eio_read_calls = 0;
+static ssize_t mock_read_eio_after_first_line(int fd, void *buf, size_t len) {
+    (void)len;
+    g_eio_read_calls++;
+    if (g_eio_read_calls > 1) {
+        errno = EIO;
+        return -1;
+    }
+    /* Read strictly up to the first '\n' so record #1 is seen before mid-stream EIO */
+    char *dst = (char *)buf;
+    size_t n = 0;
+    while (n < 64) {
+        char c = 0;
+        ssize_t r = read(fd, &c, 1);
+        if (r <= 0) break;
+        dst[n++] = c;
+        if (c == '\n') break;
+    }
+    return (ssize_t)n;
+}
+
+static bool read_file_bytes(const char *path, char *out, size_t cap, size_t *out_len) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, out, cap);
+    close(fd);
+    if (n < 0 || (size_t)n >= cap) return false;
+    out[n] = '\0';
+    *out_len = (size_t)n;
+    return true;
+}
+
 static void test_offset_cache(const char *tmpdir) {
     char dir[512], cfile[560], cmd[640];
     snprintf(dir, sizeof(dir), "%s/cache_t", tmpdir);
@@ -364,7 +396,9 @@ static void test_offset_cache(const char *tmpdir) {
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     assert(system(cmd) == 0);
 
+    uid_t my_uid = default_cache_required_uid();
     g_offset_count = 0;
+    g_cache_load_degraded = false;
     bool ev = false;
     assert(add_offset_locked("BUILTIN-FOREVER", 0x1000, 0x1008, &ev) && !ev);
     assert(add_offset_locked("BUILTIN-RETAIL",  0x2000, 0x2008, &ev) && !ev);
@@ -391,7 +425,7 @@ static void test_offset_cache(const char *tmpdir) {
         fprintf(lf, "BUILTIN-RETAIL\t0xBEEF\t0x0\n");
         fprintf(lf, "DYN-NEWEST\t0x9999\n");
         fclose(lf);
-        load_offsets_from_file_locked(cfile);
+        assert(load_offsets_from_dir_ex_locked(dir, cfile, my_uid, NULL) == CACHE_LOAD_OK);
         assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
         assert(lookup_offset_locked("BUILTIN-RETAIL", &rva, &cptr) && rva == 0x2000 && cptr == 0x2008);
         /* Dynamic entry with existing non-zero cvar_ptr_rva also preserves it on 2-column reload */
@@ -403,7 +437,7 @@ static void test_offset_cache(const char *tmpdir) {
         assert(lf);
         fprintf(lf, "NOT_A_VALID_LINE\nZERO-UUID\t0x0\t0x100\n\t\nCORRUPT-HEX\tzzzz\nGOOD-EXTRA\t0xABCD\t0xABC0\n");
         fclose(lf);
-        load_offsets_from_file_locked(cfile);
+        assert(load_offsets_from_dir_ex_locked(dir, cfile, my_uid, NULL) == CACHE_LOAD_OK);
         assert(!lookup_offset_locked("NOT_A_VALID_LINE", &rva, &cptr));
         assert(!lookup_offset_locked("ZERO-UUID", &rva, &cptr));
         assert(!lookup_offset_locked("CORRUPT-HEX", &rva, &cptr));
@@ -411,9 +445,148 @@ static void test_offset_cache(const char *tmpdir) {
         assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
     }
 
+    /* R6 P1 #1: Verified cache directory gate — NEVER follow symlink dir or chown/chmod/modify anomalous paths! */
+    {
+        char target_dir[512], target_file[560], link_dir[512], link_file[560];
+        snprintf(target_dir, sizeof(target_dir), "%s/cache_sym_target", tmpdir);
+        snprintf(target_file, sizeof(target_file), "%s/offsets.tsv", target_dir);
+        snprintf(link_dir, sizeof(link_dir), "%s/cache_sym_link", tmpdir);
+        snprintf(link_file, sizeof(link_file), "%s/offsets.tsv", link_dir);
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", target_dir, link_dir);
+        assert(system(cmd) == 0);
+
+        assert(mkdir(target_dir, 0700) == 0 && chmod(target_dir, 0700) == 0);
+        FILE *tf = fopen(target_file, "w");
+        assert(tf);
+        fputs("KEEP_TARGET_INTACT\n", tf);
+        fclose(tf);
+        assert(chmod(target_file, 0600) == 0);
+        struct stat st_before, fst_before;
+        assert(stat(target_dir, &st_before) == 0 && stat(target_file, &fst_before) == 0);
+        assert(symlink(target_dir, link_dir) == 0);
+
+        bool save_ok = true;
+        assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+        g_cache_load_degraded = false;
+        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+
+        struct stat st_after, fst_after, lst_link;
+        assert(lstat(link_dir, &lst_link) == 0 && S_ISLNK(lst_link.st_mode));
+        assert(stat(target_dir, &st_after) == 0 && stat(target_file, &fst_after) == 0);
+        assert((st_after.st_mode & 07777) == 0700 && st_after.st_uid == st_before.st_uid && st_after.st_gid == st_before.st_gid);
+        assert((fst_after.st_mode & 07777) == 0600 && fst_after.st_uid == fst_before.st_uid);
+        char tbuf[64] = {0};
+        size_t tlen = 0;
+        assert(read_file_bytes(target_file, tbuf, sizeof(tbuf), &tlen));
+        assert(strcmp(tbuf, "KEEP_TARGET_INTACT\n") == 0);
+
+        /* Regular file in place of cache directory -> rejected without changing mode or content */
+        unlink(link_dir);
+        FILE *rf = fopen(link_dir, "w"); assert(rf); fputs("NOT_A_DIR", rf); fclose(rf);
+        assert(chmod(link_dir, 0600) == 0);
+        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(stat(link_dir, &st_after) == 0 && S_ISREG(st_after.st_mode) && (st_after.st_mode & 07777) == 0600);
+        assert(read_file_bytes(link_dir, tbuf, sizeof(tbuf), &tlen) && strcmp(tbuf, "NOT_A_DIR") == 0);
+        unlink(link_dir);
+
+        /* Group/world-writable cache directory (0777) -> rejected without chmodding to 0755! */
+        assert(mkdir(link_dir, 0777) == 0 && chmod(link_dir, 0777) == 0);
+        assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+        g_cache_load_degraded = false;
+        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(stat(link_dir, &st_after) == 0 && (st_after.st_mode & 07777) == 0777);
+        assert(access(link_file, F_OK) != 0);
+
+        /* Ownership mismatch (required_uid != st_uid) -> rejected without chown/chmod/write! */
+        assert(chmod(link_dir, 0755) == 0);
+        uid_t other_uid = (my_uid == 0) ? (uid_t)501 : (uid_t)0;
+        assert(load_offsets_at_ex(link_dir, link_file, other_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+        g_cache_load_degraded = false;
+        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, other_uid, NULL));
+        assert(access(link_file, F_OK) != 0);
+
+        /* Symlink at offsets.tsv inside a valid cache directory -> rejected without touching decoy! */
+        assert(symlink(target_file, link_file) == 0);
+        assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+        g_cache_load_degraded = false;
+        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(read_file_bytes(target_file, tbuf, sizeof(tbuf), &tlen) && strcmp(tbuf, "KEEP_TARGET_INTACT\n") == 0);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", target_dir, link_dir);
+        assert(system(cmd) == 0);
+    }
+
+    /* R6 P2 #6: Mid-read EIO and unreadable offsets.tsv MUST preserve original file byte-for-byte
+     * across startup AND subsequent persistence attempts, then recover BOTH records once readable! */
+    {
+        char eio_dir[512], eio_file[560];
+        snprintf(eio_dir, sizeof(eio_dir), "%s/cache_eio", tmpdir);
+        snprintf(eio_file, sizeof(eio_file), "%s/offsets.tsv", eio_dir);
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", eio_dir);
+        assert(system(cmd) == 0);
+
+        /* First boot with missing dir/file -> CACHE_LOAD_MISSING, creates initial file cleanly */
+        bool save_ok = false;
+        assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+
+        /* Write 2 dynamic records and capture exact pre-fault bytes */
+        assert(add_offset_locked("DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL));
+        assert(add_offset_locked("DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL));
+        assert(save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+
+        char orig_bytes[4096] = {0}, post_bytes[4096] = {0};
+        size_t orig_len = 0, post_len = 0;
+        assert(read_file_bytes(eio_file, orig_bytes, sizeof(orig_bytes), &orig_len) && orig_len > 0);
+
+        /* Fault A: Mid-read EIO right after DYN-REC-ONE during startup load */
+        g_eio_read_calls = 0;
+        save_ok = true;
+        assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, mock_read_eio_after_first_line, &save_ok) == CACHE_LOAD_FAILED);
+        assert(!save_ok && g_cache_load_degraded);
+        /* Subsequent persistence while EIO persists MUST also refuse to overwrite original file! */
+        assert(add_offset_locked("DYN-SESSION-NEW", 0x6333338ULL, 0x6333300ULL, NULL));
+        g_eio_read_calls = 0;
+        assert(!save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, mock_read_eio_after_first_line));
+        assert(read_file_bytes(eio_file, post_bytes, sizeof(post_bytes), &post_len));
+        assert(post_len == orig_len && memcmp(post_bytes, orig_bytes, orig_len) == 0);
+
+        /* Recovery from Fault A: read succeeds again -> BOTH original records recovered & usable! */
+        assert(recover_degraded_cache_locked(eio_dir, eio_file, my_uid, NULL) && !g_cache_load_degraded);
+        assert(lookup_offset_locked("DYN-REC-ONE", &rva, &cptr) && rva == 0x6111118ULL && cptr == 0x6111100ULL);
+        assert(lookup_offset_locked("DYN-REC-TWO", &rva, &cptr) && rva == 0x6222228ULL && cptr == 0x6222200ULL);
+        assert(lookup_offset_locked("DYN-SESSION-NEW", &rva, &cptr) && rva == 0x6333338ULL);
+
+        /* Fault B: Entire file unreadable (mode 0000 when non-root, or group-writable 0666 when root) */
+        /* Re-write exact original 2-record snapshot first */
+        g_offset_count = 0;
+        (void)load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, NULL);
+        g_offset_count = BUILTIN_OFFSETS;
+        assert(add_offset_locked("DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL));
+        assert(add_offset_locked("DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL));
+        assert(save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+        assert(read_file_bytes(eio_file, orig_bytes, sizeof(orig_bytes), &orig_len));
+
+        mode_t fault_mode = (geteuid() == 0) ? 0666 : 0000;
+        assert(chmod(eio_file, fault_mode) == 0);
+        save_ok = true;
+        assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+        assert(!save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+        assert(chmod(eio_file, 0644) == 0);
+        assert(read_file_bytes(eio_file, post_bytes, sizeof(post_bytes), &post_len));
+        assert(post_len == orig_len && memcmp(post_bytes, orig_bytes, orig_len) == 0);
+
+        /* Restore read -> both records immediately usable */
+        assert(recover_degraded_cache_locked(eio_dir, eio_file, my_uid, NULL));
+        assert(lookup_offset_locked("DYN-REC-ONE", &rva, &cptr) && rva == 0x6111118ULL);
+        assert(lookup_offset_locked("DYN-REC-TWO", &rva, &cptr) && rva == 0x6222228ULL);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", eio_dir);
+        assert(system(cmd) == 0);
+    }
+
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     assert(system(cmd) == 0);
-    printf("  [OK] atomic offset cache + 64-entry capacity eviction\n");
+    printf("  [OK] verified cache dir (*at + O_NOFOLLOW), EIO/unreadable byte-preserving load & 64-entry eviction\n");
 }
 
 static void wait_lockfile_ready(const char *pid_path, pid_t child) {

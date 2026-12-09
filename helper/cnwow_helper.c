@@ -24,6 +24,7 @@
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
+#define CACHE_FILENAME    "offsets.tsv"
 #define CACHE_FILE        "/Library/Application Support/CN-WoW Patcher/offsets.tsv"
 
 #define MAX_CLIENTS       8
@@ -121,6 +122,7 @@ static int g_log_ring_count = 0;
 
 static offset_entry_t g_offsets[MAX_OFFSETS];
 static int g_offset_count = 0;
+static bool g_cache_load_degraded = false;
 
 static tracked_proc_t g_procs[MAX_PROCS];
 static int g_proc_count = 0;
@@ -366,21 +368,146 @@ static void broadcast_state(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-/* ---- Atomic root-owned file writer (temp + fsync + rename) ---- */
-static bool atomic_write_file(const char *dir, const char *path, const char *content, size_t len) {
-    if (dir && dir[0]) {
-        if (mkdir(dir, 0755) != 0 && errno != EEXIST) return false;
-        if (geteuid() == 0) {
-            (void)chown(dir, 0, 0);
-            (void)chmod(dir, 0755);
-        }
-    }
-    char tmp[512];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+/* ---- Verified root-owned cache directory & atomic file I/O (*at + O_NOFOLLOW) ---- */
+typedef ssize_t (*cache_read_fn_t)(int fd, void *buf, size_t len);
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (fd < 0) return false;
+typedef enum {
+    CACHE_LOAD_OK      = 0,
+    CACHE_LOAD_MISSING = 1,
+    CACHE_LOAD_FAILED  = 2,
+} cache_load_status_t;
+
+static uid_t default_cache_required_uid(void) {
+    return (geteuid() == 0) ? (uid_t)0 : geteuid();
+}
+
+static bool resolve_cache_filename_in_dir(const char *dir, const char *path, char *out_name, size_t cap) {
+    if (!dir || !dir[0] || !path || !path[0] || !out_name || cap == 0) return false;
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') dlen--;
+    if (strncmp(path, dir, dlen) != 0 || path[dlen] != '/') return false;
+    const char *name = path + dlen + 1;
+    while (*name == '/') name++;
+    if (!name[0] || strchr(name, '/') != NULL) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    int n = snprintf(out_name, cap, "%s", name);
+    return (n > 0 && (size_t)n < cap);
+}
+
+/*
+ * Open and verify the cache directory without ever following a terminal symlink or mutating
+ * an already-existing anomalous path (symlink, non-directory, wrong owner, or unsafe mode).
+ */
+static int open_verified_cache_dir(
+    const char *dir,
+    bool create_if_missing,
+    uid_t required_uid,
+    bool *out_missing
+) {
+    if (out_missing) *out_missing = false;
+    if (!dir || !dir[0]) return -1;
+
+    struct stat lst;
+    if (lstat(dir, &lst) != 0) {
+        if (errno != ENOENT) return -1;
+        if (!create_if_missing) {
+            if (out_missing) *out_missing = true;
+            return -1;
+        }
+        if (mkdir(dir, 0755) == 0) {
+            int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd < 0) return -1;
+            struct stat st;
+            if (fstat(dfd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != required_uid) {
+                close(dfd);
+                return -1;
+            }
+            if (required_uid == 0 && geteuid() == 0) {
+                if (fchown(dfd, 0, 0) != 0) {
+                    close(dfd);
+                    return -1;
+                }
+            }
+            if (fchmod(dfd, 0755) != 0) {
+                close(dfd);
+                return -1;
+            }
+            return dfd;
+        }
+        if (errno != EEXIST) return -1;
+        if (lstat(dir, &lst) != 0) return -1;
+    }
+
+    /* Existing path: NEVER chown/chmod; strictly verify type, identity, owner & mode */
+    if (!S_ISDIR(lst.st_mode)) return -1;
+
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -1;
+
+    struct stat st;
+    if (fstat(dfd, &st) != 0 ||
+        !S_ISDIR(st.st_mode) ||
+        st.st_dev != lst.st_dev ||
+        st.st_ino != lst.st_ino ||
+        st.st_uid != required_uid ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        (st.st_mode & S_IRWXU) != S_IRWXU) {
+        close(dfd);
+        return -1;
+    }
+    return dfd;
+}
+
+static bool atomic_write_file_in_dir(
+    const char *dir,
+    const char *path,
+    const char *content,
+    size_t len,
+    uid_t required_uid
+) {
+    char filename[128];
+    if (!resolve_cache_filename_in_dir(dir, path, filename, sizeof(filename))) return false;
+
+    int dfd = open_verified_cache_dir(dir, true, required_uid, NULL);
+    if (dfd < 0) return false;
+
+    struct stat dst_st;
+    if (fstatat(dfd, filename, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode) ||
+            dst_st.st_uid != required_uid ||
+            (dst_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            close(dfd);
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        close(dfd);
+        return false;
+    }
+
+    char tmp_name[192];
+    int n = snprintf(tmp_name, sizeof(tmp_name), "%s.tmp.%d", filename, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp_name)) {
+        close(dfd);
+        return false;
+    }
+
+    struct stat tmp_st;
+    if (fstatat(dfd, tmp_name, &tmp_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(tmp_st.st_mode) || tmp_st.st_uid != required_uid ||
+            unlinkat(dfd, tmp_name, 0) != 0) {
+            close(dfd);
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        close(dfd);
+        return false;
+    }
+
+    int fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        close(dfd);
+        return false;
+    }
 
     bool ok = true;
     size_t off = 0;
@@ -393,7 +520,7 @@ static bool atomic_write_file(const char *dir, const char *path, const char *con
         }
         off += (size_t)w;
     }
-    if (ok && geteuid() == 0) {
+    if (ok && required_uid == 0 && geteuid() == 0) {
         if (fchown(fd, 0, 0) != 0) ok = false;
     }
     if (ok && fchmod(fd, 0644) != 0) ok = false;
@@ -401,13 +528,16 @@ static bool atomic_write_file(const char *dir, const char *path, const char *con
     if (close(fd) != 0) ok = false;
 
     if (!ok) {
-        unlink(tmp);
+        (void)unlinkat(dfd, tmp_name, 0);
+        close(dfd);
         return false;
     }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
+    if (renameat(dfd, tmp_name, dfd, filename) != 0) {
+        (void)unlinkat(dfd, tmp_name, 0);
+        close(dfd);
         return false;
     }
+    close(dfd);
     return true;
 }
 
@@ -450,73 +580,281 @@ static bool lookup_offset_locked(const char *uuid, uint64_t *out_rva, uint64_t *
     return false;
 }
 
-static bool save_offsets_to_path_locked(const char *dir, const char *path) {
-    char buf[MAX_OFFSETS * 96];
+static bool is_builtin_offset_uuid_locked(const char *uuid) {
+    int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
+    for (int i = 0; i < bn; i++) {
+        if (strcmp(g_offsets[i].uuid, uuid) == 0) return true;
+    }
+    return false;
+}
+
+static void parse_offset_line_into_stage(
+    const char *line,
+    offset_entry_t *staged,
+    int *inout_count
+) {
+    char uuid[40] = {0};
+    unsigned long long rva = 0, cptr = 0;
+    if (sscanf(line, "%39s\t%llx\t%llx", uuid, &rva, &cptr) < 2 || rva == 0) return;
+    for (int i = 0; i < *inout_count; i++) {
+        if (strcmp(staged[i].uuid, uuid) == 0) {
+            staged[i].uncensor_rva = (uint64_t)rva;
+            if (cptr != 0) staged[i].cvar_ptr_rva = (uint64_t)cptr;
+            return;
+        }
+    }
+    if (*inout_count >= MAX_OFFSETS) {
+        memmove(&staged[0], &staged[1], sizeof(staged[0]) * (size_t)(MAX_OFFSETS - 1));
+        *inout_count = MAX_OFFSETS - 1;
+    }
+    snprintf(staged[*inout_count].uuid, sizeof(staged[0].uuid), "%s", uuid);
+    staged[*inout_count].uncensor_rva = (uint64_t)rva;
+    staged[*inout_count].cvar_ptr_rva = (uint64_t)cptr;
+    (*inout_count)++;
+}
+
+static cache_load_status_t read_offsets_stage_from_dir(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    offset_entry_t *out_staged,
+    int *out_count
+) {
+    *out_count = 0;
+    char filename[128];
+    if (!resolve_cache_filename_in_dir(dir, path, filename, sizeof(filename))) {
+        return CACHE_LOAD_FAILED;
+    }
+
+    bool dir_missing = false;
+    int dfd = open_verified_cache_dir(dir, false, required_uid, &dir_missing);
+    if (dfd < 0) {
+        return dir_missing ? CACHE_LOAD_MISSING : CACHE_LOAD_FAILED;
+    }
+
+    int fd = openat(dfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        close(dfd);
+        return (e == ENOENT) ? CACHE_LOAD_MISSING : CACHE_LOAD_FAILED;
+    }
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 ||
+        !S_ISREG(fst.st_mode) ||
+        fst.st_uid != required_uid ||
+        (fst.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        close(fd);
+        close(dfd);
+        return CACHE_LOAD_FAILED;
+    }
+
+    cache_read_fn_t rfn = read_fn ? read_fn : read;
+    char rbuf[512];
+    char lbuf[256];
+    size_t lpos = 0;
+    bool line_overflow = false;
+    bool read_err = false;
+
+    while (true) {
+        ssize_t nr = rfn(fd, rbuf, sizeof(rbuf));
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            read_err = true;
+            break;
+        }
+        if (nr == 0) break;
+
+        for (ssize_t i = 0; i < nr; i++) {
+            char ch = rbuf[i];
+            if (ch == '\n') {
+                if (!line_overflow && lpos > 0) {
+                    if (lbuf[lpos - 1] == '\r') lpos--;
+                    lbuf[lpos] = '\0';
+                    parse_offset_line_into_stage(lbuf, out_staged, out_count);
+                }
+                lpos = 0;
+                line_overflow = false;
+            } else if (!line_overflow) {
+                if (lpos + 1 < sizeof(lbuf)) {
+                    lbuf[lpos++] = ch;
+                } else {
+                    line_overflow = true;
+                }
+            }
+        }
+    }
+
+    close(fd);
+    close(dfd);
+
+    if (read_err) {
+        *out_count = 0;
+        return CACHE_LOAD_FAILED;
+    }
+    if (!line_overflow && lpos > 0) {
+        if (lbuf[lpos - 1] == '\r') lpos--;
+        lbuf[lpos] = '\0';
+        parse_offset_line_into_stage(lbuf, out_staged, out_count);
+    }
+    return CACHE_LOAD_OK;
+}
+
+static cache_load_status_t load_offsets_from_dir_ex_locked(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn
+) {
+    offset_entry_t staged[MAX_OFFSETS];
+    int nstaged = 0;
+    cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
+    if (st != CACHE_LOAD_OK) return st;
+
+    for (int i = 0; i < nstaged; i++) {
+        /* Built-in verified entries [0..BUILTIN_OFFSETS-1] must never be overwritten by disk cache (#05) */
+        if (!is_builtin_offset_uuid_locked(staged[i].uuid)) {
+            (void)add_offset_locked(staged[i].uuid, staged[i].uncensor_rva, staged[i].cvar_ptr_rva, NULL);
+        }
+    }
+    return CACHE_LOAD_OK;
+}
+
+/*
+ * If an earlier load failed (EIO / transient unreadable file), recover & merge the full on-disk
+ * dynamic entries before allowing any in-memory lookup miss or subsequent save to overwrite disk.
+ */
+static bool recover_degraded_cache_locked(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn
+) {
+    if (!g_cache_load_degraded) return true;
+
+    offset_entry_t disk_staged[MAX_OFFSETS];
+    int ndisk = 0;
+    cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, disk_staged, &ndisk);
+    if (st == CACHE_LOAD_FAILED) return false;
+
+    /* Preserve built-in entries first, then recovered disk entries, then any session-calibrated entries */
+    offset_entry_t session_dyn[MAX_OFFSETS];
+    int nsession = 0;
+    int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
+    for (int i = bn; i < g_offset_count; i++) {
+        session_dyn[nsession++] = g_offsets[i];
+    }
+    g_offset_count = bn;
+    if (st == CACHE_LOAD_OK) {
+        for (int i = 0; i < ndisk; i++) {
+            if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
+                (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
+                                        disk_staged[i].cvar_ptr_rva, NULL);
+            }
+        }
+    }
+    for (int i = 0; i < nsession; i++) {
+        if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
+            (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                    session_dyn[i].cvar_ptr_rva, NULL);
+        }
+    }
+    g_cache_load_degraded = false;
+    return true;
+}
+
+static size_t format_offsets_tsv_locked(char *buf, size_t cap) {
     size_t pos = 0;
     for (int i = 0; i < g_offset_count; i++) {
-        int n = snprintf(buf + pos, sizeof(buf) - pos, "%s\t0x%llX\t0x%llX\n",
+        int n = snprintf(buf + pos, cap - pos, "%s\t0x%llX\t0x%llX\n",
                          g_offsets[i].uuid,
                          (unsigned long long)g_offsets[i].uncensor_rva,
                          (unsigned long long)g_offsets[i].cvar_ptr_rva);
-        if (n < 0 || (size_t)n >= sizeof(buf) - pos) return false;
+        if (n < 0 || (size_t)n >= cap - pos) return (size_t)-1;
         pos += (size_t)n;
     }
-    return atomic_write_file(dir, path, buf, pos);
+    return pos;
+}
+
+static bool save_offsets_to_path_ex_locked(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn
+) {
+    if (g_cache_load_degraded && !recover_degraded_cache_locked(dir, path, required_uid, read_fn)) {
+        return false;
+    }
+    char buf[MAX_OFFSETS * 96];
+    size_t pos = format_offsets_tsv_locked(buf, sizeof(buf));
+    if (pos == (size_t)-1) return false;
+    return atomic_write_file_in_dir(dir, path, buf, pos, required_uid);
+}
+
+static bool save_offsets_to_path_locked(const char *dir, const char *path) {
+    return save_offsets_to_path_ex_locked(dir, path, default_cache_required_uid(), NULL);
 }
 
 static bool save_offsets_locked(void) {
     return save_offsets_to_path_locked(CACHE_DIR, CACHE_FILE);
 }
 
-static void load_offsets_from_file_locked(const char *path) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (geteuid() == 0 && st.st_uid != 0)) {
-        close(fd);
-        return;
-    }
-    FILE *fp = fdopen(fd, "r");
-    if (!fp) {
-        close(fd);
-        return;
-    }
-    char line[256];
-    while (fgets(line, sizeof(line), fp)) {
-        char uuid[40] = {0};
-        unsigned long long rva = 0, cptr = 0;
-        if (sscanf(line, "%39s\t%llx\t%llx", uuid, &rva, &cptr) >= 2 && rva > 0) {
-            /* Built-in verified entries [0..BUILTIN_OFFSETS-1] must never be overwritten by disk cache (#05) */
-            bool is_builtin = false;
-            int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-            for (int i = 0; i < bn; i++) {
-                if (strcmp(g_offsets[i].uuid, uuid) == 0) {
-                    is_builtin = true;
-                    break;
-                }
-            }
-            if (!is_builtin) {
-                (void)add_offset_locked(uuid, (uint64_t)rva, (uint64_t)cptr, NULL);
-            }
-        }
-    }
-    fclose(fp);
-}
+static cache_load_status_t load_offsets_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    bool *out_save_ok
+) {
+    offset_entry_t staged[MAX_OFFSETS];
+    int nstaged = 0;
+    cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
 
-static void load_offsets(void) {
-    bool save_ok = true;
+    char init_buf[MAX_OFFSETS * 96];
+    size_t init_len = 0;
+    bool need_init_write = false;
+
     pthread_mutex_lock(&g_lock);
     g_offset_count = 0;
+    g_cache_load_degraded = false;
     /* Built-in verified entries (arm64) */
     (void)add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL, NULL); /* WoW Forever 1.60.1.71309 */
     (void)add_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", 0x63656B8ULL, 0x6365600ULL, NULL); /* WoW Retail  12.1.7.71319 */
 
-    load_offsets_from_file_locked(CACHE_FILE);
-    save_ok = save_offsets_locked();
+    if (st == CACHE_LOAD_OK) {
+        for (int i = 0; i < nstaged; i++) {
+            if (!is_builtin_offset_uuid_locked(staged[i].uuid)) {
+                (void)add_offset_locked(staged[i].uuid, staged[i].uncensor_rva, staged[i].cvar_ptr_rva, NULL);
+            }
+        }
+    } else if (st == CACHE_LOAD_MISSING) {
+        init_len = format_offsets_tsv_locked(init_buf, sizeof(init_buf));
+        need_init_write = (init_len != (size_t)-1);
+    } else {
+        g_cache_load_degraded = true;
+    }
     pthread_mutex_unlock(&g_lock);
 
-    if (!save_ok) {
-        emit_log("警告: 偏移缓存文件写入失败 (%s)", CACHE_FILE);
+    bool save_ok = true;
+    if (st == CACHE_LOAD_MISSING) {
+        save_ok = need_init_write && atomic_write_file_in_dir(dir, path, init_buf, init_len, required_uid);
+    } else if (st == CACHE_LOAD_FAILED) {
+        save_ok = false;
+    }
+    if (out_save_ok) *out_save_ok = save_ok;
+    return st;
+}
+
+static void load_offsets(void) {
+    bool save_ok = true;
+    cache_load_status_t st = load_offsets_at_ex(
+        CACHE_DIR, CACHE_FILE, default_cache_required_uid(), NULL, &save_ok
+    );
+    if (st == CACHE_LOAD_FAILED) {
+        emit_log("警告: 偏移缓存目录或文件校验/读取失败，已保留原文件且暂不覆盖 (%s)", CACHE_FILE);
+    } else if (!save_ok) {
+        emit_log("警告: 偏移缓存文件初始化写入失败 (%s)", CACHE_FILE);
     }
 }
 
@@ -652,6 +990,11 @@ static void *uncensor_worker(void *arg) {
     uint64_t rva = 0, cvar_ptr_rva = 0;
     pthread_mutex_lock(&g_lock);
     bool cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+    if (!cached && g_cache_load_degraded) {
+        if (recover_degraded_cache_locked(CACHE_DIR, CACHE_FILE, default_cache_required_uid(), NULL)) {
+            cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+        }
+    }
     pthread_mutex_unlock(&g_lock);
 
     if (!cached) {
