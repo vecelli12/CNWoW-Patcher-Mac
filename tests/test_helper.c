@@ -1353,6 +1353,9 @@ static bool mock_id_calibrate_running(
 
 static const uint32_t *g_ctor_cal_insns = NULL;
 static int g_ctor_cal_count = 0;
+static const uint32_t *g_ctor_callee_insns = NULL;
+static int g_ctor_callee_count = 0;
+static uint64_t g_ctor_callee_rva = 0;
 
 static bool mock_ctor_calibrate_running(
     pid_t pid,
@@ -1368,9 +1371,13 @@ static bool mock_ctor_calibrate_running(
         return false;
     }
     g_id_test.calibrate_calls++;
-    uint32_t field_off = cnwow_ctor_find_default_field(g_ctor_cal_insns, g_ctor_cal_count);
+    uint32_t field_off = cnwow_ctor_find_default_field_with_callee(
+        g_ctor_cal_insns, g_ctor_cal_count,
+        g_ctor_callee_insns, g_ctor_callee_count,
+        g_ctor_callee_rva
+    );
     if (field_off == 0) {
-        snprintf(out->error, sizeof(out->error), "未能匹配预期的 CVarBool 构造模式");
+        snprintf(out->error, sizeof(out->error), "未能证实构造函数默认字段的对象来源");
         return false;
     }
     out->found = true;
@@ -1581,9 +1588,35 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert_states("pinning", "idle", "pinning", "0", "late failure from old start_us must not pollute new instance");
     }
 
-    /* 8. Unproven / ambiguous post-BL X0 ctor MUST fail calibration and NEVER enter dynamic cache,
-     *    while the real Retail 12.1.7 CVarBool ctor (vtable-proven post-BL X0) calibrates & caches cleanly. */
+    /* 8. Interprocedural object-identity gate on auto-calibration:
+     *    - 8a: Ordinary helper returning ANOTHER object + caller storing BOTH static table pointer
+     *          (`ADRP+ADD -> STR [X0,#0]`) AND bool field (`STRB W19, [X0,#0x40]`) MUST fail
+     *          calibration and leave in-memory cache, on-disk offsets.tsv, and reloaded cache untouched.
+     *    - 8b: Ambiguous dual-offset stores even with a proven Base::Base MUST also be rejected.
+     *    - 8c: Real Retail 12.1.7.71319 CVarBool::CVarBool + Base::Base (@0xB6874) proves X0 == `this`,
+     *          persists +0xC8 to offsets.tsv, reloads cleanly, and pins on simulated next launch. */
     {
+        static const uint32_t k_retail_base[] = {
+            0xd10203ffu, 0xa90367fau, 0xa9045ff8u, 0xa90557f6u, 0xa9064ff4u, 0xa9077bfdu, 0x9101c3fdu, 0xaa0703f6u,
+            0xaa0603f8u, 0xaa0503f7u, 0xaa0303f4u, 0xaa0203f5u, 0xaa0003f3u, 0xd001c2c8u, 0xf941f508u, 0xf9400108u,
+            0xf90017e8u, 0xa900fc1fu, 0xd001c3a8u, 0x91360108u, 0x3203009au, 0xf9000008u, 0xb40002a1u, 0xd28464a8u,
+            0xf2b08448u, 0xf2d39c88u, 0xf2f97e48u, 0x3940002bu, 0x3400024bu, 0x52800029u, 0xd280366au, 0xf2c0200au,
+            0x13001d6bu, 0x5101056cu, 0x1100816du, 0x7100699fu, 0x1a8b31abu, 0xca0b0108u, 0x9b0a7d08u, 0x3869682bu,
+            0x91000529u, 0x35fffeebu, 0x14000004u, 0xd2800008u, 0x90019181u, 0x911d6021u, 0xa9018668u, 0xaa0103e0u,
+            0x94c88f85u, 0xaa1303e8u, 0x38058d1fu, 0xaa1303f9u, 0xf8040f28u, 0xa93ee320u, 0x293f5f3au, 0xb001a628u,
+            0x3dc2e900u, 0x3c808320u, 0xb4000236u, 0xf9400bb7u, 0xd0fffe08u, 0x9139a108u, 0xd0fffe09u, 0x9139d129u,
+            0xa9072668u, 0x52800300u, 0x52800101u, 0x52800122u, 0xd2800003u, 0x128000a4u, 0x52800005u, 0x94b2b7e4u,
+            0xa9005c16u, 0xf9004260u, 0x14000004u, 0xb0fffca8u, 0x912ff108u, 0xa907227fu, 0x7901227fu, 0x2a1503e8u,
+            0xf90003e8u, 0x900191a1u, 0x913d8021u, 0xaa1903e0u, 0x97fde5eeu, 0xaa1303e8u, 0x380b8d1fu, 0xa93e211fu,
+            0x9001a609u, 0x3dc1ed20u, 0x3c9f0100u, 0xb40004d4u, 0xb9400688u, 0x29472a69u, 0x2a080128u, 0x32020108u,
+            0xb9003a68u, 0x7100155fu, 0x54000061u, 0xb9400a88u, 0xb9003e68u, 0x91004289u, 0xf9400a8au, 0xf900066au,
+            0xaa0a03e8u, 0xc8a8fd33u, 0xeb0a011fu, 0x54000100u, 0xaa0803e9u, 0xf9000668u, 0x9100428au, 0xc8a9fd53u,
+            0xeb08013fu, 0xaa0903e8u, 0x54ffff61u, 0x39400288u, 0x340001a8u, 0xb0fffca8u, 0x912ff108u, 0xa900a3ffu,
+            0x910023f4u, 0x910023e1u, 0xaa1303e0u, 0x97fffe6du, 0xf9400be8u, 0x91004280u, 0xd2800001u, 0x52800002u,
+            0xd63f0100u, 0xf94017e8u, 0xd001c2c9u, 0xf941f529u, 0xf9400129u, 0xeb08013fu, 0x54000121u, 0xaa1303e0u,
+            0xa9477bfdu, 0xa9464ff4u, 0xa94557f6u, 0xa9445ff8u, 0xa94367fau, 0x910203ffu, 0xd65f03c0u, 0x94c88000u
+        };
+
         bool save_ok = false;
         assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
         uint64_t rva = 0, cptr = 0;
@@ -1597,13 +1630,28 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         g_id_test.running_readable = true;
         snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_a);
 
-        /* 8a: Ordinary helper returning another object (no vtable proof) -> rejected, cache untouched */
-        static const uint32_t k_unproven[] = {
-            0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x39010013u, 0xd65f03c0u
+        /* 8a: Ordinary helper returning ANOTHER object + caller storing static table ptr [X0,#0] + bool [X0,#0x40] */
+        static const uint32_t k_other_obj_caller[] = {
+            0xaa0203f3u, /* MOV X19, X2 */
+            0xaa0003f4u, /* MOV X20, X0 */
+            0x94000010u, /* BL SomeHelper (returns another object) */
+            0xd001c388u, /* ADRP X8, static_table */
+            0x910f0108u, /* ADD X8, X8, #0x3C0 */
+            0xf9000008u, /* STR X8, [X0, #0] */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0xd65f03c0u  /* RET */
         };
-        g_ctor_cal_insns = k_unproven;
-        g_ctor_cal_count = (int)(sizeof(k_unproven) / sizeof(k_unproven[0]));
+        static const uint32_t k_other_obj_callee[] = {
+            0xf9401000u, /* LDR X0, [X0, #0x20] — returns another object, NOT arg0! */
+            0xd65f03c0u  /* RET */
+        };
+        g_ctor_cal_insns    = k_other_obj_caller;
+        g_ctor_cal_count    = (int)(sizeof(k_other_obj_caller) / sizeof(k_other_obj_caller[0]));
+        g_ctor_callee_insns = k_other_obj_callee;
+        g_ctor_callee_count = (int)(sizeof(k_other_obj_callee) / sizeof(k_other_obj_callee[0]));
+        g_ctor_callee_rva   = 0x10000ULL;
         g_id_test.calibrate_calls = 0;
+        g_id_test.pin_calls = 0;
         pthread_mutex_lock(&g_lock);
         memset(g_procs, 0, sizeof(g_procs));
         g_proc_count = 1;
@@ -1611,20 +1659,26 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
 
         run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
-        assert(g_id_test.calibrate_calls == 1);
+        assert(g_id_test.calibrate_calls == 1 && g_id_test.pin_calls == 0);
         assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
         assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
         assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
-        assert_states("failed", "idle", "failed", "0", "unproven BL X0 ctor -> failed & not cached");
+        assert_states("failed", "idle", "failed", "0", "other-object static-table BL X0 -> failed & not cached");
+        /* Reload cache from disk and confirm simulated next launch still does NOT read wrong offset */
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
 
-        /* 8b: Ambiguous dual-offset stores on vtable-proven X0 -> rejected, cache untouched */
+        /* 8b: Ambiguous dual-offset stores on proven Base::Base X0 -> rejected, cache untouched */
         static const uint32_t k_ambig[] = {
             0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
             0xd001c388u, 0x910f0108u, 0xf9000008u,
             0x39010013u, 0x39032013u, 0xd65f03c0u
         };
-        g_ctor_cal_insns = k_ambig;
-        g_ctor_cal_count = (int)(sizeof(k_ambig) / sizeof(k_ambig[0]));
+        g_ctor_cal_insns    = k_ambig;
+        g_ctor_cal_count    = (int)(sizeof(k_ambig) / sizeof(k_ambig[0]));
+        g_ctor_callee_insns = k_retail_base;
+        g_ctor_callee_count = (int)(sizeof(k_retail_base) / sizeof(k_retail_base[0]));
+        g_ctor_callee_rva   = 0xB6874ULL;
         g_id_test.calibrate_calls = 0;
         pthread_mutex_lock(&g_lock);
         memset(g_procs, 0, sizeof(g_procs));
@@ -1633,13 +1687,13 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
 
         run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
-        assert(g_id_test.calibrate_calls == 1);
+        assert(g_id_test.calibrate_calls == 1 && g_id_test.pin_calls == 0);
         assert(!lookup_offset_locked(info_a.uuid_str, &rva, &cptr));
         assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
         assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
-        assert_states("failed", "idle", "failed", "0", "ambiguous ctor -> failed & not cached");
+        assert_states("failed", "idle", "failed", "0", "ambiguous ctor with proven base -> failed & not cached");
 
-        /* 8c: Real Retail 12.1.7.71319 CVarBool ctor -> accepted (+0xC8) and persisted to dynamic cache */
+        /* 8c: Real Retail 12.1.7.71319 CVarBool::CVarBool + Base::Base -> accepted (+0xC8), cached & reloaded */
         static const uint32_t k_retail_ctor[] = {
             0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
             0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
@@ -1649,9 +1703,13 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
             0xaa1403e0u, 0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu,
             0xd65f03c0u
         };
-        g_ctor_cal_insns = k_retail_ctor;
-        g_ctor_cal_count = (int)(sizeof(k_retail_ctor) / sizeof(k_retail_ctor[0]));
+        g_ctor_cal_insns    = k_retail_ctor;
+        g_ctor_cal_count    = (int)(sizeof(k_retail_ctor) / sizeof(k_retail_ctor[0]));
+        g_ctor_callee_insns = k_retail_base;
+        g_ctor_callee_count = (int)(sizeof(k_retail_base) / sizeof(k_retail_base[0]));
+        g_ctor_callee_rva   = 0xB6874ULL;
         g_id_test.calibrate_calls = 0;
+        g_id_test.pin_calls = 0;
         pthread_mutex_lock(&g_lock);
         memset(g_procs, 0, sizeof(g_procs));
         g_proc_count = 1;
@@ -1659,14 +1717,34 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
 
         run_uncensor_target_with_ops(6100, 333333ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
-        assert(g_id_test.calibrate_calls == 1);
+        assert(g_id_test.calibrate_calls == 1 && g_id_test.pin_calls == 0);
         assert(lookup_offset_locked(info_a.uuid_str, &rva, &cptr) &&
                rva == info_a.data_rva_start + 0xC8ULL && cptr == info_a.data_rva_start + 0x10ULL);
         assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
         assert(strstr(after_tsv, info_a.uuid_str) != NULL);
-        assert_states("need_restart", "idle", "need_restart", "0", "real Retail ctor -> cached & need_restart");
+        assert_states("need_restart", "idle", "need_restart", "0", "real Retail ctor+base -> cached & need_restart");
+
+        /* Reload from disk and simulate next launch: hits cached +0xC8 directly without recalibrating */
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        g_id_test.calibrate_calls = 0;
+        g_id_test.pin_calls = 0;
+        g_id_test.last_pinned_rva = 0;
+        g_id_test.live_pid = 6101;
+        g_id_test.live_start_us = 444444ULL;
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 6101; g_procs[0].start_time_us = 444444ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        pthread_mutex_unlock(&g_lock);
+        run_uncensor_target_with_ops(6101, 444444ULL, CNWOW_FLAVOR_RETAIL, fix_a, &ctor_ops, cdir, cfile, my_uid);
+        assert(g_id_test.calibrate_calls == 0 && g_id_test.pin_calls == 1 &&
+               g_id_test.last_pinned_rva == info_a.data_rva_start + 0xC8ULL);
+
         g_ctor_cal_insns = NULL;
         g_ctor_cal_count = 0;
+        g_ctor_callee_insns = NULL;
+        g_ctor_callee_count = 0;
+        g_ctor_callee_rva = 0;
     }
 
     g_proc_count = 0;

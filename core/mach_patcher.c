@@ -1320,24 +1320,518 @@ static bool is_arm64_ret(uint32_t insn) {
     return (insn == 0xd65f03c0u || insn == 0xd65f0bffu || insn == 0xd65f0fffu);
 }
 
-static void ctor_clobber_reg(
-    int r,
-    uint32_t *this_regs,
-    uint32_t *spec_this_regs,
-    uint32_t *def_regs,
-    uint32_t *arg_regs,
-    uint32_t *adrp_regs,
-    uint32_t *vtable_regs
-) {
-    if (r >= 0 && r < 31) {
-        uint32_t mask = ~(1u << r);
-        *this_regs      &= mask;
-        *spec_this_regs &= mask;
-        *def_regs       &= mask;
-        *arg_regs       &= mask;
-        *adrp_regs      &= mask;
-        *vtable_regs    &= mask;
+static bool is_arm64_call(uint32_t insn) {
+    /* Direct BL, indirect BLR, or PAC BLRAA/BLRAB/BLRAAZ/BLRABZ */
+    return ((insn & 0xfc000000u) == 0x94000000u ||
+            (insn & 0xfffffc1fu) == 0xd63f0000u ||
+            (insn & 0xffbffc1fu) == 0xd63f081fu ||
+            (insn & 0xffbffc00u) == 0xd73f0800u);
+}
+
+static bool is_arm64_indirect_br(uint32_t insn) {
+    /* Indirect BR or PAC BRAA/BRAB/BRAAZ/BRABZ */
+    return ((insn & 0xfffffc1fu) == 0xd61f0000u ||
+            (insn & 0xffbffc1fu) == 0xd61f081fu ||
+            (insn & 0xffbffc00u) == 0xd71f0800u);
+}
+
+static bool decode_arm64_mov64(uint32_t insn, int *out_dst, int *out_src) {
+    /* 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm, LSL #0) */
+    if ((insn & 0xffe0ffe0u) != 0xaa0003e0u) return false;
+    int dst = (int)(insn & 0x1fu);
+    int src = (int)((insn >> 16) & 0x1fu);
+    if (dst >= 31 || src >= 31) return false;
+    *out_dst = dst;
+    *out_src = src;
+    return true;
+}
+
+static bool arm64_decode_branch_target(uint32_t insn, int idx, int64_t *out_target, bool *out_is_bne) {
+    if (out_is_bne) *out_is_bne = false;
+    /* Unconditional B imm26 */
+    if ((insn & 0xfc000000u) == 0x14000000u) {
+        int32_t imm26 = (int32_t)(insn & 0x03ffffffu);
+        if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
+        *out_target = (int64_t)idx + (int64_t)imm26;
+        return true;
     }
+    /* Conditional B.cond imm19 */
+    if ((insn & 0xff000010u) == 0x54000000u) {
+        int32_t imm19 = (int32_t)((insn >> 5) & 0x7ffffu);
+        if (imm19 & 0x40000) imm19 |= (int32_t)0xfff80000u;
+        *out_target = (int64_t)idx + (int64_t)imm19;
+        if (out_is_bne) *out_is_bne = ((insn & 0xfu) == 1u);
+        return true;
+    }
+    /* CBZ / CBNZ imm19 */
+    if ((insn & 0x7e000000u) == 0x34000000u) {
+        int32_t imm19 = (int32_t)((insn >> 5) & 0x7ffffu);
+        if (imm19 & 0x40000) imm19 |= (int32_t)0xfff80000u;
+        *out_target = (int64_t)idx + (int64_t)imm19;
+        return true;
+    }
+    /* TBZ / TBNZ imm14 */
+    if ((insn & 0x7e000000u) == 0x36000000u) {
+        int32_t imm14 = (int32_t)((insn >> 5) & 0x3fffu);
+        if (imm14 & 0x2000) imm14 |= (int32_t)0xffffc000u;
+        *out_target = (int64_t)idx + (int64_t)imm14;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Return a conservative bitmask of GPRs X0..X30 (bits 0..30) that `insn` may modify.
+ * Any unrecognized/unmodeled instruction fails closed by returning 0x7fffffffu (all GPRs clobbered).
+ */
+static uint32_t arm64_written_gpr_mask(uint32_t insn) {
+    if (is_arm64_ret(insn)) return 0u;
+
+    /* 1. Data Processing — Immediate (op0 = 100x): only writes Rd */
+    if ((insn & 0x1c000000u) == 0x10000000u) {
+        int rd = (int)(insn & 0x1fu);
+        return (rd < 31) ? (1u << rd) : 0u;
+    }
+
+    /* 2. Branches, Exception Generating & System Instructions (op0 = 101x) */
+    if ((insn & 0x1c000000u) == 0x14000000u) {
+        if ((insn & 0xfc000000u) == 0x14000000u ||
+            (insn & 0xff000010u) == 0x54000000u ||
+            (insn & 0x7e000000u) == 0x34000000u ||
+            (insn & 0x7e000000u) == 0x36000000u) {
+            return 0u;
+        }
+        if (is_arm64_call(insn)) {
+            /* AAPCS64: caller-saved X0..X18 and LR(X30) clobbered; callee-saved X19..X28 preserved */
+            return 0x4007ffffu;
+        }
+        if ((insn & 0xfff00000u) == 0xd5300000u || (insn & 0xfff80000u) == 0xd5280000u) {
+            /* MRS / SYSL writes Rt */
+            int rt = (int)(insn & 0x1fu);
+            return (rt < 31) ? (1u << rt) : 0u;
+        }
+        if ((insn & 0xfffff000u) == 0xd5032000u) {
+            /* Hints (NOP/BTI/YIELD/PACIASP/AUTIASP): PAC hints may sign/auth LR (X30) only */
+            return 0x40000000u;
+        }
+        if ((insn & 0xfffff000u) == 0xd5033000u ||
+            (insn & 0xfff00000u) == 0xd5100000u ||
+            (insn & 0xfff8f01fu) == 0xd500401fu) {
+            /* Barriers (DMB/DSB/ISB/CLREX) & MSR write no GPR */
+            return 0u;
+        }
+        return 0x7fffffffu; /* fail-closed on BR, SVC/BRK/HLT, ERET, SYS, etc. */
+    }
+
+    /* 3. Data Processing — Register (op0 = x101): CCMP/CCMN write NZCV only; others write Rd */
+    if ((insn & 0x0e000000u) == 0x0a000000u) {
+        if ((insn & 0x1fe00400u) == 0x1a400000u) return 0u;
+        int rd = (int)(insn & 0x1fu);
+        return (rd < 31) ? (1u << rd) : 0u;
+    }
+
+    /* 4. Loads and Stores (op0 = x1x0) */
+    if ((insn & 0x0a000000u) == 0x08000000u) {
+        /* Load/Store Pair (LDP/STP/LDNP/STNP) */
+        if ((insn & 0x3a000000u) == 0x28000000u) {
+            bool is_load = ((insn & (1u << 22)) != 0);
+            bool is_simd = ((insn & (1u << 26)) != 0);
+            uint32_t addr_mode = (insn >> 23) & 3u;
+            uint32_t m = 0u;
+            if (is_load && !is_simd) {
+                int rt  = (int)(insn & 0x1fu);
+                int rt2 = (int)((insn >> 10) & 0x1fu);
+                if (rt < 31)  m |= (1u << rt);
+                if (rt2 < 31) m |= (1u << rt2);
+            }
+            if (addr_mode == 1u || addr_mode == 3u) {
+                int rn = (int)((insn >> 5) & 0x1fu);
+                if (rn < 31) m |= (1u << rn);
+            }
+            return m;
+        }
+
+        /* Single-register Load/Store, Atomic Memory Ops (LDADD/SWP/etc.), and PAC LDRAA/LDRAB */
+        if ((insn & 0x3a000000u) == 0x38000000u) {
+            bool is_simd = ((insn & (1u << 26)) != 0);
+            bool bit24   = ((insn & (1u << 24)) != 0);
+            bool bit21   = ((insn & (1u << 21)) != 0);
+            if (!is_simd && !bit24 && bit21) {
+                uint32_t low2 = (insn >> 10) & 3u;
+                if (low2 == 0u) {
+                    /* Atomic memory op (LDADD/LDCLR/LDEOR/LDSET/SWP): writes Rt even when opc==0 */
+                    int rt = (int)(insn & 0x1fu);
+                    return (rt < 31) ? (1u << rt) : 0u;
+                }
+                if ((low2 & 1u) != 0u) {
+                    /* PAC LDRAA/LDRAB: writes Rt, and Rn when writeback bit 11 is set */
+                    int rt = (int)(insn & 0x1fu);
+                    uint32_t m = (rt < 31) ? (1u << rt) : 0u;
+                    if ((insn & (1u << 11)) != 0) {
+                        int rn = (int)((insn >> 5) & 0x1fu);
+                        if (rn < 31) m |= (1u << rn);
+                    }
+                    return m;
+                }
+                /* Register-offset LDR/STR (low2 == 2) */
+                uint32_t opc = (insn >> 22) & 3u;
+                int rt = (int)(insn & 0x1fu);
+                return (opc != 0u && rt < 31) ? (1u << rt) : 0u;
+            }
+            uint32_t opc = (insn >> 22) & 3u;
+            uint32_t m = 0u;
+            if (!is_simd && opc != 0u) {
+                int rt = (int)(insn & 0x1fu);
+                if (rt < 31) m |= (1u << rt);
+            }
+            if (!bit24 && !bit21) {
+                uint32_t idx_mode = (insn >> 10) & 3u;
+                if (idx_mode == 1u || idx_mode == 3u) {
+                    int rn = (int)((insn >> 5) & 0x1fu);
+                    if (rn < 31) m |= (1u << rn);
+                }
+            }
+            return m;
+        }
+
+        /* CAS / CASB / CASH / CASA / CASL / CASAL: writes Rs ONLY (Rt & Rn are read-only) */
+        if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
+            int rs = (int)((insn >> 16) & 0x1fu);
+            return (rs < 31) ? (1u << rs) : 0u;
+        }
+
+        /* CASP / CASPA / CASPL / CASPAL: writes Rs and Rs+1 ONLY */
+        if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+            int rs = (int)((insn >> 16) & 0x1fu);
+            uint32_t m = 0u;
+            if (rs < 31)     m |= (1u << rs);
+            if (rs + 1 < 31) m |= (1u << (rs + 1));
+            return m;
+        }
+
+        /* Load/Store Exclusive & Ordered (LDXR/STXR/LDAR/STLR/LDXP/STXP) */
+        if ((insn & 0x3f000000u) == 0x08000000u) {
+            bool is_load = ((insn & (1u << 22)) != 0);
+            uint32_t m = 0u;
+            if (is_load) {
+                int rt = (int)(insn & 0x1fu);
+                if (rt < 31) m |= (1u << rt);
+                if ((insn & (1u << 21)) != 0 && (insn & (1u << 23)) == 0) {
+                    int rt2 = (int)((insn >> 10) & 0x1fu);
+                    if (rt2 < 31) m |= (1u << rt2);
+                }
+            } else if ((insn & (1u << 23)) == 0) {
+                int rs = (int)((insn >> 16) & 0x1fu);
+                if (rs < 31) m |= (1u << rs);
+            }
+            return m;
+        }
+
+        /* LDR (literal) */
+        if ((insn & 0x3b000000u) == 0x18000000u) {
+            bool is_simd = ((insn & (1u << 26)) != 0);
+            int rt = (int)(insn & 0x1fu);
+            return (!is_simd && rt < 31) ? (1u << rt) : 0u;
+        }
+
+        /* LDAPUR / STLUR */
+        if ((insn & 0x3b200c00u) == 0x19000000u) {
+            uint32_t opc = (insn >> 22) & 3u;
+            int rt = (int)(insn & 0x1fu);
+            return (opc != 0u && rt < 31) ? (1u << rt) : 0u;
+        }
+
+        /* Advanced SIMD LD1..LD4 / ST1..ST4: only writes Rn if post-indexed (bit 23) */
+        if ((insn & 0xbe000000u) == 0x0c000000u) {
+            if ((insn & (1u << 23)) != 0) {
+                int rn = (int)((insn >> 5) & 0x1fu);
+                return (rn < 31) ? (1u << rn) : 0u;
+            }
+            return 0u;
+        }
+
+        return 0x7fffffffu; /* fail-closed on unknown load/store encoding */
+    }
+
+    /* 5. Scalar FP / Advanced SIMD (op0 = x111): FP-to-GPR & UMOV/SMOV write Rd; others touch V regs only */
+    if ((insn & 0x0e000000u) == 0x0e000000u) {
+        if ((insn & 0x5f200000u) == 0x1e200000u || (insn & 0xbf20ec00u) == 0x0e002c00u) {
+            int rd = (int)(insn & 0x1fu);
+            return (rd < 31) ? (1u << rd) : 0u;
+        }
+        return 0u;
+    }
+
+    return 0x7fffffffu; /* fail-closed on UDF / SVE / SME / reserved */
+}
+
+static bool decode_got_canary_load(
+    const uint32_t *insns,
+    int idx,
+    uint64_t callee_rva,
+    int *out_reg,
+    uint64_t *out_page,
+    uint32_t *out_got_off
+) {
+    int rd = -1;
+    uint64_t page = 0;
+    if (!decode_adrp(insns[idx], callee_rva + (uint64_t)idx * 4ULL, &rd, &page) || rd >= 31) {
+        return false;
+    }
+    uint32_t ldr_got = insns[idx + 1];
+    if ((ldr_got & 0xffc00000u) != 0xf9400000u ||
+        (int)(ldr_got & 0x1fu) != rd ||
+        (int)((ldr_got >> 5) & 0x1fu) != rd) {
+        return false;
+    }
+    uint32_t got_off = ((ldr_got >> 10) & 0xfffu) * 8u;
+
+    uint32_t ldr_val = insns[idx + 2];
+    if ((ldr_val & 0xffc00000u) != 0xf9400000u ||
+        (int)(ldr_val & 0x1fu) != rd ||
+        (int)((ldr_val >> 5) & 0x1fu) != rd ||
+        ((ldr_val >> 10) & 0xfffu) != 0u) {
+        return false;
+    }
+    *out_reg = rd;
+    *out_page = page;
+    *out_got_off = got_off;
+    return true;
+}
+
+static bool decode_stack_canary_slot(
+    uint32_t insn,
+    bool expect_load,
+    int *out_reg,
+    int *out_base,
+    int32_t *out_off
+) {
+    uint32_t uimm_op = expect_load ? 0xf9400000u : 0xf9000000u;
+    if ((insn & 0xffc00000u) == uimm_op) {
+        int rt = (int)(insn & 0x1fu);
+        int rn = (int)((insn >> 5) & 0x1fu);
+        if (rt < 31 && rn == 31) {
+            *out_reg = rt;
+            *out_base = 31;
+            *out_off = (int32_t)(((insn >> 10) & 0xfffu) * 8u);
+            return true;
+        }
+    }
+    uint32_t unscaled_op = expect_load ? 0xf8400000u : 0xf8000000u;
+    if ((insn & 0xffe00c00u) == unscaled_op) {
+        int rt = (int)(insn & 0x1fu);
+        int rn = (int)((insn >> 5) & 0x1fu);
+        if (rt < 31 && rn == 29) {
+            int32_t simm9 = (int32_t)((insn >> 12) & 0x1ffu);
+            if (simm9 & 0x100) simm9 |= (int32_t)0xfffffe00u;
+            *out_reg = rt;
+            *out_base = 29;
+            *out_off = simm9;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Verify Apple Clang's standard arm64 stack-protector epilogue check:
+ *  - Prologue (linear before first branch/call) loaded *GOT[guard] and stored to [SP+#off] (or [X29+#off])
+ *  - Epilogue immediately before bne_idx reloads the exact same slot & exact same GOT[guard], compares
+ *    them with CMP (SUBS XZR, Xn, Xm), and branches via B.NE to ret_idx + 1
+ *  - insns[ret_idx + 1] is a noreturn failure call/trap (BL ___stack_chk_fail / BRK / UDF)
+ */
+static bool is_stack_canary_epilogue_guard(
+    const uint32_t *insns,
+    int n,
+    uint64_t callee_rva,
+    int bne_idx,
+    int ret_idx
+) {
+    if (bne_idx < 5 || ret_idx + 1 >= n) return false;
+    uint32_t cold = insns[ret_idx + 1];
+    bool cold_is_fail = ((cold & 0xfc000000u) == 0x94000000u || /* BL ___stack_chk_fail */
+                         (cold & 0xffe0001fu) == 0xd4200000u || /* BRK */
+                         (cold & 0xffff0000u) == 0x00000000u);  /* UDF */
+    if (!cold_is_fail) return false;
+
+    /* insns[bne_idx - 1]: 64-bit CMP Xn, Xm (SUBS XZR, Xn, Xm, LSL #0) */
+    uint32_t cmp = insns[bne_idx - 1];
+    if ((cmp & 0xffe0fc1fu) != 0xeb00001fu) return false;
+    int cmp_rn = (int)((cmp >> 5) & 0x1fu);
+    int cmp_rm = (int)((cmp >> 16) & 0x1fu);
+    if (cmp_rn >= 31 || cmp_rm >= 31 || cmp_rn == cmp_rm) return false;
+
+    int epi_slot_reg = -1, epi_base = -1, epi_got_reg = -1;
+    int32_t epi_off = 0;
+    uint64_t epi_page = 0;
+    uint32_t epi_got_off = 0;
+    bool epi_ok = false;
+
+    /* Order 1: LDR slot; ADRP+LDR+LDR guard; CMP; B.NE */
+    if (decode_stack_canary_slot(insns[bne_idx - 5], true, &epi_slot_reg, &epi_base, &epi_off) &&
+        decode_got_canary_load(insns, bne_idx - 4, callee_rva, &epi_got_reg, &epi_page, &epi_got_off)) {
+        epi_ok = true;
+    } else if (decode_got_canary_load(insns, bne_idx - 5, callee_rva, &epi_got_reg, &epi_page, &epi_got_off) &&
+               decode_stack_canary_slot(insns[bne_idx - 2], true, &epi_slot_reg, &epi_base, &epi_off)) {
+        /* Order 2: ADRP+LDR+LDR guard; LDR slot; CMP; B.NE */
+        epi_ok = true;
+    }
+    if (!epi_ok) return false;
+    if (!((epi_slot_reg == cmp_rn && epi_got_reg == cmp_rm) ||
+          (epi_slot_reg == cmp_rm && epi_got_reg == cmp_rn))) {
+        return false;
+    }
+
+    /* Confirm matching canary save in the linear prologue before the first branch or call */
+    int linear_end = bne_idx - 5;
+    for (int i = 0; i < linear_end; i++) {
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insns[i], i, &tgt, NULL) || is_arm64_call(insns[i])) {
+            linear_end = i;
+            break;
+        }
+    }
+    for (int p = 0; p + 3 < linear_end; p++) {
+        int pro_got_reg = -1, pro_slot_reg = -1, pro_base = -1;
+        uint64_t pro_page = 0;
+        uint32_t pro_got_off = 0;
+        int32_t pro_off = 0;
+        if (decode_got_canary_load(insns, p, callee_rva, &pro_got_reg, &pro_page, &pro_got_off) &&
+            decode_stack_canary_slot(insns[p + 3], false, &pro_slot_reg, &pro_base, &pro_off) &&
+            pro_got_reg == pro_slot_reg &&
+            pro_page == epi_page &&
+            pro_got_off == epi_got_off &&
+            pro_base == epi_base &&
+            pro_off == epi_off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva) {
+    if (!insns || n <= 0) return false;
+
+    /* 1. Locate first RET within [0 .. n) */
+    int ret_idx = -1;
+    for (int i = 0; i < n; i++) {
+        if (is_arm64_ret(insns[i])) {
+            ret_idx = i;
+            break;
+        }
+    }
+    if (ret_idx < 0) return false;
+
+    /* Reject any indirect jump BR/BRAA/BRAB inside [0 .. ret_idx) */
+    for (int i = 0; i < ret_idx; i++) {
+        if (is_arm64_indirect_br(insns[i])) return false;
+    }
+
+    /* 2. Case A: Leaf passthrough — zero calls, zero writes to X0 before RET, and all branches
+     *    stay inside [0 .. ret_idx] (or verified Apple Clang stack-canary guard -> ret_idx + 1). */
+    bool has_call = false;
+    bool writes_x0 = false;
+    for (int i = 0; i < ret_idx; i++) {
+        if (is_arm64_call(insns[i])) {
+            has_call = true;
+            break;
+        }
+        if ((arm64_written_gpr_mask(insns[i]) & 1u) != 0) {
+            writes_x0 = true;
+            break;
+        }
+    }
+    if (!has_call && !writes_x0) {
+        bool all_branches_ok = true;
+        for (int i = 0; i < ret_idx; i++) {
+            int64_t target = 0;
+            bool is_bne = false;
+            if (!arm64_decode_branch_target(insns[i], i, &target, &is_bne)) continue;
+            if (target >= 0 && target <= (int64_t)ret_idx) continue;
+            if (is_bne && target == (int64_t)ret_idx + 1 &&
+                is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx)) {
+                continue;
+            }
+            all_branches_ok = false;
+            break;
+        }
+        if (all_branches_ok) return true;
+    }
+
+    /* 3. Case B: Callee-saved passthrough (e.g. Base::Base saving X0 -> X19..X28 in linear prologue
+     *    and restoring MOV X0, Xk in a non-bypassable epilogue before RET). */
+    int save_idx_by_reg[31];
+    for (int r = 0; r < 31; r++) save_idx_by_reg[r] = -1;
+
+    for (int i = 0; i < ret_idx; i++) {
+        uint32_t insn = insns[i];
+        int64_t target = 0;
+        if (arm64_decode_branch_target(insn, i, &target, NULL) || is_arm64_call(insn)) {
+            break;
+        }
+        int dst = -1, src = -1;
+        if (decode_arm64_mov64(insn, &dst, &src) && src == 0 && dst >= 19 && dst <= 28) {
+            save_idx_by_reg[dst] = i;
+            continue;
+        }
+        uint32_t wmask = arm64_written_gpr_mask(insn);
+        for (int r = 19; r <= 28; r++) {
+            if ((wmask & (1u << r)) != 0) save_idx_by_reg[r] = -1;
+        }
+        if ((wmask & 1u) != 0) {
+            break;
+        }
+    }
+
+    /* 4. Walk linear epilogue backwards from ret_idx - 1 to find 64-bit MOV X0, Xk */
+    int mov_x0_idx = -1;
+    int save_reg = -1;
+    for (int i = ret_idx - 1; i >= 0; i--) {
+        uint32_t insn = insns[i];
+        int64_t target = 0;
+        if (arm64_decode_branch_target(insn, i, &target, NULL) || is_arm64_call(insn)) {
+            break;
+        }
+        int dst = -1, src = -1;
+        if (decode_arm64_mov64(insn, &dst, &src) && dst == 0) {
+            if (src >= 19 && src <= 28 && save_idx_by_reg[src] >= 0 && save_idx_by_reg[src] < i) {
+                mov_x0_idx = i;
+                save_reg = src;
+            }
+            break;
+        }
+        if ((arm64_written_gpr_mask(insn) & 1u) != 0) {
+            break;
+        }
+    }
+    if (mov_x0_idx < 0 || save_reg < 0) return false;
+    int save_idx = save_idx_by_reg[save_reg];
+
+    /* 5. Verify callee-saved register Xk is NEVER modified anywhere in (save_idx .. mov_x0_idx) */
+    uint32_t save_bit = 1u << save_reg;
+    for (int i = save_idx + 1; i < mov_x0_idx; i++) {
+        if ((arm64_written_gpr_mask(insns[i]) & save_bit) != 0) {
+            return false;
+        }
+    }
+
+    /* 6. Verify every branch in [0 .. ret_idx) lies inside (save_idx .. mov_x0_idx) and targets
+     *    strictly inside (save_idx .. mov_x0_idx], so save_idx runs once and mov_x0_idx cannot
+     *    be bypassed — with the single verified exception of the stack-canary abort guard. */
+    for (int i = 0; i < ret_idx; i++) {
+        int64_t target = 0;
+        bool is_bne = false;
+        if (!arm64_decode_branch_target(insns[i], i, &target, &is_bne)) continue;
+        if (i <= save_idx || i >= mov_x0_idx) return false;
+        if (target > (int64_t)save_idx && target <= (int64_t)mov_x0_idx) continue;
+        if (i == mov_x0_idx - 1 && is_bne && target == (int64_t)ret_idx + 1 &&
+            is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx)) {
+            continue;
+        }
+        return false;
+    }
+
+    return true;
 }
 
 static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
@@ -1350,42 +1844,37 @@ static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
 
 /*
  * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
- * tracks live register provenance of certain `this` (x0 & callee-saved copies), speculative post-BL
- * `this` (x0 returned by the first direct BL invoked with certain x0==this), primary `defaultVal` (w2),
- * alternate ABI arguments (w1, w3..w7), and static image addresses (ADRP+ADD) across every GPR-writing
- * ARM64 instruction. Stops at RET / unconditional branch and settles after scanning the full linear body:
- *  - Certain `this` stores ALWAYS take precedence over speculative post-BL X0 stores.
- *  - A speculative post-BL X0 store is ONLY accepted if the same post-BL X0 register (or its copy)
- *    independently receives a derived vtable store (`ADRP+ADD -> STR/STUR Xk, [X0, #0]`) proving
- *    the direct BL was a base-class constructor returning `this`, rather than an ordinary helper
- *    returning a different object.
- *  - Ambiguous multi-offset stores or unproven speculative stores return 0 (rejected before caching).
+ * tracks live register provenance of proven `this` (X0 & callee-saved copies), primary `defaultVal` (W2),
+ * and alternate ABI arguments (W1, W3..W7) across every ARM64 instruction (failing closed on unknown
+ * opcodes). Post-BL X0 is NEVER trusted unless `first_bl_returns_this` has been independently proven via
+ * cnwow_callee_returns_arg0() on the exact first direct BL invoked with proven X0 == this.
+ * Stops at RET / unconditional B / indirect BR and rejects ambiguous multi-offset stores (returns 0).
  */
-uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
+uint32_t cnwow_ctor_find_default_field_ex(
+    const uint32_t *insns,
+    int n,
+    bool first_bl_returns_this,
+    int *out_first_bl_idx
+) {
+    if (out_first_bl_idx) *out_first_bl_idx = -1;
     if (!insns || n <= 0) return 0;
 
-    uint32_t this_regs      = 1u << 0; /* certain `this` */
-    uint32_t spec_this_regs = 0u;      /* speculative `this` returned in x0 from 1st direct BL */
-    uint32_t def_regs       = 1u << 2; /* w2 holds primary bool default */
-    uint32_t arg_regs       = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
-    uint32_t adrp_regs      = 0u;      /* regs holding an ADRP page base */
-    uint32_t vtable_regs    = 0u;      /* regs holding an ADRP+ADD static image address */
+    uint32_t this_regs = 1u << 0; /* proven `this` */
+    uint32_t def_regs  = 1u << 2; /* w2 holds primary bool default */
+    uint32_t arg_regs  = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
 
-    bool base_ctor_called   = false;
-    bool spec_vtable_proven = false;
+    bool first_call_seen = false;
 
-    uint32_t certain_def_off = 0, certain_arg_off = 0;
-    bool certain_def_ambig   = false, certain_arg_ambig = false;
-    uint32_t spec_def_off    = 0, spec_arg_off    = 0;
-    bool spec_def_ambig      = false, spec_arg_ambig    = false;
+    uint32_t def_off = 0, arg_off = 0;
+    bool def_ambig   = false, arg_ambig = false;
 
     for (int i = 0; i < n; i++) {
         uint32_t insn = insns[i];
         if (is_arm64_ret(insn)) {
             break;
         }
-        /* Unconditional B or BR ends linear fall-through */
-        if ((insn & 0xfc000000u) == 0x14000000u || (insn & 0xfffffc1fu) == 0xd61f0000u) {
+        /* Unconditional B or indirect BR ends linear fall-through */
+        if ((insn & 0xfc000000u) == 0x14000000u || is_arm64_indirect_br(insn)) {
             break;
         }
 
@@ -1394,53 +1883,14 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             int rt = (int)(insn & 0x1fu);
             int rn = (int)((insn >> 5) & 0x1fu);
             uint32_t imm12 = (insn >> 10) & 0xfffu;
-            if (rn < 31 && rt < 31 && imm12 >= 0x20 && imm12 <= 0x400) {
-                if (this_regs & (1u << rn)) {
-                    if (def_regs & (1u << rt)) {
-                        record_ctor_off(&certain_def_off, &certain_def_ambig, imm12);
-                    } else if (arg_regs & (1u << rt)) {
-                        record_ctor_off(&certain_arg_off, &certain_arg_ambig, imm12);
-                    }
-                } else if (spec_this_regs & (1u << rn)) {
-                    if (def_regs & (1u << rt)) {
-                        record_ctor_off(&spec_def_off, &spec_def_ambig, imm12);
-                    } else if (arg_regs & (1u << rt)) {
-                        record_ctor_off(&spec_arg_off, &spec_arg_ambig, imm12);
-                    }
+            if (rn < 31 && rt < 31 && imm12 >= 0x20 && imm12 <= 0x400 &&
+                (this_regs & (1u << rn)) != 0) {
+                if (def_regs & (1u << rt)) {
+                    record_ctor_off(&def_off, &def_ambig, imm12);
+                } else if (arg_regs & (1u << rt)) {
+                    record_ctor_off(&arg_off, &arg_ambig, imm12);
                 }
             }
-            continue;
-        }
-
-        /* Derived vtable store: STR Xt, [Xn, #0] or STUR Xt, [Xn, #0] with static ADRP+ADD address
-         * independently proves speculative post-BL X0 is the derived object under construction. */
-        if (((insn & 0xffc00000u) == 0xf9000000u && (((insn >> 10) & 0xfffu) == 0u)) ||
-            ((insn & 0xffe00c00u) == 0xf8000000u && (((insn >> 12) & 0x1ffu) == 0u))) {
-            int rt = (int)(insn & 0x1fu);
-            int rn = (int)((insn >> 5) & 0x1fu);
-            if (rn < 31 && rt < 31 &&
-                (spec_this_regs & (1u << rn)) &&
-                (vtable_regs & (1u << rt))) {
-                spec_vtable_proven = true;
-            }
-            continue;
-        }
-
-        /* ADRP Xd, page */
-        if ((insn & 0x9f000000u) == 0x90000000u) {
-            int rd = (int)(insn & 0x1fu);
-            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            if (rd < 31) adrp_regs |= (1u << rd);
-            continue;
-        }
-
-        /* 64-bit ADD Xd, Xn, #imm12 (sh=0 or sh=1): completes ADRP+ADD static address (or adjusts vtable offset) */
-        if ((insn & 0xff800000u) == 0x91000000u) {
-            int rd = (int)(insn & 0x1fu);
-            int rn = (int)((insn >> 5) & 0x1fu);
-            bool is_vtable = (rn < 31) && (((adrp_regs | vtable_regs) & (1u << rn)) != 0);
-            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            if (rd < 31 && is_vtable) vtable_regs |= (1u << rd);
             continue;
         }
 
@@ -1449,20 +1899,17 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             int rd = (int)(insn & 0x1fu);
             int rm = (int)((insn >> 16) & 0x1fu);
             if (rd >= 31) continue;
-            bool is_64     = ((insn & 0x80000000u) != 0);
-            bool is_this   = (rm < 31) && ((this_regs >> rm) & 1u) && is_64;
-            bool is_spec   = (rm < 31) && ((spec_this_regs >> rm) & 1u) && is_64;
-            bool is_def    = (rm < 31) && ((def_regs >> rm) & 1u);
-            bool is_arg    = (rm < 31) && ((arg_regs >> rm) & 1u);
-            bool is_adrp   = (rm < 31) && ((adrp_regs >> rm) & 1u) && is_64;
-            bool is_vtable = (rm < 31) && ((vtable_regs >> rm) & 1u) && is_64;
-            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            if (is_this)   this_regs      |= (1u << rd);
-            if (is_spec)   spec_this_regs |= (1u << rd);
-            if (is_def)    def_regs       |= (1u << rd);
-            if (is_arg)    arg_regs       |= (1u << rd);
-            if (is_adrp)   adrp_regs      |= (1u << rd);
-            if (is_vtable) vtable_regs    |= (1u << rd);
+            bool is_64   = ((insn & 0x80000000u) != 0);
+            bool is_this = (rm < 31) && ((this_regs >> rm) & 1u) && is_64;
+            bool is_def  = (rm < 31) && ((def_regs >> rm) & 1u);
+            bool is_arg  = (rm < 31) && ((arg_regs >> rm) & 1u);
+            uint32_t clr = ~(1u << rd);
+            this_regs &= clr;
+            def_regs  &= clr;
+            arg_regs  &= clr;
+            if (is_this) this_regs |= (1u << rd);
+            if (is_def)  def_regs  |= (1u << rd);
+            if (is_arg)  arg_regs  |= (1u << rd);
             continue;
         }
 
@@ -1476,105 +1923,66 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             if (rd >= 31) continue;
             bool is_def = (rn < 31) && ((def_regs >> rn) & 1u);
             bool is_arg = (rn < 31) && ((arg_regs >> rn) & 1u);
-            ctor_clobber_reg(rd, &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+            uint32_t clr = ~(1u << rd);
+            this_regs &= clr;
+            def_regs  &= clr;
+            arg_regs  &= clr;
             if (is_def) def_regs |= (1u << rd);
             if (is_arg) arg_regs |= (1u << rd);
             continue;
         }
 
-        /* BL / BLR: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved.
-         * Only the first direct BL invoked with certain x0==this populates speculative X0,
-         * which still requires independent vtable-store proof before being accepted. */
-        if ((insn & 0xfc000000u) == 0x94000000u || (insn & 0xfffffc1fu) == 0xd63f0000u) {
+        /* BL / BLR: caller-saved X0..X18 clobbered; callee-saved X19..X28 preserved.
+         * Only the first direct BL invoked with proven X0 == this may preserve X0, and ONLY when
+         * the caller has independently proven via cnwow_callee_returns_arg0() that callee returns arg0. */
+        if (is_arm64_call(insn)) {
             bool is_direct_bl = ((insn & 0xfc000000u) == 0x94000000u);
-            bool track_ret_this = (is_direct_bl && !base_ctor_called && (this_regs & 1u) != 0);
-            base_ctor_called = true;
-            this_regs      &= 0x1ff80000u;
-            spec_this_regs &= 0x1ff80000u;
-            if (track_ret_this) spec_this_regs |= 1u;
-            def_regs       &= 0x1ff80000u;
-            arg_regs       &= 0x1ff80000u;
-            adrp_regs      &= 0x1ff80000u;
-            vtable_regs    &= 0x1ff80000u;
-            continue;
-        }
-
-        /* Branches, exceptions, hints & system instructions (op0 == 101x): only MRS writes GPR Rt */
-        if ((insn & 0x1c000000u) == 0x14000000u) {
-            if ((insn & 0xfff00000u) == 0xd5300000u) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            }
-            continue;
-        }
-
-        /* Load/Store Pair (LDP/STP): LDP writes Rt & Rt2; pre/post-indexed writeback modifies Rn */
-        if ((insn & 0x3a000000u) == 0x28000000u) {
-            bool is_load = ((insn & (1u << 22)) != 0);
-            bool is_simd = ((insn & (1u << 26)) != 0);
-            uint32_t addr_mode = (insn >> 23) & 3u;
-            if (is_load && !is_simd) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-                ctor_clobber_reg((int)((insn >> 10) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            }
-            if (addr_mode == 1u || addr_mode == 3u) {
-                ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            }
-            continue;
-        }
-
-        /* Single-register Load/Store (unsigned imm / unscaled / pre / post / reg offset) */
-        if ((insn & 0x3a000000u) == 0x38000000u) {
-            bool is_simd = ((insn & (1u << 26)) != 0);
-            uint32_t opc = (insn >> 22) & 3u;
-            if (!is_simd && opc != 0u) {
-                ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            }
-            if ((insn & (1u << 24)) == 0 && (insn & (1u << 21)) == 0) {
-                uint32_t idx_mode = (insn >> 10) & 3u;
-                if (idx_mode == 1u || idx_mode == 3u) {
-                    ctor_clobber_reg((int)((insn >> 5) & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
+            bool preserve_x0 = false;
+            if (!first_call_seen) {
+                first_call_seen = true;
+                if (is_direct_bl && (this_regs & 1u) != 0) {
+                    if (out_first_bl_idx) *out_first_bl_idx = i;
+                    if (first_bl_returns_this) preserve_x0 = true;
                 }
             }
+            this_regs &= 0x1ff80000u;
+            if (preserve_x0) this_regs |= 1u;
+            def_regs  &= 0x1ff80000u;
+            arg_regs  &= 0x1ff80000u;
             continue;
         }
 
-        /* Remaining Load/Store (e.g. LDR literal, atomics) -> conservatively clobber Rt */
-        if ((insn & 0x0a000000u) == 0x08000000u) {
-            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            continue;
-        }
-
-        /* Data processing (immediate op0=100x, register op0=x101) & FP-to-GPR conversions -> clobber Rd */
-        if ((insn & 0x1c000000u) == 0x10000000u ||
-            (insn & 0x0e000000u) == 0x0a000000u ||
-            (insn & 0x5f200000u) == 0x1e200000u) {
-            ctor_clobber_reg((int)(insn & 0x1fu), &this_regs, &spec_this_regs, &def_regs, &arg_regs, &adrp_regs, &vtable_regs);
-            continue;
-        }
+        /* All other instructions: clear any GPRs that may be written (fail-closed on unknown opcodes) */
+        uint32_t wmask = arm64_written_gpr_mask(insn);
+        this_regs &= ~wmask;
+        def_regs  &= ~wmask;
+        arg_regs  &= ~wmask;
     }
 
-    if (certain_def_ambig) return 0;
-    if (certain_def_off != 0) {
-        if (spec_vtable_proven && (spec_def_ambig || (spec_def_off != 0 && spec_def_off != certain_def_off))) {
-            return 0;
-        }
-        return certain_def_off;
+    if (def_ambig) return 0;
+    if (def_off != 0) return def_off;
+    if (arg_ambig) return 0;
+    return arg_off;
+}
+
+uint32_t cnwow_ctor_find_default_field_with_callee(
+    const uint32_t *ctor_insns,
+    int ctor_n,
+    const uint32_t *callee_insns,
+    int callee_n,
+    uint64_t callee_rva
+) {
+    int first_bl_idx = -1;
+    uint32_t direct_off = cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, false, &first_bl_idx);
+    if (first_bl_idx >= 0 && callee_insns && callee_n > 0 &&
+        cnwow_callee_returns_arg0(callee_insns, callee_n, callee_rva)) {
+        return cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, true, NULL);
     }
-    if (spec_vtable_proven) {
-        if (spec_def_ambig) return 0;
-        if (spec_def_off != 0) return spec_def_off;
-    }
-    if (certain_arg_ambig) return 0;
-    if (certain_arg_off != 0) {
-        if (spec_vtable_proven && (spec_arg_ambig || (spec_arg_off != 0 && spec_arg_off != certain_arg_off))) {
-            return 0;
-        }
-        return certain_arg_off;
-    }
-    if (spec_vtable_proven && !spec_arg_ambig && spec_arg_off != 0) {
-        return spec_arg_off;
-    }
-    return 0;
+    return direct_off;
+}
+
+uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
+    return cnwow_ctor_find_default_field_ex(insns, n, false, NULL);
 }
 
 bool cnwow_auto_calibrate(
@@ -1611,6 +2019,10 @@ bool cnwow_auto_calibrate(
 
     uint64_t data_page_lo = bin->data_rva_start & ~0xFFFULL;
     uint64_t data_page_hi = (bin->data_rva_end + 0xFFFULL) & ~0xFFFULL;
+    uint64_t text_end     = bin->text_sect_rva + bin->text_sect_size;
+    uint64_t last_obj_rva = 0;
+    uint64_t last_ctor_rva = 0;
+    uint64_t last_callee_rva = 0;
 
     for (int r = 0; r < nrefs; r++) {
         uint64_t ref_rva = refs[r].ref_rva;
@@ -1679,13 +2091,45 @@ bool cnwow_auto_calibrate(
                 break;
             }
         }
-        if (ctor_rva == 0) continue;
+        if (ctor_rva == 0 || ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
+            continue;
+        }
+        last_obj_rva = obj_rva;
+        last_ctor_rva = ctor_rva;
+        last_callee_rva = 0;
 
-        /* 4. Read first 32 instructions of ctor to locate default-value byte offset */
+        /* 4. Read first up to 32 instructions of ctor, and if it makes a direct first BL with
+         *    proven X0 == this, read up to 512 instructions of that callee to verify object identity. */
+        uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
+        int ctor_n = (ctor_avail > 32ULL) ? 32 : (int)ctor_avail;
         uint32_t ctor_insns[32];
-        if (!cnwow_vm_read(task, base + ctor_rva, ctor_insns, sizeof(ctor_insns))) continue;
+        if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
+            !cnwow_vm_read(task, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
+            continue;
+        }
 
-        uint32_t field_off = cnwow_ctor_find_default_field(ctor_insns, 32);
+        int first_bl_idx = -1;
+        uint32_t field_off = cnwow_ctor_find_default_field_ex(ctor_insns, ctor_n, false, &first_bl_idx);
+        if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
+            uint32_t bl_insn = ctor_insns[first_bl_idx];
+            int32_t imm26 = (int32_t)(bl_insn & 0x03ffffffu);
+            if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
+            uint64_t bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
+            uint64_t callee_rva = bl_pc + ((uint64_t)(int64_t)imm26 << 2);
+            last_callee_rva = callee_rva;
+            if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
+                (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
+                uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
+                int callee_n = (callee_avail > 512ULL) ? 512 : (int)callee_avail;
+                uint32_t callee_insns[512];
+                if (callee_n > 0 &&
+                    cnwow_vm_read(task, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
+                    field_off = cnwow_ctor_find_default_field_with_callee(
+                        ctor_insns, ctor_n, callee_insns, callee_n, callee_rva
+                    );
+                }
+            }
+        }
         if (field_off == 0) continue;
 
         uint64_t uncensor_rva = obj_rva + field_off;
@@ -1706,7 +2150,14 @@ bool cnwow_auto_calibrate(
         return true;
     }
 
-    snprintf(out->error, sizeof(out->error), "找到 %d 处引用，但未能匹配预期的 CVarBool 构造模式", nrefs);
+    if (last_ctor_rva != 0) {
+        snprintf(out->error, sizeof(out->error),
+                 "找到 %d 处引用 (候选 obj=0x%llX, ctor=0x%llX, callee=0x%llX)，但未能证实构造函数默认字段的对象来源",
+                 nrefs, (unsigned long long)last_obj_rva,
+                 (unsigned long long)last_ctor_rva, (unsigned long long)last_callee_rva);
+    } else {
+        snprintf(out->error, sizeof(out->error), "找到 %d 处引用，但未能匹配预期的 CVarBool 构造模式", nrefs);
+    }
     return false;
 }
 

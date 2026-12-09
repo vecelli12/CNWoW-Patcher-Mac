@@ -191,7 +191,26 @@ bool cnwow_auto_calibrate(
     cnwow_calibration_t *out
 );
 
-/* Extract default-value field offset from first N ARM64 instructions of CVarBool::CVarBool */
+/* Verify from ARM64 instructions of a direct BL callee (starting at callee_rva) that every
+ * returning path preserves incoming arg0 (X0) into return value X0 (e.g. Base::Base returning `this`). */
+bool cnwow_callee_returns_arg0(const uint32_t *insns, int n, uint64_t callee_rva);
+
+/* Extract default-value field offset from first N ARM64 instructions of CVarBool::CVarBool.
+ * The _ex / _with_callee variants only trust post-BL X0 when the first direct BL callee is
+ * independently proven via cnwow_callee_returns_arg0() to return its incoming arg0 (`this`). */
+uint32_t cnwow_ctor_find_default_field_ex(
+    const uint32_t *insns,
+    int n,
+    bool first_bl_returns_this,
+    int *out_first_bl_idx
+);
+uint32_t cnwow_ctor_find_default_field_with_callee(
+    const uint32_t *ctor_insns,
+    int ctor_n,
+    const uint32_t *callee_insns,
+    int callee_n,
+    uint64_t callee_rva
+);
 uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n);
 
 /* Validate 64-bit aligned, overflow-free, in-__DATA CVar* slot address (0 = omitted/invalid) */

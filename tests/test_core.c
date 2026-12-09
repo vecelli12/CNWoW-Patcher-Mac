@@ -1294,7 +1294,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* ---- Test 6: ARM64 CVarBool ctor register-tracking & safety guards (R7 P2 #4) ---- */
+    /* ---- Test 6: ARM64 CVarBool ctor + interprocedural Base::Base object-identity proof ---- */
     {
         uint32_t t6a[] = { 0x39032002u, 0xd65f03c0u };
         uint32_t r6a = cnwow_ctor_find_default_field(t6a, 2);
@@ -1311,17 +1311,19 @@ int main(int argc, char **argv) {
         uint32_t t6e[] = { 0xaa0003f4u, 0x2a0203f3u, 0xb9400033u, 0x39020293u, 0xd65f03c0u };
         uint32_t r6e = cnwow_ctor_find_default_field(t6e, 5);
 
-        /* R7 P2 #4: Clobbered base register X0 or clobbered arg register MUST NEVER be accepted! */
-        uint32_t t6f_movx0[]  = { 0xaa0803e0u, 0x39032002u, 0xd65f03c0u }; /* MOV X0, X8; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_addx0[]  = { 0x91004000u, 0x39032002u, 0xd65f03c0u }; /* ADD X0, X0, #0x10; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_ldrx0[]  = { 0xf9400020u, 0x39032002u, 0xd65f03c0u }; /* LDR X0, [X1]; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_ldpx0[]  = { 0xa9400500u, 0x39032002u, 0xd65f03c0u }; /* LDP X0, X1, [X8]; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_bl[]     = { 0x94000010u, 0x39032002u, 0xd65f03c0u }; /* BL +0x40; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_movzw4[] = { 0x52800024u, 0x39032004u, 0xd65f03c0u }; /* MOVZ W4, #1; STRB W4, [X0, #0xC8] */
-        uint32_t t6f_movzw2[] = { 0x52800022u, 0x39032002u, 0xd65f03c0u }; /* MOVZ W2, #1; STRB W2, [X0, #0xC8] */
-        uint32_t t6f_bl_clobx0[] = { 0xaa0203f3u, 0xaa0803e0u, 0x94000010u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; MOV X0,X8; BL; STRB W19,[X0,#0xC8] */
-        uint32_t t6f_bl2[]       = { 0xaa0203f3u, 0x94000010u, 0x94000020u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; BL Base; BL Other; STRB W19,[X0,#0xC8] */
-        uint32_t t6f_blr[]       = { 0xaa0203f3u, 0xd63f0100u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; BLR X8; STRB W19,[X0,#0xC8] */
+        /* Clobbered base register X0 or clobbered arg register (incl. LDADD/CAS/unknown) MUST return 0 */
+        uint32_t t6f_movx0[]     = { 0xaa0803e0u, 0x39032002u, 0xd65f03c0u }; /* MOV X0, X8; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_addx0[]     = { 0x91004000u, 0x39032002u, 0xd65f03c0u }; /* ADD X0, X0, #0x10; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_ldrx0[]     = { 0xf9400020u, 0x39032002u, 0xd65f03c0u }; /* LDR X0, [X1]; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_ldpx0[]     = { 0xa9400500u, 0x39032002u, 0xd65f03c0u }; /* LDP X0, X1, [X8]; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_bl[]        = { 0x94000010u, 0x39032002u, 0xd65f03c0u }; /* BL +0x40; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_movzw4[]    = { 0x52800024u, 0x39032004u, 0xd65f03c0u }; /* MOVZ W4, #1; STRB W4, [X0, #0xC8] */
+        uint32_t t6f_movzw2[]    = { 0x52800022u, 0x39032002u, 0xd65f03c0u }; /* MOVZ W2, #1; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_bl_clobx0[] = { 0xaa0203f3u, 0xaa0803e0u, 0x94000010u, 0x39032013u, 0xd65f03c0u };
+        uint32_t t6f_bl2[]       = { 0xaa0203f3u, 0x94000010u, 0x94000020u, 0x39032013u, 0xd65f03c0u };
+        uint32_t t6f_blr[]       = { 0xaa0203f3u, 0xd63f0100u, 0x39032013u, 0xd65f03c0u };
+        uint32_t t6f_ldadd_x0[]  = { 0xf8280120u, 0x39032002u, 0xd65f03c0u }; /* LDADD X8, X0, [X9]; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_udf_x0[]    = { 0x00000000u, 0x39032002u, 0xd65f03c0u }; /* UDF #0 (unknown -> fail closed) */
         uint32_t r6f_bad =
             cnwow_ctor_find_default_field(t6f_movx0, 3) |
             cnwow_ctor_find_default_field(t6f_addx0, 3) |
@@ -1332,7 +1334,9 @@ int main(int argc, char **argv) {
             cnwow_ctor_find_default_field(t6f_movzw2, 3) |
             cnwow_ctor_find_default_field(t6f_bl_clobx0, 5) |
             cnwow_ctor_find_default_field(t6f_bl2, 5) |
-            cnwow_ctor_find_default_field(t6f_blr, 4);
+            cnwow_ctor_find_default_field(t6f_blr, 4) |
+            cnwow_ctor_find_default_field(t6f_ldadd_x0, 3) |
+            cnwow_ctor_find_default_field(t6f_udf_x0, 3);
 
         /* Valid bool normalization (AND W8, W2, #1 and UXTB W8, W2) preserves provenance */
         uint32_t t6g_and[]  = { 0x12000048u, 0x39032008u, 0xd65f03c0u };
@@ -1340,10 +1344,8 @@ int main(int argc, char **argv) {
         uint32_t r6g_and  = cnwow_ctor_find_default_field(t6g_and, 3);
         uint32_t r6g_uxtb = cnwow_ctor_find_default_field(t6g_uxtb, 3);
 
-        /* Live Retail 12.1.7.71319 (arm64, UUID 511EEEFB) CVarBool::CVarBool @0xBBFA8..0xBC008:
-         * saves X2->X19, X0->X20, calls direct base ctor BL 0xBBFD4, writes STRB W19, [X0, #0xC8],
-         * and proves post-BL X0 is `this` via derived vtable install ADRP+ADD X8; STR X8, [X0, #0]! */
-        uint32_t t6h_retail[] = {
+        /* Live Retail 12.1.7.71319 (UUID 511EEEFB) CVarBool::CVarBool @0xBBFA8 + Base::Base @0xB6874 */
+        static const uint32_t k_retail_ctor[] = {
             0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
             0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
             0xf90003e7u, 0xd2800003u, 0xaa0803e7u, 0x97ffea28u,
@@ -1352,60 +1354,172 @@ int main(int argc, char **argv) {
             0xaa1403e0u, 0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu,
             0xd65f03c0u
         };
-        uint32_t r6h_retail = cnwow_ctor_find_default_field(t6h_retail, (int)(sizeof(t6h_retail) / sizeof(t6h_retail[0])));
+        static const uint32_t k_retail_base[] = {
+            0xd10203ffu, 0xa90367fau, 0xa9045ff8u, 0xa90557f6u, 0xa9064ff4u, 0xa9077bfdu, 0x9101c3fdu, 0xaa0703f6u,
+            0xaa0603f8u, 0xaa0503f7u, 0xaa0303f4u, 0xaa0203f5u, 0xaa0003f3u, 0xd001c2c8u, 0xf941f508u, 0xf9400108u,
+            0xf90017e8u, 0xa900fc1fu, 0xd001c3a8u, 0x91360108u, 0x3203009au, 0xf9000008u, 0xb40002a1u, 0xd28464a8u,
+            0xf2b08448u, 0xf2d39c88u, 0xf2f97e48u, 0x3940002bu, 0x3400024bu, 0x52800029u, 0xd280366au, 0xf2c0200au,
+            0x13001d6bu, 0x5101056cu, 0x1100816du, 0x7100699fu, 0x1a8b31abu, 0xca0b0108u, 0x9b0a7d08u, 0x3869682bu,
+            0x91000529u, 0x35fffeebu, 0x14000004u, 0xd2800008u, 0x90019181u, 0x911d6021u, 0xa9018668u, 0xaa0103e0u,
+            0x94c88f85u, 0xaa1303e8u, 0x38058d1fu, 0xaa1303f9u, 0xf8040f28u, 0xa93ee320u, 0x293f5f3au, 0xb001a628u,
+            0x3dc2e900u, 0x3c808320u, 0xb4000236u, 0xf9400bb7u, 0xd0fffe08u, 0x9139a108u, 0xd0fffe09u, 0x9139d129u,
+            0xa9072668u, 0x52800300u, 0x52800101u, 0x52800122u, 0xd2800003u, 0x128000a4u, 0x52800005u, 0x94b2b7e4u,
+            0xa9005c16u, 0xf9004260u, 0x14000004u, 0xb0fffca8u, 0x912ff108u, 0xa907227fu, 0x7901227fu, 0x2a1503e8u,
+            0xf90003e8u, 0x900191a1u, 0x913d8021u, 0xaa1903e0u, 0x97fde5eeu, 0xaa1303e8u, 0x380b8d1fu, 0xa93e211fu,
+            0x9001a609u, 0x3dc1ed20u, 0x3c9f0100u, 0xb40004d4u, 0xb9400688u, 0x29472a69u, 0x2a080128u, 0x32020108u,
+            0xb9003a68u, 0x7100155fu, 0x54000061u, 0xb9400a88u, 0xb9003e68u, 0x91004289u, 0xf9400a8au, 0xf900066au,
+            0xaa0a03e8u, 0xc8a8fd33u, 0xeb0a011fu, 0x54000100u, 0xaa0803e9u, 0xf9000668u, 0x9100428au, 0xc8a9fd53u,
+            0xeb08013fu, 0xaa0903e8u, 0x54ffff61u, 0x39400288u, 0x340001a8u, 0xb0fffca8u, 0x912ff108u, 0xa900a3ffu,
+            0x910023f4u, 0x910023e1u, 0xaa1303e0u, 0x97fffe6du, 0xf9400be8u, 0x91004280u, 0xd2800001u, 0x52800002u,
+            0xd63f0100u, 0xf94017e8u, 0xd001c2c9u, 0xf941f529u, 0xf9400129u, 0xeb08013fu, 0x54000121u, 0xaa1303e0u,
+            0xa9477bfdu, 0xa9464ff4u, 0xa94557f6u, 0xa9445ff8u, 0xa94367fau, 0x910203ffu, 0xd65f03c0u,
+            0x94c88000u /* cold BL ___stack_chk_fail at ret_idx + 1 */
+        };
 
-        /* Ordinary helper returning another object in X0, writing [X0, #0x40] BEFORE writing [X20, #0xC8]:
-         * MUST prefer certain `this` (X20 -> 0xC8) and NEVER mis-select returned object's +0x40! */
-        uint32_t t6i_other_then_this[] = {
-            0xaa0203f3u, /* MOV X19, X2 */
-            0xaa0003f4u, /* MOV X20, X0 */
-            0x94000010u, /* BL SomeHelper (returns another object in X0) */
-            0x39010013u, /* STRB W19, [X0, #0x40] */
-            0x39032293u, /* STRB W19, [X20, #0xC8] */
+        /* Live Forever 1.60.1.71346 (UUID 5289A0CD) CVarBool::CVarBool @0xBB208 + Base::Base @0xB5AE4 */
+        static const uint32_t k_forever_ctor[] = {
+            0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
+            0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
+            0xf90003e7u, 0xd2800003u, 0xaa0803e7u, 0x97ffea2cu,
+            0x39032013u, 0xd001c1c8u, 0x91094108u, 0xf9000008u,
+            0x97ffff4bu, 0xaa0003e1u, 0xaa1403e0u, 0x97ffe9edu,
+            0xaa1403e0u, 0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu,
+            0xd65f03c0u
+        };
+        static const uint32_t k_forever_base[] = {
+            0xd10203ffu, 0xa90367fau, 0xa9045ff8u, 0xa90557f6u, 0xa9064ff4u, 0xa9077bfdu, 0x9101c3fdu, 0xaa0703f6u,
+            0xaa0603f8u, 0xaa0503f7u, 0xaa0303f4u, 0xaa0203f5u, 0xaa0003f3u, 0xf001c108u, 0xf941f508u, 0xf9400108u,
+            0xf90017e8u, 0xa900fc1fu, 0xf001c1e8u, 0x9130c108u, 0x3203009au, 0xf9000008u, 0xb40002a1u, 0xd28464a8u,
+            0xf2b08448u, 0xf2d39c88u, 0xf2f97e48u, 0x3940002bu, 0x3400024bu, 0x52800029u, 0xd280366au, 0xf2c0200au,
+            0x13001d6bu, 0x5101056cu, 0x1100816du, 0x7100699fu, 0x1a8b31abu, 0xca0b0108u, 0x9b0a7d08u, 0x3869682bu,
+            0x91000529u, 0x35fffeebu, 0x14000004u, 0xd2800008u, 0xb0018fa1u, 0x91235421u, 0xa9018668u, 0xaa0103e0u,
+            0x94c7a31fu, 0xaa1303e8u, 0x38058d1fu, 0xaa1303f9u, 0xf8040f28u, 0xa93ee320u, 0x293f5f3au, 0xf001a468u,
+            0x3dc11100u, 0x3c808320u, 0xb4000236u, 0xf9400bb7u, 0xf0fffe08u, 0x911b0108u, 0xf0fffe09u, 0x911b3129u,
+            0xa9072668u, 0x52800300u, 0x52800101u, 0x52800122u, 0xd2800003u, 0x128000a4u, 0x52800005u, 0x94b0ab8eu,
+            0xa9005c16u, 0xf9004260u, 0x14000004u, 0xf0fffca8u, 0x91215108u, 0xa907227fu, 0x7901227fu, 0x2a1503e8u,
+            0xf90003e8u, 0xb0018fc1u, 0x913ae821u, 0xaa1903e0u, 0x97fdea75u, 0xaa1303e8u, 0x380b8d1fu, 0xa93e211fu,
+            0xd001a449u, 0x3dc01520u, 0x3c9f0100u, 0xb40004d4u, 0xb9400688u, 0x29472a69u, 0x2a080128u, 0x32020108u,
+            0xb9003a68u, 0x7100155fu, 0x54000061u, 0xb9400a88u, 0xb9003e68u, 0x91004289u, 0xf9400a8au, 0xf900066au,
+            0xaa0a03e8u, 0xc8a8fd33u, 0xeb0a011fu, 0x54000100u, 0xaa0803e9u, 0xf9000668u, 0x9100428au, 0xc8a9fd53u,
+            0xeb08013fu, 0xaa0903e8u, 0x54ffff61u, 0x39400288u, 0x340001a8u, 0xf0fffca8u, 0x91215108u, 0xa900a3ffu,
+            0x910023f4u, 0x910023e1u, 0xaa1303e0u, 0x97fffe6du, 0xf9400be8u, 0x91004280u, 0xd2800001u, 0x52800002u,
+            0xd63f0100u, 0xf94017e8u, 0xf001c109u, 0xf941f529u, 0xf9400129u, 0xeb08013fu, 0x54000121u, 0xaa1303e0u,
+            0xa9477bfdu, 0xa9464ff4u, 0xa94557f6u, 0xa9445ff8u, 0xa94367fau, 0x910203ffu, 0xd65f03c0u,
+            0x94c7a000u /* cold BL ___stack_chk_fail at ret_idx + 1 */
+        };
+
+        int n_ret_ctor  = (int)(sizeof(k_retail_ctor) / sizeof(k_retail_ctor[0]));
+        int n_ret_base  = (int)(sizeof(k_retail_base) / sizeof(k_retail_base[0]));
+        int n_for_ctor  = (int)(sizeof(k_forever_ctor) / sizeof(k_forever_ctor[0]));
+        int n_for_base  = (int)(sizeof(k_forever_base) / sizeof(k_forever_base[0]));
+
+        /* Without callee proof, post-BL X0 MUST return 0 even with ADRP+ADD+STR [X0,#0]! */
+        uint32_t r6h_no_callee = cnwow_ctor_find_default_field(k_retail_ctor, n_ret_ctor);
+        bool r6h_ret_callee    = cnwow_callee_returns_arg0(k_retail_base, n_ret_base, 0xB6874ULL);
+        bool r6h_for_callee    = cnwow_callee_returns_arg0(k_forever_base, n_for_base, 0xB5AE4ULL);
+        uint32_t r6h_retail    = cnwow_ctor_find_default_field_with_callee(k_retail_ctor, n_ret_ctor,
+                                                                           k_retail_base, n_ret_base, 0xB6874ULL);
+        uint32_t r6h_forever   = cnwow_ctor_find_default_field_with_callee(k_forever_ctor, n_for_ctor,
+                                                                           k_forever_base, n_for_base, 0xB5AE4ULL);
+
+        /* Adversarial counterexample: ordinary helper returns ANOTHER object in X0, and caller writes
+         * BOTH a static table pointer (`ADRP+ADD -> STR [X0,#0]`) AND bool field (`STRB W19, [X0,#0x40]`). */
+        uint32_t t6i_helper_other_obj[] = {
+            0xf9401000u, /* LDR X0, [X0, #0x20] — returns a different object! */
             0xd65f03c0u  /* RET */
         };
-        uint32_t r6i_other = cnwow_ctor_find_default_field(t6i_other_then_this, 6);
+        uint32_t t6i_helper_alloc[] = {
+            0xaa0003f3u, /* MOV X19, X0 */
+            0x94000040u, /* BL malloc (returns new object in X0) */
+            0xd65f03c0u  /* RET (returns X0 from malloc, NOT X19!) */
+        };
+        uint32_t t6i_caller_vtable_other[] = {
+            0xaa0203f3u, /* MOV X19, X2 */
+            0xaa0003f4u, /* MOV X20, X0 */
+            0x94000010u, /* BL SomeHelper (returns another object) */
+            0xd001c388u, /* ADRP X8, static_table */
+            0x910f0108u, /* ADD X8, X8, #0x3C0 */
+            0xf9000008u, /* STR X8, [X0, #0] (writes static table ptr to OTHER object!) */
+            0x39010013u, /* STRB W19, [X0, #0x40] (writes bool to OTHER object!) */
+            0xd65f03c0u  /* RET */
+        };
+        uint32_t t6i_caller_other_and_this[] = {
+            0xaa0203f3u, /* MOV X19, X2 */
+            0xaa0003f4u, /* MOV X20, X0 */
+            0x94000010u, /* BL SomeHelper */
+            0xd001c388u, 0x910f0108u, 0xf9000008u, /* static table ptr to [X0, #0] */
+            0x39010013u, /* STRB W19, [X0, #0x40] */
+            0x39032293u, /* STRB W19, [X20, #0xC8] (real `this`) */
+            0xd65f03c0u  /* RET */
+        };
+        uint32_t r6i_vtable_other_rej =
+            cnwow_ctor_find_default_field(t6i_caller_vtable_other, 8) |
+            cnwow_ctor_find_default_field_with_callee(t6i_caller_vtable_other, 8, t6i_helper_other_obj, 2, 0x10000ULL) |
+            cnwow_ctor_find_default_field_with_callee(t6i_caller_vtable_other, 8, t6i_helper_alloc, 3, 0x10000ULL);
+        /* When callee returns another object, caller's certain `this` (X20 -> 0xC8) still succeeds cleanly */
+        uint32_t r6i_other_then_this = cnwow_ctor_find_default_field_with_callee(
+            t6i_caller_other_and_this, 9, t6i_helper_other_obj, 2, 0x10000ULL);
+        /* When callee DOES return `this`, two distinct stores (+0x40 on X0 and +0xC8 on X20) are ambiguous -> 0! */
+        uint32_t r6i_ambig_with_base = cnwow_ctor_find_default_field_with_callee(
+            t6i_caller_other_and_this, 9, k_retail_base, n_ret_base, 0xB6874ULL);
 
-        /* Unproven post-BL X0 (no vtable ADRP+ADD+STR [X0, #0]), non-vtable STR [X0], ambiguous dual offsets,
-         * and vtable after 2nd BL MUST ALL be rejected (return 0)! */
-        uint32_t t6j_unproven_bl[] = {
-            0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x39010013u, 0xd65f03c0u
+        /* Exhaustive cnwow_callee_returns_arg0 positive & negative proofs */
+        uint32_t cal_leaf_ok[]      = { 0xf9000401u, 0xd65f03c0u }; /* STR X1,[X0,#8]; RET */
+        uint32_t cal_cas_ro_ok[]    = { 0xaa0003f3u, 0xc8a8fd33u, 0xaa1303e0u, 0xd65f03c0u }; /* MOV X19,X0; CASAL X8,X19,[X9]; MOV X0,X19; RET */
+        uint32_t cal_cas_clob[]     = { 0xaa0003f3u, 0xc8b3fd28u, 0xaa1303e0u, 0xd65f03c0u }; /* CASAL X19,X8,[X9] clobbers X19! */
+        uint32_t cal_ldadd_clob[]   = { 0xaa0003f3u, 0xf8280133u, 0xaa1303e0u, 0xd65f03c0u }; /* LDADD X8,X19,[X9] clobbers X19! */
+        uint32_t cal_mov32_trunc[]  = { 0x2a0003f3u, 0xaa1303e0u, 0xd65f03c0u }; /* 32-bit MOV W19,W0 truncates ptr! */
+        uint32_t cal_loop_save[]    = { 0xaa0003f3u, 0x94000010u, 0x35ffffc1u, 0xaa1303e0u, 0xd65f03c0u }; /* CBNZ W1 -> idx 0 (save_idx)! */
+        uint32_t cal_skip_restore[] = { 0xaa0003f3u, 0x94000010u, 0x34000061u, 0xaa1303e0u, 0xd503201fu, 0xd65f03c0u }; /* CBZ -> idx 5 (RET, skips MOV X0,X19)! */
+        uint32_t cal_fake_bne_epi[] = {
+            0xaa0003f3u, 0x94000010u, 0xeb08013fu, 0x54000061u, /* B.NE -> idx 6 (past RET!) */
+            0xaa1303e0u, 0xd65f03c0u,
+            0xaa0103e0u, 0xd65f03c0u  /* fake 2nd epilogue returning X1! */
         };
-        uint32_t t6j_non_vtable_str0[] = {
-            0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
-            0xaa0303e8u, /* MOV X8, X3 (not ADRP+ADD) */
-            0xf9000008u, /* STR X8, [X0] */
-            0x39010013u, /* STRB W19, [X0, #0x40] */
-            0xd65f03c0u
-        };
-        uint32_t t6j_ambig_spec[] = {
-            0xaa0203f3u, 0xaa0003f4u, 0x94000010u,
-            0xd001c388u, 0x910f0108u, 0xf9000008u, /* ADRP+ADD+STR [X0] */
-            0x39010013u, /* STRB W19, [X0, #0x40] */
-            0x39032013u, /* STRB W19, [X0, #0xC8] */
-            0xd65f03c0u
-        };
-        uint32_t t6j_ambig_certain[] = {
-            0x39010002u, /* STRB W2, [X0, #0x40] */
-            0x39032002u, /* STRB W2, [X0, #0xC8] */
-            0xd65f03c0u
-        };
-        uint32_t t6j_bl2_vtable[] = {
+        uint32_t cal_br_indirect[]  = { 0xaa0003f3u, 0xd61f0100u, 0xaa1303e0u, 0xd65f03c0u }; /* BR X8 */
+        uint32_t cal_clob_post[]    = { 0xaa0003f3u, 0xaa1303e0u, 0xaa0103e0u, 0xd65f03c0u }; /* MOV X0,X19; MOV X0,X1; RET */
+        uint32_t cal_unknown_op[]   = { 0xaa0003f3u, 0x00000000u, 0xaa1303e0u, 0xd65f03c0u }; /* UDF in body -> fail closed */
+        /* Real Retail Base::Base with cold stub replaced by `MOV X0, X1` MUST fail stack-canary check! */
+        uint32_t cal_bad_cold[sizeof(k_retail_base) / sizeof(k_retail_base[0])];
+        memcpy(cal_bad_cold, k_retail_base, sizeof(cal_bad_cold));
+        cal_bad_cold[n_ret_base - 1] = 0xaa0103e0u; /* MOV X0, X1 instead of BL ___stack_chk_fail */
+
+        bool r6j_pos = cnwow_callee_returns_arg0(cal_leaf_ok, 2, 0x2000ULL) &&
+                       cnwow_callee_returns_arg0(cal_cas_ro_ok, 4, 0x2000ULL);
+        bool r6j_neg =
+            cnwow_callee_returns_arg0(t6i_helper_other_obj, 2, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(t6i_helper_alloc, 3, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_cas_clob, 4, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_ldadd_clob, 4, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_mov32_trunc, 3, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_loop_save, 5, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_skip_restore, 6, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_fake_bne_epi, 8, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_br_indirect, 4, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_clob_post, 4, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_unknown_op, 4, 0x2000ULL) ||
+            cnwow_callee_returns_arg0(cal_bad_cold, n_ret_base, 0xB6874ULL);
+
+        uint32_t t6k_ambig_certain[] = { 0x39010002u, 0x39032002u, 0xd65f03c0u };
+        uint32_t t6k_bl2_after_base[] = {
             0xaa0203f3u, 0xaa0003f4u, 0x94000010u, 0x94000020u,
             0x39032013u, 0xd001c388u, 0x910f0108u, 0xf9000008u, 0xd65f03c0u
         };
-        uint32_t r6j_reject =
-            cnwow_ctor_find_default_field(t6j_unproven_bl, 5) |
-            cnwow_ctor_find_default_field(t6j_non_vtable_str0, 7) |
-            cnwow_ctor_find_default_field(t6j_ambig_spec, 9) |
-            cnwow_ctor_find_default_field(t6j_ambig_certain, 3) |
-            cnwow_ctor_find_default_field(t6j_bl2_vtable, 9);
+        uint32_t r6k_reject =
+            cnwow_ctor_find_default_field(t6k_ambig_certain, 3) |
+            cnwow_ctor_find_default_field_with_callee(t6k_bl2_after_base, 9, k_retail_base, n_ret_base, 0xB6874ULL);
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X 6h_retail=0x%X 6i_other=0x%X 6j_rej=0x%X\n",
-               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb, r6h_retail, r6i_other, r6j_reject);
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X\n",
+               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb,
+               r6h_no_callee, r6h_retail, r6h_ret_callee, r6h_forever, r6h_for_callee,
+               r6i_vtable_other_rej, r6i_other_then_this, r6i_ambig_with_base,
+               r6j_pos, r6j_neg, r6k_reject);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
             r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
-            r6h_retail != 0xC8 || r6i_other != 0xC8 || r6j_reject != 0) {
+            r6h_no_callee != 0 || !r6h_ret_callee || !r6h_for_callee ||
+            r6h_retail != 0xC8 || r6h_forever != 0xC8 ||
+            r6i_vtable_other_rej != 0 || r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
+            !r6j_pos || r6j_neg || r6k_reject != 0) {
             printf("  FAIL Test 6!\n");
             fails++;
         }
