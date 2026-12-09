@@ -12,6 +12,7 @@ final class HelperClient {
     private var connectGen: UInt64 = 0
     private let genLock = NSLock()
     private var activeGen: UInt64 = 0
+    private var pendingDisconnectDelivery = false
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "com.cnwow.patcher.ipc")
@@ -21,11 +22,12 @@ final class HelperClient {
     var onLog: ((String, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
-    private func advanceGenerationLocked() -> UInt64 {
+    private func advanceGenerationLocked(clearPendingDisconnect: Bool = false) -> UInt64 {
         connectGen &+= 1
         let g = connectGen
         genLock.lock()
         activeGen = g
+        if clearPendingDisconnect { pendingDisconnectDelivery = false }
         genLock.unlock()
         return g
     }
@@ -33,6 +35,28 @@ final class HelperClient {
     private func isActiveGeneration(_ gen: UInt64) -> Bool {
         genLock.lock()
         let ok = (activeGen == gen)
+        genLock.unlock()
+        return ok
+    }
+
+    private func markDisconnectPending() {
+        genLock.lock()
+        pendingDisconnectDelivery = true
+        genLock.unlock()
+    }
+
+    private func consumePendingDisconnect() -> Bool {
+        genLock.lock()
+        let had = pendingDisconnectDelivery
+        pendingDisconnectDelivery = false
+        genLock.unlock()
+        return had
+    }
+
+    private func finishDisconnectDeliveryIfActive(_ gen: UInt64) -> Bool {
+        genLock.lock()
+        let ok = (activeGen == gen)
+        if ok { pendingDisconnectDelivery = false }
         genLock.unlock()
         return ok
     }
@@ -89,9 +113,25 @@ final class HelperClient {
     }
 
     private func connectLocked(path: String, requireRootPeer: Bool) -> Bool {
-        disconnectLocked()
+        let wasOpen = (readSource != nil || fd >= 0)
+        let hadPendingDrop = consumePendingDisconnect()
+        disconnectLocked(clearPendingDisconnect: true)
         let s = connectToPath(path, requireRootPeer: requireRootPeer)
-        guard s >= 0 else { return false }
+        guard s >= 0 else {
+            if hadPendingDrop || wasOpen {
+                let gen = connectGen
+                state = HelperState()
+                state.phase = .disconnected
+                let st = state
+                markDisconnectPending()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.finishDisconnectDeliveryIfActive(gen) else { return }
+                    self.onState?(st)
+                    self.onDisconnect?()
+                }
+            }
+            return false
+        }
 
         var nosig: Int32 = 1
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
@@ -99,7 +139,7 @@ final class HelperClient {
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(s, F_SETFL, O_NONBLOCK)
         fd = s
-        let expectedGen = advanceGenerationLocked()
+        let expectedGen = advanceGenerationLocked(clearPendingDisconnect: true)
         buffer.removeAll(keepingCapacity: true)
         state = HelperState()
         state.phase = .handshaking
@@ -168,8 +208,8 @@ final class HelperClient {
         queue.sync { disconnectLocked() }
     }
 
-    private func disconnectLocked() {
-        _ = advanceGenerationLocked()
+    private func disconnectLocked(clearPendingDisconnect: Bool = true) {
+        _ = advanceGenerationLocked(clearPendingDisconnect: clearPendingDisconnect)
         if let src = readSource {
             readSource = nil
             fd = -1
@@ -243,8 +283,9 @@ final class HelperClient {
         src?.cancel()
         state.phase = .disconnected
         let st = state
+        markDisconnectPending()
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isActiveGeneration(gen) else { return }
+            guard let self = self, self.finishDisconnectDeliveryIfActive(gen) else { return }
             self.onState?(st)
             self.onDisconnect?()
         }

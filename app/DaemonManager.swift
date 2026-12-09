@@ -20,6 +20,24 @@ struct DaemonReadyPlan: Equatable {
     let shouldOpenBattleNet: Bool
 }
 
+enum DaemonPrimaryAction: Equatable {
+    case busy
+    case install
+    case update
+    case reinstall
+    case uninstall
+}
+
+struct DaemonControlsState: Equatable {
+    let primaryAction: DaemonPrimaryAction
+    let buttonTitle: String
+    let buttonEnabled: Bool
+    let menuDaemonTitle: String
+    let menuDaemonEnabled: Bool
+    let menuUninstallHidden: Bool
+    let menuUninstallEnabled: Bool
+}
+
 struct DaemonLifecycleSession {
     var latestState = HelperState()
     var daemonOpInProgress = false
@@ -156,6 +174,83 @@ struct DaemonLifecycleSession {
         if !daemonOpInProgress && !pendingDaemonVerify {
             pendingOpenBattleNet = false
         }
+    }
+
+    mutating func handleReconnectAttemptFailed() {
+        if latestState.phase != .disconnected {
+            latestState.phase = .disconnected
+        }
+        if !daemonOpInProgress && !pendingDaemonVerify {
+            pendingOpenBattleNet = false
+        }
+    }
+
+    func controlsState(installed: Bool) -> DaemonControlsState {
+        if daemonOpInProgress {
+            return DaemonControlsState(
+                primaryAction: .busy,
+                buttonTitle: "处理中…",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台服务维护进行中…",
+                menuDaemonEnabled: false,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
+            )
+        }
+        if latestState.isDaemonOutdated {
+            if installed {
+                return DaemonControlsState(
+                    primaryAction: .update,
+                    buttonTitle: "更新后台服务",
+                    buttonEnabled: true,
+                    menuDaemonTitle: "更新后台服务到 \(kAppVersion)",
+                    menuDaemonEnabled: true,
+                    menuUninstallHidden: false,
+                    menuUninstallEnabled: true
+                )
+            } else {
+                return DaemonControlsState(
+                    primaryAction: .install,
+                    buttonTitle: "安装后台服务",
+                    buttonEnabled: true,
+                    menuDaemonTitle: "安装后台服务（一次授权，后续免密）",
+                    menuDaemonEnabled: true,
+                    menuUninstallHidden: true,
+                    menuUninstallEnabled: true
+                )
+            }
+        }
+        if installed && !latestState.isConnected {
+            return DaemonControlsState(
+                primaryAction: .reinstall,
+                buttonTitle: "重装后台服务",
+                buttonEnabled: true,
+                menuDaemonTitle: "重装后台服务 (\(kAppVersion))",
+                menuDaemonEnabled: true,
+                menuUninstallHidden: false,
+                menuUninstallEnabled: true
+            )
+        }
+        if installed {
+            return DaemonControlsState(
+                primaryAction: .uninstall,
+                buttonTitle: "卸载后台服务",
+                buttonEnabled: true,
+                menuDaemonTitle: "卸载后台服务",
+                menuDaemonEnabled: true,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: true
+            )
+        }
+        return DaemonControlsState(
+            primaryAction: .install,
+            buttonTitle: "安装后台服务",
+            buttonEnabled: true,
+            menuDaemonTitle: "安装后台服务（一次授权，后续免密）",
+            menuDaemonEnabled: true,
+            menuUninstallHidden: true,
+            menuUninstallEnabled: true
+        )
     }
 }
 

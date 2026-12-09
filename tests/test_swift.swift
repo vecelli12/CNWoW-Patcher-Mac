@@ -1334,9 +1334,101 @@ func testHelperClientSecurityAndEofFraming() {
         check(gotNewReady, "fresh session 2 READY delivered cleanly")
     }
 
+    // 6. Queued disconnect followed immediately by a FAILED reconnect MUST NOT drop disconnect or leave UI in .uninstall!
+    do {
+        let dropSock = "/tmp/cnwow-drop-recon-\(getpid()).sock"
+        unlink(dropSock)
+        let dsrv = socket(AF_UNIX, SOCK_STREAM, 0)
+        check(dsrv >= 0, "create drop-reconnect test socket")
+        var daddr = sockaddr_un()
+        daddr.sun_family = sa_family_t(AF_UNIX)
+        let dbytes = dropSock.utf8CString
+        withUnsafeMutablePointer(to: &daddr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: dbytes.count) { dst in
+                for i in 0..<dbytes.count { dst[i] = dbytes[i] }
+            }
+        }
+        let drc = withUnsafePointer(to: &daddr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(dsrv, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        check(drc == 0 && listen(dsrv, 4) == 0, "bind & listen drop-reconnect socket")
+
+        var session = DaemonLifecycleSession()
+        var disconnectCallbacks = 0
+        let c6 = HelperClient()
+        c6.onState = { st in
+            _ = session.applyReadyState(st)
+        }
+        c6.onDisconnect = {
+            disconnectCallbacks += 1
+            session.handleDisconnect()
+        }
+        check(c6.connect(path: dropSock, requireRootPeer: false), "Case 6 connect initial")
+        let peer = accept(dsrv, nil, nil)
+        check(peer >= 0, "Case 6 accept peer")
+        let readyMsg = "READY\tpid=99\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
+        _ = readyMsg.withCString { Darwin.send(peer, $0, strlen($0), 0) }
+        let dlReady = Date().addingTimeInterval(2.0)
+        while !session.latestState.isConnected && Date() < dlReady {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(session.latestState.isConnected, "Case 6 reached connected state")
+        let ctlBefore = session.controlsState(installed: true)
+        check(ctlBefore.primaryAction == .uninstall && ctlBefore.buttonTitle == "卸载后台服务",
+              "Case 6 connected primary button is uninstall before drop")
+
+        // Server drops peer AND unlinks socket so poll reconnect will fail
+        close(peer)
+        close(dsrv)
+        unlink(dropSock)
+        // Wait for background queue handleDrop() WITHOUT pumping RunLoop.main (disconnect is now queued on main!)
+        let dlDrop = Date().addingTimeInterval(2.0)
+        while c6.isSocketOpen && Date() < dlDrop { usleep(5_000) }
+        check(!c6.isSocketOpen, "Case 6 background handleDrop completed and queued main notification")
+
+        // Simulate pollTimer attempting reconnect BEFORE main queue executes the queued disconnect
+        let reconOk = c6.connect(path: dropSock, requireRootPeer: false)
+        check(!reconOk, "Case 6 reconnect fails because daemon socket is gone")
+
+        // Verify HelperClient ITSELF delivers the preserved disconnect when main drains (without relying on caller sync)
+        let dlDrain = Date().addingTimeInterval(1.0)
+        while disconnectCallbacks == 0 && Date() < dlDrain {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        check(disconnectCallbacks == 1, "Case 6 preserved disconnect delivered exactly once (got \(disconnectCallbacks))")
+        check(session.latestState.phase == .disconnected && !session.latestState.isConnected,
+              "Case 6 final state is disconnected")
+
+        let ctlAfter = session.controlsState(installed: true)
+        check(ctlAfter.primaryAction == .reinstall, "Case 6 primary action MUST be .reinstall, NEVER .uninstall (got \(ctlAfter.primaryAction))")
+        check(ctlAfter.buttonTitle == "重装后台服务" && ctlAfter.menuDaemonTitle == "重装后台服务 (\(kAppVersion))" && !ctlAfter.menuUninstallHidden,
+              "Case 6 main button & menu synced to reinstall + separate menu uninstall")
+
+        // Verify synchronous caller sync (pollTimer failure path) ALSO flips controls immediately before RunLoop drains
+        var syncSess = DaemonLifecycleSession()
+        var connectedSt = HelperState()
+        connectedSt.phase = .ready
+        connectedSt.daemonMode = true
+        connectedSt.helperVersion = kExpectedHelperVer
+        _ = syncSess.applyReadyState(connectedSt)
+        check(syncSess.controlsState(installed: true).primaryAction == .uninstall, "Case 6b pre-sync is uninstall")
+        syncSess.handleReconnectAttemptFailed()
+        check(syncSess.controlsState(installed: true).primaryAction == .reinstall,
+              "Case 6b synchronous poll reconnect failure immediately switches primary action to .reinstall")
+
+        // Subsequent idle failed reconnect must NOT emit duplicate onDisconnect
+        let reconAgain = c6.connect(path: dropSock, requireRootPeer: false)
+        check(!reconAgain, "Case 6c idle reconnect still fails")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        check(disconnectCallbacks == 1, "Case 6c idle failed reconnect does NOT spam duplicate onDisconnect (got \(disconnectCallbacks))")
+    }
+
     close(srv)
     unlink(sockPath)
-    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF delivery & generation-guarded stale callback drop")
+    print("  [OK] HelperClient getpeereid(uid==0) gate, fragmented EOF, stale drop & queued-disconnect-across-failed-reconnect")
 }
 
 @main

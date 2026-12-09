@@ -200,6 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if self.client.connect() {
                     self.appendLog("[系统] 已重新连接到后台服务")
                 } else {
+                    self.daemonSession.handleReconnectAttemptFailed()
                     self.refreshLocalIndicators()
                 }
             }
@@ -669,38 +670,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - LaunchDaemon Lifecycle Actions
     private func updateDaemonButtonTitle() {
-        let installed = DaemonManager.isLaunchDaemonInstalled
-        btnDaemon.isEnabled = !daemonOpInProgress
-        statusMenuDaemonItem?.isEnabled = !daemonOpInProgress
-        statusMenuUninstallItem?.isEnabled = !daemonOpInProgress
-        if daemonOpInProgress {
-            btnDaemon.title = "处理中…"
-            statusMenuDaemonItem?.title = "后台服务维护进行中…"
-            return
-        }
-        if latestState.isDaemonOutdated {
-            if installed {
-                btnDaemon.title = "更新后台服务"
-                statusMenuDaemonItem?.title = "更新后台服务到 \(kAppVersion)"
-                statusMenuUninstallItem?.isHidden = false
-            } else {
-                btnDaemon.title = "安装后台服务"
-                statusMenuDaemonItem?.title = "安装后台服务（一次授权，后续免密）"
-                statusMenuUninstallItem?.isHidden = true
-            }
-        } else if installed && !latestState.isConnected {
-            btnDaemon.title = "重装后台服务"
-            statusMenuDaemonItem?.title = "重装后台服务 (\(kAppVersion))"
-            statusMenuUninstallItem?.isHidden = false
-        } else if installed {
-            btnDaemon.title = "卸载后台服务"
-            statusMenuDaemonItem?.title = "卸载后台服务"
-            statusMenuUninstallItem?.isHidden = true
-        } else {
-            btnDaemon.title = "安装后台服务"
-            statusMenuDaemonItem?.title = "安装后台服务（一次授权，后续免密）"
-            statusMenuUninstallItem?.isHidden = true
-        }
+        let ctl = daemonSession.controlsState(installed: DaemonManager.isLaunchDaemonInstalled)
+        btnDaemon.title = ctl.buttonTitle
+        btnDaemon.isEnabled = ctl.buttonEnabled
+        statusMenuDaemonItem?.title = ctl.menuDaemonTitle
+        statusMenuDaemonItem?.isEnabled = ctl.menuDaemonEnabled
+        statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
+        statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
     }
 
     @objc private func onOpenFullDiskAccess() {
@@ -778,11 +754,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func onToggleDaemon() {
-        if DaemonManager.isLaunchDaemonInstalled && latestState.isConnected && !latestState.isDaemonOutdated {
-            performUninstallDaemon()
-            return
+        let installed = DaemonManager.isLaunchDaemonInstalled
+        if latestState.isConnected && !client.isConnected {
+            daemonSession.handleReconnectAttemptFailed()
+            updateDaemonButtonTitle()
+            refreshLocalIndicators()
         }
-        installOrUpdateDaemon()
+        switch daemonSession.controlsState(installed: installed).primaryAction {
+        case .busy:
+            appendLog("[提示] 后台服务维护操作正在进行中，请稍候…")
+        case .uninstall:
+            performUninstallDaemon()
+        case .install, .update, .reinstall:
+            installOrUpdateDaemon()
+        }
     }
 
     // MARK: - User Actions
