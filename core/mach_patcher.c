@@ -1343,6 +1343,7 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
     uint32_t def_regs  = 1u << 2; /* w2 holds primary bool default */
     uint32_t arg_regs  = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
     uint32_t fallback_off = 0;
+    bool base_ctor_called = false;
 
     for (int i = 0; i < n; i++) {
         uint32_t insn = insns[i];
@@ -1403,9 +1404,17 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
             continue;
         }
 
-        /* BL / BLR: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved */
+        /* BL / BLR: caller-saved x0..x18 clobbered; callee-saved x19..x28 preserved.
+         * Under the ARM64 Darwin/Itanium C++ ABI, the first direct base-class constructor call
+         * `BL Base::Base(this, ...)` invoked with x0 == `this` returns `this` in x0 (verified on
+         * Retail 12.1.7 CVarBool::CVarBool: MOV X19,X2; MOV X20,X0; BL Base; STRB W19,[X0,#0xC8]).
+         * Indirect BLR, subsequent BLs, and BLs where x0 is no longer `this` clobber x0 as usual. */
         if ((insn & 0xfc000000u) == 0x94000000u || (insn & 0xfffffc1fu) == 0xd63f0000u) {
+            bool is_direct_bl = ((insn & 0xfc000000u) == 0x94000000u);
+            bool keep_ret_this = (is_direct_bl && !base_ctor_called && (this_regs & 1u) != 0);
+            base_ctor_called = true;
             this_regs &= 0x1ff80000u;
+            if (keep_ret_this) this_regs |= 1u;
             def_regs  &= 0x1ff80000u;
             arg_regs  &= 0x1ff80000u;
             continue;
@@ -1925,6 +1934,13 @@ bool cnwow_pin_uncensor_inst_ex(
                     if (mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1) == KERN_SUCCESS) {
                         report->late_intercepts++;
                         report->writes_ok++;
+                        if (cvar_slot_addr != 0) {
+                            uint64_t cptr = 0;
+                            if (cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr)) &&
+                                try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
+                                report->writes_ok++;
+                            }
+                        }
                     }
                 }
             }
@@ -2211,9 +2227,7 @@ static inline void check_retail_at(
     uint64_t base_addr,
     int target,
     size_t i,
-    int *raw_patched,
     int *raw_matched,
-    int *raw_write_failed,
     uint64_t *raw_addrs,
     int *raw_addr_count,
     retail_parsed_hit_t *parsed_hits,
@@ -2232,17 +2246,12 @@ static inline void check_retail_at(
 
     uint32_t want = (uint32_t)target;
 
-    /* 12.1.7+: raw common_data copy */
+    /* 12.1.7+: raw common_data copy — READ-ONLY beacon!
+     * Never mutate the raw CASC/DB2 decompression buffer before WoW finishes validating/parsing it;
+     * only record its address to trigger the focused +/-16MB near-t2 burst scan for parsed B1 tables. */
     if (i + 24u <= size && memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
         (*raw_matched)++;
         record_raw_addr(raw_addrs, raw_addr_count, base_addr + i + 4);
-        if (cur != want) {
-            if (mach_vm_write(task, base_addr + i + 4, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
-                (*raw_patched)++;
-            } else {
-                (*raw_write_failed)++;
-            }
-        }
     }
 
     /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI)
@@ -2292,9 +2301,7 @@ static int scan_retail_chunk(
     retail_parsed_hit_t *out_parsed_hits,
     int *out_parsed_hit_count
 ) {
-    int raw_patched = 0;
     int raw_matched = 0;
-    int raw_write_failed = 0;
     retail_parsed_hit_t local_hits[RETAIL_MAX_PARSED_HITS];
     int local_hit_count = 0;
     retail_parsed_hit_t *hits = out_parsed_hits ? out_parsed_hits : local_hits;
@@ -2320,7 +2327,7 @@ static int scan_retail_chunk(
             if (vmaxvq_u8(m1) != 0) {
                 for (size_t k = i; k < i + 16u; k++) {
                     check_retail_at(task, buf, size, base_addr, target, k,
-                                    &raw_patched, &raw_matched, &raw_write_failed,
+                                    &raw_matched,
                                     out_raw_addrs, out_raw_addr_count, hits, hit_count);
                 }
             }
@@ -2338,7 +2345,7 @@ static int scan_retail_chunk(
 
     for (size_t j = i; j < scan_end && j + 8u <= size; j++) {
         check_retail_at(task, buf, size, base_addr, target, j,
-                        &raw_patched, &raw_matched, &raw_write_failed,
+                        &raw_matched,
                         out_raw_addrs, out_raw_addr_count, hits, hit_count);
     }
     size_t desc_start = (i > scan_start + 2u) ? i : (scan_start + 2u);
@@ -2351,7 +2358,6 @@ static int scan_retail_chunk(
     }
 
     if (out_raw_matched) *out_raw_matched += raw_matched;
-    if (out_write_failed) *out_write_failed += raw_write_failed;
 
     if (!out_parsed_hits) {
         int parsed_patched = 0, parsed_wf = 0;
@@ -2362,9 +2368,9 @@ static int scan_retail_chunk(
         if (out_parsed_matched) *out_parsed_matched += local_hit_count;
         if (out_write_failed) *out_write_failed += parsed_wf;
         if (out_parsed_write_failed) *out_parsed_write_failed += parsed_wf;
-        return raw_patched + parsed_patched;
+        return parsed_patched;
     }
-    return raw_patched;
+    return 0;
 }
 
 #define RETAIL_CHUNK_BYTES (4u * 1024u * 1024u)

@@ -255,15 +255,15 @@ bool cnwow_pin_uncensor(
 );
 
 /* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11).
- * raw_matched counts raw common_data copies; parsed_matched counts runtime parsed map entries
- * that are directly read by the UI. raw_addrs records up to 4 matched raw copy addresses so
- * callers can run high-frequency +/-16MB focused scans to catch short-lived runtime tables. */
+ * raw_matched counts read-only raw common_data beacons (never mutated); parsed_matched counts runtime
+ * parsed map entries that are directly read by the UI. raw_addrs records up to 4 matched raw beacon
+ * addresses so callers can run high-frequency +/-16MB focused scans to catch short-lived runtime tables. */
 #define CNWOW_RETAIL_MAX_RAW_ADDRS 4
 #define CNWOW_RETAIL_NEAR_RADIUS   (16ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     int patched;
-    int raw_patched;
+    int raw_patched;       /* always 0: raw common_data buffers are read-only beacons */
     int parsed_patched;
     int raw_matched;
     int parsed_matched;

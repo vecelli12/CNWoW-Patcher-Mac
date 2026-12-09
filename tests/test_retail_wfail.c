@@ -21,14 +21,15 @@ int main(void) {
                           &raw, &parsed, &wf, &pwf, NULL, NULL, NULL, NULL);
     assert(parsed == 1 && p == 0 && wf == 0 && pwf == 0);
 
-    /* Raw copy records exact value address (base_addr + i + 4) even when write fails or cur == want */
+    /* Raw copy is a READ-ONLY beacon: records exact value address without ever writing (even with target=11 & MACH_PORT_NULL) */
     uint64_t raddrs[CNWOW_RETAIL_MAX_RAW_ADDRS] = {0};
     int raddr_n = 0;
     memcpy(buf + 0x280, RAW_CDE, sizeof(RAW_CDE));
     raw = parsed = wf = pwf = 0;
-    p = scan_retail_chunk(MACH_PORT_NULL, buf, sizeof(buf), 0x10000, 6, 0, sizeof(buf),
+    p = scan_retail_chunk(MACH_PORT_NULL, buf, sizeof(buf), 0x10000, 11, 0, sizeof(buf),
                           &raw, &parsed, &wf, &pwf, raddrs, &raddr_n, NULL, NULL);
-    assert(raw == 1 && parsed == 1 && raddr_n == 1 && raddrs[0] == 0x10000 + 0x280 + 4);
+    /* Only the parsed entry attempts write (wf==1, pwf==1); raw beacon never writes and still records its address */
+    assert(raw == 1 && parsed == 1 && wf == 1 && pwf == 1 && raddr_n == 1 && raddrs[0] == 0x10000 + 0x280 + 4);
     memset(buf + 0x280, 0, sizeof(RAW_CDE));
 
     /* Out-of-range cur (>11) must be skipped completely: neither matched nor written */

@@ -31,7 +31,7 @@
 #define MAX_CLIENTS       8
 #define MAX_PROCS         16
 #define MAX_OFFSETS       64
-#define BUILTIN_OFFSETS   2
+#define BUILTIN_OFFSETS   3
 #define LOG_RING_CAP      50
 #define LOG_ENTRY_CAP     560
 #define CLIENT_INBUF_CAP  1024
@@ -99,13 +99,14 @@ typedef struct {
     uint64_t retail_t2_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
     int retail_t2_count;
     uint64_t retail_first_parsed_ms;
+    uint64_t retail_last_write_ms;
     uint64_t parsed_confirm_at_ms;
     int retail_parsed_peak;     /* max stats.parsed_matched observed so far */
     bool retail_raw_seen;       /* true once raw common_data matched */
     bool retail_raw_ok;         /* true once raw common_data matched without write failure */
     bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
     bool retail_confirmed;      /* true ONLY once confirmation pass or verified single-copy completion confirms stability */
-    bool retail_single_verified;/* true once 1-copy build was observed clean on a subsequent rescan */
+    bool retail_single_verified;/* true once 1-copy build stayed clean >= RETAIL_CONFIRM_DELAY_MS after last write */
     bool retail_unverified;     /* true if final confirmation/completion lacked stability evidence */
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
@@ -956,6 +957,7 @@ static cache_load_status_t load_offsets_at_ex(
     g_cache_flushed_epoch = 0;
     /* Built-in verified entries (arm64) */
     (void)add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL, NULL); /* WoW Forever 1.60.1.71309 */
+    (void)add_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, NULL); /* WoW Forever 1.60.1.71346 */
     (void)add_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", 0x63656B8ULL, 0x6365600ULL, NULL); /* WoW Retail  12.1.7.71319 */
 
     if (st == CACHE_LOAD_OK) {
@@ -2004,6 +2006,7 @@ static retail_evt_t retail_apply_scan_result(
     } else if (plan == RETAIL_PLAN_SCAN_INITIAL) {
         p->last_retail_full_scan_ms = done_ms;
     }
+    bool was_raw_seen = p->retail_raw_seen;
     if (stats->raw_matched > 0) {
         p->retail_raw_seen = true;
         if (stats->write_failed == 0) {
@@ -2076,8 +2079,15 @@ static retail_evt_t retail_apply_scan_result(
         if (stats->parsed_matched > p->retail_parsed_peak) {
             p->retail_parsed_peak = stats->parsed_matched;
         }
-        if (was_patched && stats->parsed_matched >= p->retail_parsed_peak && parsed_writes == 0) {
-            p->retail_single_verified = true;
+        if (parsed_writes > 0) {
+            p->retail_last_write_ms = done_ms;
+            p->retail_single_verified = false;
+        } else if (was_patched && stats->parsed_matched >= p->retail_parsed_peak) {
+            uint64_t stable_since = p->retail_last_write_ms ? p->retail_last_write_ms : p->retail_first_parsed_ms;
+            if (stable_since > 0 && done_ms >= stable_since &&
+                (done_ms - stable_since) >= RETAIL_CONFIRM_DELAY_MS) {
+                p->retail_single_verified = true;
+            }
         } else {
             p->retail_single_verified = false;
         }
@@ -2092,8 +2102,9 @@ static retail_evt_t retail_apply_scan_result(
         return (parsed_writes > 0) ? RETAIL_EVT_EXTRA_PARSED : RETAIL_EVT_NONE;
     }
 
-    p->retail_single_verified = false;
-    if (!p->retail_patched && stats->raw_matched > 0 && raw_writes > 0) {
+    /* Do not clear an already-verified 1-copy proof if the login table is later unloaded on entering world;
+     * any actual overwrite (parsed_writes > 0) or write failure resets retail_single_verified above. */
+    if (!p->retail_patched && stats->raw_matched > 0 && (!was_raw_seen || raw_writes > 0)) {
         return RETAIL_EVT_RAW_ONLY;
     }
     return RETAIL_EVT_NONE;
@@ -2230,7 +2241,7 @@ static void *retail_thread(void *arg) {
         if (ngave > 0) {
             for (int i = 0; i < ngave; i++) {
                 if (gave_up_raw_ok[i]) {
-                    emit_log("正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（已修原始副本），已停止扫描",
+                    emit_log("正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（曾检测到原始副本），已停止扫描",
                              gave_up_pids[i]);
                 } else if (gave_up_raw_seen[i]) {
                     emit_log("正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（已匹配原始副本但写入失败），已停止扫描",
@@ -2360,8 +2371,8 @@ static void *retail_thread(void *arg) {
                     break;
 
                 case RETAIL_EVT_RAW_ONLY:
-                    emit_log("正式服载入界面 (PID %d): 已修原始副本 %d 处 → %d.0 (耗时 %llums，%s)",
-                             todo_pid[i], stats.patched, disp_ver, (unsigned long long)scan_ms,
+                    emit_log("正式服载入界面 (PID %d): 检测到原始副本 %d 处 (耗时 %llums，%s)",
+                             todo_pid[i], stats.raw_matched, (unsigned long long)scan_ms,
                              t2_count_now > 0 ? "已启动邻近高频扫描等待运行时表…" : "等待运行时表…");
                     break;
 

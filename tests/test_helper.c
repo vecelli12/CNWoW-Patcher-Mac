@@ -418,8 +418,9 @@ static void test_offset_cache(const char *tmpdir) {
     g_offset_count = 0;
     g_cache_load_degraded = false;
     bool ev = false;
-    assert(add_offset_locked("BUILTIN-FOREVER", 0x1000, 0x1008, &ev) && !ev);
-    assert(add_offset_locked("BUILTIN-RETAIL",  0x2000, 0x2008, &ev) && !ev);
+    assert(add_offset_locked("BUILTIN-FOREVER",       0x1000, 0x1008, &ev) && !ev);
+    assert(add_offset_locked("BUILTIN-FOREVER-71346", 0x1800, 0x1808, &ev) && !ev);
+    assert(add_offset_locked("BUILTIN-RETAIL",        0x2000, 0x2008, &ev) && !ev);
     for (int i = 0; i < MAX_OFFSETS - BUILTIN_OFFSETS; i++) {
         char u[40];
         snprintf(u, sizeof(u), "DYN-%04d", i);
@@ -427,7 +428,8 @@ static void test_offset_cache(const char *tmpdir) {
     }
     assert(add_offset_locked("DYN-NEWEST", 0x9999, 0x9990, &ev) && ev);
     assert(strcmp(g_offsets[0].uuid, "BUILTIN-FOREVER") == 0);
-    assert(strcmp(g_offsets[1].uuid, "BUILTIN-RETAIL") == 0);
+    assert(strcmp(g_offsets[1].uuid, "BUILTIN-FOREVER-71346") == 0);
+    assert(strcmp(g_offsets[2].uuid, "BUILTIN-RETAIL") == 0);
     uint64_t rva = 0, cptr = 0;
     assert(!lookup_offset_locked("DYN-0000", &rva, &cptr));
     assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
@@ -445,6 +447,7 @@ static void test_offset_cache(const char *tmpdir) {
         FILE *lf = fopen(cfile, "w");
         assert(lf);
         fprintf(lf, "E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70\t0xDEAD\n");
+        fprintf(lf, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50\t0xCAFE\t0x0\n");
         fprintf(lf, "511EEEFB-B0FE-3CCD-95F3-20F34610C75D\t0xBEEF\t0x0\n");
         fprintf(lf, "DYN-LEGACY-2COL\t0x4444\n");
         fprintf(lf, "DYN-ZERO-CPTR\t0x5555\t0x0\n");
@@ -468,6 +471,7 @@ static void test_offset_cache(const char *tmpdir) {
         assert(load_offsets_at_ex(dir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
         /* Built-in verified entries preserved intact */
         assert(lookup_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", &rva, &cptr) && rva == 0x6326BD8ULL && cptr == 0x6326B20ULL);
+        assert(lookup_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", &rva, &cptr) && rva == 0x632EBD8ULL && cptr == 0x632EB20ULL);
         assert(lookup_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", &rva, &cptr) && rva == 0x63656B8ULL && cptr == 0x6365600ULL);
         /* Valid legacy 2-column, 0x0 default 3rd column, and 3-column rows all loaded */
         assert(lookup_offset_locked("DYN-LEGACY-2COL", &rva, &cptr) && rva == 0x4444ULL && cptr == 0ULL);
@@ -1000,17 +1004,42 @@ static void test_retail_state_machine(void) {
             pthread_mutex_unlock(&g_lock);
             assert_states("active", "idle", "active", "1", "1-copy verified clean -> rpatch=1");
 
-            /* If the 1 table later vanishes before 25s, single-copy MUST fall back to unverified (rpatch=5) */
-            tracked_proc_t p_gone = p;
-            p_gone.pin_done = true; p_gone.pin_ok = true; p_gone.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_gone, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_gone.retail_single_verified);
+            /* Clean rescan too early (< RETAIL_CONFIRM_DELAY_MS = 1500ms) then table vanishes MUST still mark unverified (rpatch=5) */
+            tracked_proc_t p_early = p;
+            p_early.pin_done = true; p_early.pin_ok = true; p_early.cvar_val_after = 0;
+            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &clean1, 3500, &bcast) == RETAIL_EVT_NONE);
+            assert(!p_early.retail_single_verified);
             cnwow_retail_scan_t gone = { .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-            assert(retail_apply_scan_result(&p_gone, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_gone.retail_single_verified);
+            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
+            assert(!p_early.retail_single_verified);
             sb = false;
-            assert(!retail_finish_single_copy(&p_gone, &sb) && sb);
-            assert(p_gone.retail_done && !p_gone.retail_confirmed && p_gone.retail_unverified);
+            assert(!retail_finish_single_copy(&p_early, &sb) && sb);
+            assert(p_early.retail_done && !p_early.retail_confirmed && p_early.retail_unverified);
+
+            /* Once verified clean >= 1500ms after write, unloading the login table on entering world keeps verified (rpatch=1) */
+            tracked_proc_t p_unload = p;
+            p_unload.pin_done = true; p_unload.pin_ok = true; p_unload.cvar_val_after = 0;
+            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
+            assert(p_unload.retail_single_verified);
+            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
+            assert(p_unload.retail_single_verified);
+            sb = false;
+            assert(retail_finish_single_copy(&p_unload, &sb) && sb);
+            assert(p_unload.retail_done && p_unload.retail_confirmed && !p_unload.retail_unverified);
+
+            /* If the client later overwrites the copy (parsed_writes > 0) and it then vanishes before re-verification -> unverified (rpatch=5) */
+            tracked_proc_t p_overwrite = p;
+            p_overwrite.pin_done = true; p_overwrite.pin_ok = true; p_overwrite.cvar_val_after = 0;
+            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
+            assert(p_overwrite.retail_single_verified);
+            cnwow_retail_scan_t rewrite1 = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 1 };
+            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &rewrite1, 20000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
+            assert(!p_overwrite.retail_single_verified);
+            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
+            assert(!p_overwrite.retail_single_verified);
+            sb = false;
+            assert(!retail_finish_single_copy(&p_overwrite, &sb) && sb);
+            assert(p_overwrite.retail_done && !p_overwrite.retail_confirmed && p_overwrite.retail_unverified);
             pthread_mutex_lock(&g_lock);
             g_proc_count = 0;
             pthread_mutex_unlock(&g_lock);
@@ -1073,9 +1102,10 @@ static void test_retail_state_machine(void) {
         p.launch_ms = 1000;
 
         bool urgent = false, near_t2 = false, bcast = false;
-        /* Cold boot: t2 appears late at t=16000 (age=15s > RETAIL_FAST_WINDOW_MS) with 2 raw addresses */
+        /* Cold boot: t2 read-only beacon appears late at t=16000 (age=15s > RETAIL_FAST_WINDOW_MS) with 2 raw addresses */
         cnwow_retail_scan_t raw2 = {
-            .patched = 2, .raw_matched = 2, .parsed_matched = 0,
+            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
+            .raw_matched = 2, .parsed_matched = 0,
             .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
         };
         p.last_retail_scan_ms = 15850;

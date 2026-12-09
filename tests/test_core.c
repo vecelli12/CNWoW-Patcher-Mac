@@ -703,9 +703,9 @@ int main(int argc, char **argv) {
         scan_test_regions(11, &reg_center, 1, reg_radius, &st);
         printf("[Test 4a Raw Only]     patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d wf=%d\n",
                st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, st.write_failed);
-        if (st.patched != 1 || st.raw_patched != 1 || st.parsed_patched != 0 ||
+        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
             st.raw_matched != 1 || st.parsed_matched != 0 ||
-            st.write_failed != 0 || read_u32(region + off_p2 + 4) != 11) {
+            st.write_failed != 0 || read_u32(region + off_p2 + 4) != 6) {
             printf("  FAIL Test 4a!\n");
             fails++;
         }
@@ -771,10 +771,10 @@ int main(int argc, char **argv) {
         size_t rss_after = get_rss_kb();
         printf("[Test 4c Retail 12.0]  patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
                st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
-        if (st.patched != 3 || st.raw_patched != 1 || st.parsed_patched != 2 ||
+        if (st.patched != 2 || st.raw_patched != 0 || st.parsed_patched != 2 ||
             st.raw_matched != 1 || st.parsed_matched != 2 ||
             st.parsed_write_failed != 0 ||
-            read_u32(region + off_p2 + 4) != 11 ||
+            read_u32(region + off_p2 + 4) != 6 ||
             read_u32(region + off_p3_a + 4) != 11 ||
             read_u32(region + off_p3_b + 4) != 11 ||
             region[off_legacy + 3] != (uint8_t)(0x40 + 6 * 2) ||
@@ -808,9 +808,9 @@ int main(int argc, char **argv) {
             double t0 = now_ms();
             scan_test_regions(11, &big_center, 1, big_radius, &st);
             double dt = now_ms() - t0;
-            printf("[Test 4d NEON 64MB]    patched=%d raw=%d (exp 16/16) in %.1fms\n",
+            printf("[Test 4d NEON 64MB]    patched=%d raw=%d (exp 0/16) in %.1fms\n",
                    st.patched, st.raw_matched, dt);
-            if (st.patched != 16 || st.raw_matched != 16) {
+            if (st.patched != 0 || st.raw_matched != 16) {
                 printf("  FAIL Test 4d!\n");
                 fails++;
             }
@@ -1319,6 +1319,9 @@ int main(int argc, char **argv) {
         uint32_t t6f_bl[]     = { 0x94000010u, 0x39032002u, 0xd65f03c0u }; /* BL +0x40; STRB W2, [X0, #0xC8] */
         uint32_t t6f_movzw4[] = { 0x52800024u, 0x39032004u, 0xd65f03c0u }; /* MOVZ W4, #1; STRB W4, [X0, #0xC8] */
         uint32_t t6f_movzw2[] = { 0x52800022u, 0x39032002u, 0xd65f03c0u }; /* MOVZ W2, #1; STRB W2, [X0, #0xC8] */
+        uint32_t t6f_bl_clobx0[] = { 0xaa0203f3u, 0xaa0803e0u, 0x94000010u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; MOV X0,X8; BL; STRB W19,[X0,#0xC8] */
+        uint32_t t6f_bl2[]       = { 0xaa0203f3u, 0x94000010u, 0x94000020u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; BL Base; BL Other; STRB W19,[X0,#0xC8] */
+        uint32_t t6f_blr[]       = { 0xaa0203f3u, 0xd63f0100u, 0x39032013u, 0xd65f03c0u }; /* MOV X19,X2; BLR X8; STRB W19,[X0,#0xC8] */
         uint32_t r6f_bad =
             cnwow_ctor_find_default_field(t6f_movx0, 3) |
             cnwow_ctor_find_default_field(t6f_addx0, 3) |
@@ -1326,7 +1329,10 @@ int main(int argc, char **argv) {
             cnwow_ctor_find_default_field(t6f_ldpx0, 3) |
             cnwow_ctor_find_default_field(t6f_bl, 3) |
             cnwow_ctor_find_default_field(t6f_movzw4, 3) |
-            cnwow_ctor_find_default_field(t6f_movzw2, 3);
+            cnwow_ctor_find_default_field(t6f_movzw2, 3) |
+            cnwow_ctor_find_default_field(t6f_bl_clobx0, 5) |
+            cnwow_ctor_find_default_field(t6f_bl2, 5) |
+            cnwow_ctor_find_default_field(t6f_blr, 4);
 
         /* Valid bool normalization (AND W8, W2, #1 and UXTB W8, W2) preserves provenance */
         uint32_t t6g_and[]  = { 0x12000048u, 0x39032008u, 0xd65f03c0u };
@@ -1334,10 +1340,24 @@ int main(int argc, char **argv) {
         uint32_t r6g_and  = cnwow_ctor_find_default_field(t6g_and, 3);
         uint32_t r6g_uxtb = cnwow_ctor_find_default_field(t6g_uxtb, 3);
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X\n",
-               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb);
+        /* Live Retail 12.1.7.71319 (arm64, UUID 511EEEFB) CVarBool::CVarBool @0xBBFA8..0xBC008:
+         * saves X2->X19, X0->X20, calls direct base ctor BL 0xBBFD4 (ARM64 C++ ABI returns `this` in X0),
+         * then stores STRB W19, [X0, #0xC8] (0x39032013) right after BL! */
+        uint32_t t6h_retail[] = {
+            0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu,
+            0xaa0603e8u, 0xaa0303e6u, 0xaa0203f3u, 0xaa0003f4u,
+            0xf90003e7u, 0xd2800003u, 0xaa0803e7u, 0x97ffea28u,
+            0x39032013u, 0xd001c388u, 0x910f0108u, 0xf9000008u,
+            0x97ffff4bu, 0xaa0003e1u, 0xaa1403e0u, 0x97ffe9e9u,
+            0xaa1403e0u, 0xa9427bfdu, 0xa9414ff4u, 0x9100c3ffu,
+            0xd65f03c0u
+        };
+        uint32_t r6h_retail = cnwow_ctor_find_default_field(t6h_retail, (int)(sizeof(t6h_retail) / sizeof(t6h_retail[0])));
+
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f_clob=0x%X 6g=0x%X/0x%X 6h_retail=0x%X\n",
+               r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb, r6h_retail);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
-            r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8) {
+            r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 || r6h_retail != 0xC8) {
             printf("  FAIL Test 6!\n");
             fails++;
         }
