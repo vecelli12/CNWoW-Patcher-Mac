@@ -414,35 +414,60 @@ static void test_offset_cache(const char *tmpdir) {
     assert(!lookup_offset_locked("DYN-0000", &rva, &cptr));
     assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
 
-    assert(save_offsets_to_path_locked(dir, cfile));
-    assert(!save_offsets_to_path_locked("/nonexistent_cnwow_dir/sub", "/nonexistent_cnwow_dir/sub/x"));
+    g_cache_dirty = true;
+    assert(sync_and_persist_offsets_ex(dir, cfile, my_uid, NULL, NULL, false, NULL, 0, 0, NULL, NULL));
+    g_cache_dirty = true;
+    assert(!sync_and_persist_offsets_ex("/nonexistent_cnwow_dir/sub", "/nonexistent_cnwow_dir/sub/x",
+                                        my_uid, NULL, NULL, false, NULL, 0, 0, NULL, NULL));
+    g_cache_dirty = false;
 
-    /* Legacy 2-column disk cache MUST NOT overwrite built-in verified entries or clear cvar_ptr_rva (#05) */
+    /* Legacy 2-column disk cache MUST NOT overwrite built-in verified entries or clear cvar_ptr_rva (#05)
+     * & R7 P3 #13: strict TSV field parsing rejects malformed/trailing-junk rows while preserving valid 2/3-col rows */
     {
         FILE *lf = fopen(cfile, "w");
         assert(lf);
-        fprintf(lf, "BUILTIN-FOREVER\t0xDEAD\n");
-        fprintf(lf, "BUILTIN-RETAIL\t0xBEEF\t0x0\n");
-        fprintf(lf, "DYN-NEWEST\t0x9999\n");
+        fprintf(lf, "E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70\t0xDEAD\n");
+        fprintf(lf, "511EEEFB-B0FE-3CCD-95F3-20F34610C75D\t0xBEEF\t0x0\n");
+        fprintf(lf, "DYN-LEGACY-2COL\t0x4444\n");
+        fprintf(lf, "DYN-ZERO-CPTR\t0x5555\t0x0\n");
+        fprintf(lf, "DYN-GOOD-3COL\t0xABCD\t0xABC0\n");
+        /* Bad rows that MUST all be rejected without breaking valid rows above/below: */
+        fprintf(lf, "NOT_A_VALID_LINE\n");
+        fprintf(lf, "ZERO-UUID\t0x0\t0x100\n");
+        fprintf(lf, "\t\n");
+        fprintf(lf, "CORRUPT-HEX\tzzzz\n");
+        fprintf(lf, "BAD-EMPTY-3RD\t0x1000\t\n");
+        fprintf(lf, "BAD-NONHEX-3RD\t0x1000\tNOTHEX\n");
+        fprintf(lf, "BAD-JUNK-3RD\t0x1000\t0x2000xyz\n");
+        fprintf(lf, "BAD-JUNK-2ND\t0x1000xyz\t0x2000\n");
+        fprintf(lf, "BAD-JUNK-2COL\t0x1000xyz\n");
+        fprintf(lf, "BAD-EXTRA-COL\t0x1000\t0x2000\t0x3000\n");
+        fprintf(lf, "BAD-NEG-3RD\t0x1000\t-0x8\n");
+        fprintf(lf, "GOOD-AFTER-BAD\t0x7777\t0x7770\n");
         fclose(lf);
-        assert(load_offsets_from_dir_ex_locked(dir, cfile, my_uid, NULL) == CACHE_LOAD_OK);
-        assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
-        assert(lookup_offset_locked("BUILTIN-RETAIL", &rva, &cptr) && rva == 0x2000 && cptr == 0x2008);
-        /* Dynamic entry with existing non-zero cvar_ptr_rva also preserves it on 2-column reload */
-        assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
-        assert(!add_offset_locked("", 0x1000, 0x1008, NULL));
 
-        /* Corrupted / zero-RVA / garbage lines in offsets.tsv MUST be safely ignored without hurting valid entries */
-        lf = fopen(cfile, "w");
-        assert(lf);
-        fprintf(lf, "NOT_A_VALID_LINE\nZERO-UUID\t0x0\t0x100\n\t\nCORRUPT-HEX\tzzzz\nGOOD-EXTRA\t0xABCD\t0xABC0\n");
-        fclose(lf);
-        assert(load_offsets_from_dir_ex_locked(dir, cfile, my_uid, NULL) == CACHE_LOAD_OK);
+        bool save_ok = false;
+        assert(load_offsets_at_ex(dir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
+        /* Built-in verified entries preserved intact */
+        assert(lookup_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", &rva, &cptr) && rva == 0x6326BD8ULL && cptr == 0x6326B20ULL);
+        assert(lookup_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", &rva, &cptr) && rva == 0x63656B8ULL && cptr == 0x6365600ULL);
+        /* Valid legacy 2-column, 0x0 default 3rd column, and 3-column rows all loaded */
+        assert(lookup_offset_locked("DYN-LEGACY-2COL", &rva, &cptr) && rva == 0x4444ULL && cptr == 0ULL);
+        assert(lookup_offset_locked("DYN-ZERO-CPTR", &rva, &cptr) && rva == 0x5555ULL && cptr == 0ULL);
+        assert(lookup_offset_locked("DYN-GOOD-3COL", &rva, &cptr) && rva == 0xABCDULL && cptr == 0xABC0ULL);
+        assert(lookup_offset_locked("GOOD-AFTER-BAD", &rva, &cptr) && rva == 0x7777ULL && cptr == 0x7770ULL);
+        /* Every malformed / prefix-junk row rejected */
         assert(!lookup_offset_locked("NOT_A_VALID_LINE", &rva, &cptr));
         assert(!lookup_offset_locked("ZERO-UUID", &rva, &cptr));
         assert(!lookup_offset_locked("CORRUPT-HEX", &rva, &cptr));
-        assert(lookup_offset_locked("GOOD-EXTRA", &rva, &cptr) && rva == 0xABCD && cptr == 0xABC0);
-        assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
+        assert(!lookup_offset_locked("BAD-EMPTY-3RD", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-NONHEX-3RD", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-JUNK-3RD", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-JUNK-2ND", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-JUNK-2COL", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-EXTRA-COL", &rva, &cptr));
+        assert(!lookup_offset_locked("BAD-NEG-3RD", &rva, &cptr));
+        assert(!add_offset_locked("", 0x1000, 0x1008, NULL));
     }
 
     /* R6 P1 #1: Verified cache directory gate — NEVER follow symlink dir or chown/chmod/modify anomalous paths! */
@@ -467,8 +492,7 @@ static void test_offset_cache(const char *tmpdir) {
 
         bool save_ok = true;
         assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
-        g_cache_load_degraded = false;
-        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(link_dir, link_file, my_uid, NULL, NULL, true, "DYN-NO", 0x1000, 0x1008, NULL, NULL));
 
         struct stat st_after, fst_after, lst_link;
         assert(lstat(link_dir, &lst_link) == 0 && S_ISLNK(lst_link.st_mode));
@@ -484,7 +508,7 @@ static void test_offset_cache(const char *tmpdir) {
         unlink(link_dir);
         FILE *rf = fopen(link_dir, "w"); assert(rf); fputs("NOT_A_DIR", rf); fclose(rf);
         assert(chmod(link_dir, 0600) == 0);
-        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(link_dir, link_file, my_uid, NULL, NULL, true, "DYN-NO", 0x1000, 0x1008, NULL, NULL));
         assert(stat(link_dir, &st_after) == 0 && S_ISREG(st_after.st_mode) && (st_after.st_mode & 07777) == 0600);
         assert(read_file_bytes(link_dir, tbuf, sizeof(tbuf), &tlen) && strcmp(tbuf, "NOT_A_DIR") == 0);
         unlink(link_dir);
@@ -492,8 +516,7 @@ static void test_offset_cache(const char *tmpdir) {
         /* Group/world-writable cache directory (0777) -> rejected without chmodding to 0755! */
         assert(mkdir(link_dir, 0777) == 0 && chmod(link_dir, 0777) == 0);
         assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
-        g_cache_load_degraded = false;
-        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(link_dir, link_file, my_uid, NULL, NULL, true, "DYN-NO", 0x1000, 0x1008, NULL, NULL));
         assert(stat(link_dir, &st_after) == 0 && (st_after.st_mode & 07777) == 0777);
         assert(access(link_file, F_OK) != 0);
 
@@ -501,23 +524,20 @@ static void test_offset_cache(const char *tmpdir) {
         assert(chmod(link_dir, 0755) == 0);
         uid_t other_uid = (my_uid == 0) ? (uid_t)501 : (uid_t)0;
         assert(load_offsets_at_ex(link_dir, link_file, other_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
-        g_cache_load_degraded = false;
-        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, other_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(link_dir, link_file, other_uid, NULL, NULL, true, "DYN-NO", 0x1000, 0x1008, NULL, NULL));
         assert(access(link_file, F_OK) != 0);
 
         /* Symlink at offsets.tsv inside a valid cache directory -> rejected without touching decoy! */
         assert(symlink(target_file, link_file) == 0);
         assert(load_offsets_at_ex(link_dir, link_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
-        g_cache_load_degraded = false;
-        assert(!save_offsets_to_path_ex_locked(link_dir, link_file, my_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(link_dir, link_file, my_uid, NULL, NULL, true, "DYN-NO", 0x1000, 0x1008, NULL, NULL));
         assert(read_file_bytes(target_file, tbuf, sizeof(tbuf), &tlen) && strcmp(tbuf, "KEEP_TARGET_INTACT\n") == 0);
 
         snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", target_dir, link_dir);
         assert(system(cmd) == 0);
     }
 
-    /* R6 P2 #6: Mid-read EIO and unreadable offsets.tsv MUST preserve original file byte-for-byte
-     * across startup AND subsequent persistence attempts, then recover BOTH records once readable! */
+    /* R6 P2 #6: Mid-read EIO and unreadable offsets.tsv via unified production load_offsets_at_ex & sync_and_persist_offsets_ex */
     {
         char eio_dir[512], eio_file[560];
         snprintf(eio_dir, sizeof(eio_dir), "%s/cache_eio", tmpdir);
@@ -529,10 +549,9 @@ static void test_offset_cache(const char *tmpdir) {
         bool save_ok = false;
         assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
 
-        /* Write 2 dynamic records and capture exact pre-fault bytes */
-        assert(add_offset_locked("DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL));
-        assert(add_offset_locked("DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL));
-        assert(save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+        /* Write 2 dynamic records via production sync_and_persist_offsets_ex and capture exact pre-fault bytes */
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, true, "DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL, NULL));
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, true, "DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL, NULL));
 
         char orig_bytes[4096] = {0}, post_bytes[4096] = {0};
         size_t orig_len = 0, post_len = 0;
@@ -544,39 +563,39 @@ static void test_offset_cache(const char *tmpdir) {
         assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, mock_read_eio_after_first_line, &save_ok) == CACHE_LOAD_FAILED);
         assert(!save_ok && g_cache_load_degraded);
         /* Subsequent persistence while EIO persists MUST also refuse to overwrite original file! */
-        assert(add_offset_locked("DYN-SESSION-NEW", 0x6333338ULL, 0x6333300ULL, NULL));
         g_eio_read_calls = 0;
-        assert(!save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, mock_read_eio_after_first_line));
+        assert(!sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, mock_read_eio_after_first_line, NULL,
+                                            true, "DYN-SESSION-NEW", 0x6333338ULL, 0x6333300ULL, NULL, NULL));
         assert(read_file_bytes(eio_file, post_bytes, sizeof(post_bytes), &post_len));
         assert(post_len == orig_len && memcmp(post_bytes, orig_bytes, orig_len) == 0);
 
-        /* Recovery from Fault A: read succeeds again -> BOTH original records recovered & usable! */
-        assert(recover_degraded_cache_locked(eio_dir, eio_file, my_uid, NULL) && !g_cache_load_degraded);
+        /* Recovery from Fault A via unified production entrypoint: merges & flushes ALL 3 records! */
+        bool wrote_disk = false;
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, false, NULL, 0, 0, NULL, &wrote_disk));
+        assert(!g_cache_load_degraded && !g_cache_dirty && wrote_disk);
+        assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
         assert(lookup_offset_locked("DYN-REC-ONE", &rva, &cptr) && rva == 0x6111118ULL && cptr == 0x6111100ULL);
         assert(lookup_offset_locked("DYN-REC-TWO", &rva, &cptr) && rva == 0x6222228ULL && cptr == 0x6222200ULL);
         assert(lookup_offset_locked("DYN-SESSION-NEW", &rva, &cptr) && rva == 0x6333338ULL);
 
         /* Fault B: Entire file unreadable (mode 0000 when non-root, or group-writable 0666 when root) */
-        /* Re-write exact original 2-record snapshot first */
-        g_offset_count = 0;
-        (void)load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, NULL);
-        g_offset_count = BUILTIN_OFFSETS;
-        assert(add_offset_locked("DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL));
-        assert(add_offset_locked("DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL));
-        assert(save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+        assert(unlink(eio_file) == 0);
+        assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, true, "DYN-REC-ONE", 0x6111118ULL, 0x6111100ULL, NULL, NULL));
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, true, "DYN-REC-TWO", 0x6222228ULL, 0x6222200ULL, NULL, NULL));
         assert(read_file_bytes(eio_file, orig_bytes, sizeof(orig_bytes), &orig_len));
 
         mode_t fault_mode = (geteuid() == 0) ? 0666 : 0000;
         assert(chmod(eio_file, fault_mode) == 0);
         save_ok = true;
         assert(load_offsets_at_ex(eio_dir, eio_file, my_uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
-        assert(!save_offsets_to_path_ex_locked(eio_dir, eio_file, my_uid, NULL));
+        assert(!sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, false, NULL, 0, 0, NULL, NULL));
         assert(chmod(eio_file, 0644) == 0);
         assert(read_file_bytes(eio_file, post_bytes, sizeof(post_bytes), &post_len));
         assert(post_len == orig_len && memcmp(post_bytes, orig_bytes, orig_len) == 0);
 
-        /* Restore read -> both records immediately usable */
-        assert(recover_degraded_cache_locked(eio_dir, eio_file, my_uid, NULL));
+        /* Restore read -> unified recovery restores both records */
+        assert(sync_and_persist_offsets_ex(eio_dir, eio_file, my_uid, NULL, NULL, false, NULL, 0, 0, NULL, NULL));
         assert(lookup_offset_locked("DYN-REC-ONE", &rva, &cptr) && rva == 0x6111118ULL);
         assert(lookup_offset_locked("DYN-REC-TWO", &rva, &cptr) && rva == 0x6222228ULL);
 
@@ -1229,9 +1248,8 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     uid_t my_uid = default_cache_required_uid();
     bool save_ok = false;
     assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
-    /* Seed disk image B's UUID in cache, while running process is image A! */
-    assert(add_offset_locked(info_b.uuid_str, 0x6400128ULL, 0x6400010ULL, NULL));
-    assert(save_offsets_to_path_ex_locked(cdir, cfile, my_uid, NULL));
+    /* Seed disk image B's UUID in cache via unified production entrypoint, while running process is image A! */
+    assert(sync_and_persist_offsets_ex(cdir, cfile, my_uid, NULL, NULL, true, info_b.uuid_str, 0x6400128ULL, 0x6400010ULL, NULL, NULL));
 
     char before_tsv[4096] = {0}, after_tsv[4096] = {0};
     size_t before_len = 0, after_len = 0;
@@ -1321,6 +1339,263 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix_a, fix_b);
     assert(system(cmd) == 0);
     printf("  [OK] running Mach-O UUID identity gate (2 fixtures) & Retail pre-op (pid, start_time_us) reuse rejection\n");
+}
+
+/* ---- R7 P2 #1 & P3 #10: Concurrent calibration publish ordering & recovery hit dirty flush ---- */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int cal_arrived;
+    int write_calls;
+    bool fail_write;
+    int pin_calls;
+    char fix_a[512];
+    char fix_b[512];
+    char cdir[512];
+    char cfile[560];
+    uid_t uid;
+} g_conc_cache;
+
+static bool conc_verify_instance(pid_t pid, uint64_t expected_start_us) {
+    return (pid == 7001 && expected_start_us == 111111ULL) ||
+           (pid == 7002 && expected_start_us == 222222ULL);
+}
+
+static bool conc_inspect_running(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const char *path,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    (void)expected_start_us;
+    (void)path;
+    const char *fpath = (pid == 7001) ? g_conc_cache.fix_a : g_conc_cache.fix_b;
+    return cnwow_inspect_binary_ex(fpath, scan_strings, out, err, errcap);
+}
+
+static bool conc_calibrate_running(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    (void)pid;
+    (void)expected_start_us;
+    memset(out, 0, sizeof(*out));
+    /* Synchronize both threads so they race into cache commit/publish at the exact same instant */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.cal_arrived++;
+    if (g_conc_cache.cal_arrived < 2) {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 2;
+        while (g_conc_cache.cal_arrived < 2) {
+            if (pthread_cond_timedwait(&g_conc_cache.cv, &g_conc_cache.mu, &dl) != 0) break;
+        }
+    } else {
+        pthread_cond_broadcast(&g_conc_cache.cv);
+    }
+    pthread_mutex_unlock(&g_conc_cache.mu);
+
+    out->found = true;
+    out->uncensor_rva = bin->data_rva_start + 0x100ULL;
+    out->cvar_ptr_rva = bin->data_rva_start + 0x10ULL;
+    return true;
+}
+
+static bool conc_pin_target(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    (void)pid; (void)expected_start_us; (void)bin; (void)rva; (void)cvar_ptr_rva;
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.pin_calls++;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = true;
+    rep->cvar_val_after = 0;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static bool conc_cache_write(
+    const char *dir,
+    const char *path,
+    const char *content,
+    size_t len,
+    uid_t required_uid
+) {
+    /* Prove g_lock is NOT held during disk I/O (IPC remains completely unblocked!) */
+    int trc = pthread_mutex_trylock(&g_lock);
+    assert(trc == 0);
+    pthread_mutex_unlock(&g_lock);
+
+    pthread_mutex_lock(&g_conc_cache.mu);
+    int call_no = ++g_conc_cache.write_calls;
+    bool should_fail = g_conc_cache.fail_write;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+
+    if (should_fail) return false;
+    /* Slow down the 1st publisher to guarantee the 2nd thread collides on cache serialization */
+    if (call_no == 1) usleep(35000);
+    return atomic_write_file_in_dir(dir, path, content, len, required_uid);
+}
+
+typedef struct {
+    pid_t pid;
+    uint64_t start_us;
+    const char *path;
+    const uncensor_target_ops_t *ops;
+} conc_worker_arg_t;
+
+static void *conc_worker_thread(void *varg) {
+    const conc_worker_arg_t *a = (const conc_worker_arg_t *)varg;
+    run_uncensor_target_with_ops(
+        a->pid, a->start_us, CNWOW_FLAVOR_RETAIL, a->path, a->ops,
+        g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid
+    );
+    return NULL;
+}
+
+static void test_concurrent_calibration_and_recovery_flush(const char *tmpdir) {
+    memset(&g_conc_cache, 0, sizeof(g_conc_cache));
+    pthread_mutex_init(&g_conc_cache.mu, NULL);
+    pthread_cond_init(&g_conc_cache.cv, NULL);
+    g_conc_cache.uid = default_cache_required_uid();
+
+    snprintf(g_conc_cache.cdir, sizeof(g_conc_cache.cdir), "%s/conc_cache", tmpdir);
+    snprintf(g_conc_cache.cfile, sizeof(g_conc_cache.cfile), "%s/offsets.tsv", g_conc_cache.cdir);
+    snprintf(g_conc_cache.fix_a, sizeof(g_conc_cache.fix_a), "%s/conc_a.macho", tmpdir);
+    snprintf(g_conc_cache.fix_b, sizeof(g_conc_cache.fix_b), "%s/conc_b.macho", tmpdir);
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", g_conc_cache.cdir, g_conc_cache.fix_a, g_conc_cache.fix_b);
+    assert(system(cmd) == 0);
+
+    const uint8_t uuid_a[16] = { 0x10,0x11,0x12,0x13, 0x14,0x15, 0x46,0x17, 0x88,0x19, 0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+    const uint8_t uuid_b[16] = { 0x20,0x21,0x22,0x23, 0x24,0x25, 0x46,0x27, 0x88,0x29, 0x2A,0x2B,0x2C,0x2D,0x2E,0x2F };
+    write_arm64_macho_fixture(g_conc_cache.fix_a, uuid_a, 0x6500000ULL, 0x10000ULL);
+    write_arm64_macho_fixture(g_conc_cache.fix_b, uuid_b, 0x6600000ULL, 0x10000ULL);
+
+    cnwow_binary_info_t info_a, info_b;
+    char err[128] = {0};
+    assert(cnwow_inspect_binary_ex(g_conc_cache.fix_a, true, &info_a, err, sizeof(err)) && info_a.valid);
+    assert(cnwow_inspect_binary_ex(g_conc_cache.fix_b, true, &info_b, err, sizeof(err)) && info_b.valid);
+
+    const uncensor_target_ops_t ops = {
+        .verify_instance   = conc_verify_instance,
+        .inspect_disk      = cnwow_inspect_binary_ex,
+        .inspect_running   = conc_inspect_running,
+        .calibrate_running = conc_calibrate_running,
+        .pin_target        = conc_pin_target,
+        .cache_read        = NULL,
+        .cache_write       = conc_cache_write,
+    };
+
+    /* 1. R7 P2 #1: Two concurrent production worker threads calibrating A and B simultaneously ->
+     *    neither thread can overwrite the other's record AND g_lock is never held during disk publish! */
+    bool save_ok = false;
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+
+    pthread_mutex_lock(&g_lock);
+    g_proc_count = 2;
+    memset(g_procs, 0, sizeof(g_procs[0]) * 2);
+    g_procs[0].pid = 7001; g_procs[0].start_time_us = 111111ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL; g_procs[0].pin_started = true;
+    g_procs[1].pid = 7002; g_procs[1].start_time_us = 222222ULL; g_procs[1].flavor = CNWOW_FLAVOR_RETAIL; g_procs[1].pin_started = true;
+    pthread_mutex_unlock(&g_lock);
+
+    conc_worker_arg_t wa = { 7001, 111111ULL, g_conc_cache.fix_a, &ops };
+    conc_worker_arg_t wb = { 7002, 222222ULL, g_conc_cache.fix_b, &ops };
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, conc_worker_thread, &wa) == 0);
+    assert(pthread_create(&t2, NULL, conc_worker_thread, &wb) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+
+    /* Fresh reload from disk MUST recover BOTH A and B! */
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_OK);
+    uint64_t rva = 0, cptr = 0;
+    assert(lookup_offset_locked(info_a.uuid_str, &rva, &cptr) && rva == 0x6500100ULL && cptr == 0x6500010ULL);
+    assert(lookup_offset_locked(info_b.uuid_str, &rva, &cptr) && rva == 0x6600100ULL && cptr == 0x6600010ULL);
+
+    /* 2. R7 P3 #10: Startup unreadable (with A on disk) -> calibrate B in memory (disk A untouched) ->
+     *    file recovers readable -> launch A (disk hit!) -> A pins AND B is durably flushed to disk! */
+    assert(unlink(g_conc_cache.cfile) == 0);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+    assert(sync_and_persist_offsets_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, NULL,
+                                       true, info_a.uuid_str, 0x6500100ULL, 0x6500010ULL, NULL, NULL));
+    char orig_bytes[4096] = {0}, post_bytes[4096] = {0};
+    size_t orig_len = 0, post_len = 0;
+    assert(read_file_bytes(g_conc_cache.cfile, orig_bytes, sizeof(orig_bytes), &orig_len) && orig_len > 0);
+
+    mode_t fault_mode = (geteuid() == 0) ? 0666 : 0000;
+    assert(chmod(g_conc_cache.cfile, fault_mode) == 0);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_FAILED && !save_ok);
+
+    /* Calibrate B while disk file is unreadable (single thread -> pre-bump cal_arrived=2) */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.cal_arrived = 2;
+    g_conc_cache.pin_calls = 0;
+    g_conc_cache.fail_write = false;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+    run_uncensor_target_with_ops(7002, 222222ULL, CNWOW_FLAVOR_RETAIL, g_conc_cache.fix_b, &ops,
+                                 g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid);
+    /* Disk file MUST still match original byte-for-byte while unreadable */
+    assert(chmod(g_conc_cache.cfile, 0644) == 0);
+    assert(read_file_bytes(g_conc_cache.cfile, post_bytes, sizeof(post_bytes), &post_len));
+    assert(post_len == orig_len && memcmp(post_bytes, orig_bytes, orig_len) == 0);
+
+    /* Subcase 10a: Disk recovers readable, but write fails transiently -> g_cache_dirty stays true! */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.fail_write = true;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+    run_uncensor_target_with_ops(7001, 111111ULL, CNWOW_FLAVOR_RETAIL, g_conc_cache.fix_a, &ops,
+                                 g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid);
+    assert(g_conc_cache.pin_calls == 1 && !g_cache_load_degraded && g_cache_dirty);
+
+    /* Subcase 10b: Disk write recovers -> next hit on A flushes deferred B to disk without re-calibrating! */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.fail_write = false;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+    run_uncensor_target_with_ops(7001, 111111ULL, CNWOW_FLAVOR_RETAIL, g_conc_cache.fix_a, &ops,
+                                 g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid);
+    assert(g_conc_cache.pin_calls == 2 && !g_cache_dirty);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_OK);
+    assert(lookup_offset_locked(info_a.uuid_str, &rva, &cptr) && rva == 0x6500100ULL);
+    assert(lookup_offset_locked(info_b.uuid_str, &rva, &cptr) && rva == 0x6600100ULL);
+
+    /* Subcase 10c: Direct recovery on first hit when both read & write are healthy -> immediately persists B! */
+    assert(unlink(g_conc_cache.cfile) == 0);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+    assert(sync_and_persist_offsets_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, NULL,
+                                       true, info_a.uuid_str, 0x6500100ULL, 0x6500010ULL, NULL, NULL));
+    assert(chmod(g_conc_cache.cfile, fault_mode) == 0);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_FAILED);
+    run_uncensor_target_with_ops(7002, 222222ULL, CNWOW_FLAVOR_RETAIL, g_conc_cache.fix_b, &ops,
+                                 g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid);
+    assert(chmod(g_conc_cache.cfile, 0644) == 0);
+    run_uncensor_target_with_ops(7001, 111111ULL, CNWOW_FLAVOR_RETAIL, g_conc_cache.fix_a, &ops,
+                                 g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid);
+    assert(!g_cache_load_degraded && !g_cache_dirty);
+    assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_OK);
+    assert(lookup_offset_locked(info_a.uuid_str, &rva, &cptr) && rva == 0x6500100ULL);
+    assert(lookup_offset_locked(info_b.uuid_str, &rva, &cptr) && rva == 0x6600100ULL);
+
+    g_proc_count = 0;
+    pthread_mutex_destroy(&g_conc_cache.mu);
+    pthread_cond_destroy(&g_conc_cache.cv);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", g_conc_cache.cdir, g_conc_cache.fix_a, g_conc_cache.fix_b);
+    assert(system(cmd) == 0);
+    printf("  [OK] concurrent calibration serialized publish (IPC unblocked) & degraded-recovery hit dirty flush\n");
 }
 
 static struct {
@@ -1496,6 +1771,7 @@ int main(int argc, char **argv) {
     test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
+    test_concurrent_calibration_and_recovery_flush(argv[1]);
     test_watcher_boot_snapshot_retry();
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");

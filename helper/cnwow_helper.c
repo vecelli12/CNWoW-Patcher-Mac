@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -124,6 +125,11 @@ static int g_log_ring_count = 0;
 static offset_entry_t g_offsets[MAX_OFFSETS];
 static int g_offset_count = 0;
 static bool g_cache_load_degraded = false;
+static bool g_cache_dirty = false;
+static uint64_t g_offset_epoch = 0;
+static uint64_t g_cache_flushed_epoch = 0;
+static pthread_cond_t g_cache_io_cond = PTHREAD_COND_INITIALIZER;
+static bool g_cache_io_busy = false;
 
 static tracked_proc_t g_procs[MAX_PROCS];
 static int g_proc_count = 0;
@@ -377,6 +383,13 @@ static void broadcast_state(void) {
 
 /* ---- Verified root-owned cache directory & atomic file I/O (*at + O_NOFOLLOW) ---- */
 typedef ssize_t (*cache_read_fn_t)(int fd, void *buf, size_t len);
+typedef bool (*cache_write_fn_t)(
+    const char *dir,
+    const char *path,
+    const char *content,
+    size_t len,
+    uid_t required_uid
+);
 
 typedef enum {
     CACHE_LOAD_OK      = 0,
@@ -595,18 +608,68 @@ static bool is_builtin_offset_uuid_locked(const char *uuid) {
     return false;
 }
 
+static bool parse_strict_hex_u64(const char *s, uint64_t *out) {
+    if (!s || !s[0] || !out) return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+    }
+    if (!s[0]) return false;
+    uint64_t val = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        uint64_t d = 0;
+        if (*p >= '0' && *p <= '9') d = (uint64_t)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (uint64_t)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (uint64_t)(*p - 'A' + 10);
+        else return false;
+        if (val > (UINT64_MAX >> 4)) return false;
+        val = (val << 4) | d;
+    }
+    *out = val;
+    return true;
+}
+
 static void parse_offset_line_into_stage(
     const char *line,
     offset_entry_t *staged,
     int *inout_count
 ) {
-    char uuid[40] = {0};
-    unsigned long long rva = 0, cptr = 0;
-    if (sscanf(line, "%39s\t%llx\t%llx", uuid, &rva, &cptr) < 2 || rva == 0) return;
+    if (!line || !staged || !inout_count) return;
+    const char *t1 = strchr(line, '\t');
+    if (!t1) return;
+
+    size_t ulen = (size_t)(t1 - line);
+    if (ulen == 0 || ulen >= 40) return;
+    for (size_t i = 0; i < ulen; i++) {
+        if (isspace((unsigned char)line[i])) return;
+    }
+    char uuid[40];
+    memcpy(uuid, line, ulen);
+    uuid[ulen] = '\0';
+
+    const char *col2 = t1 + 1;
+    const char *t2 = strchr(col2, '\t');
+    uint64_t rva = 0, cptr = 0;
+
+    if (!t2) {
+        /* Valid legacy 2-column format: UUID\t<hex_rva> */
+        if (!parse_strict_hex_u64(col2, &rva) || rva == 0) return;
+        cptr = 0;
+    } else {
+        /* 3-column format: reject extra tabs, empty/malformed 3rd column, or trailing junk */
+        if (strchr(t2 + 1, '\t') != NULL) return;
+        size_t len2 = (size_t)(t2 - col2);
+        if (len2 == 0 || len2 >= 32) return;
+        char tok2[32];
+        memcpy(tok2, col2, len2);
+        tok2[len2] = '\0';
+        if (!parse_strict_hex_u64(tok2, &rva) || rva == 0) return;
+        if (!parse_strict_hex_u64(t2 + 1, &cptr)) return;
+    }
+
     for (int i = 0; i < *inout_count; i++) {
         if (strcmp(staged[i].uuid, uuid) == 0) {
-            staged[i].uncensor_rva = (uint64_t)rva;
-            if (cptr != 0) staged[i].cvar_ptr_rva = (uint64_t)cptr;
+            staged[i].uncensor_rva = rva;
+            if (cptr != 0) staged[i].cvar_ptr_rva = cptr;
             return;
         }
     }
@@ -615,8 +678,8 @@ static void parse_offset_line_into_stage(
         *inout_count = MAX_OFFSETS - 1;
     }
     snprintf(staged[*inout_count].uuid, sizeof(staged[0].uuid), "%s", uuid);
-    staged[*inout_count].uncensor_rva = (uint64_t)rva;
-    staged[*inout_count].cvar_ptr_rva = (uint64_t)cptr;
+    staged[*inout_count].uncensor_rva = rva;
+    staged[*inout_count].cvar_ptr_rva = cptr;
     (*inout_count)++;
 }
 
@@ -658,8 +721,8 @@ static cache_load_status_t read_offsets_stage_from_dir(
     }
 
     cache_read_fn_t rfn = read_fn ? read_fn : read;
-    char rbuf[512];
-    char lbuf[256];
+    char rbuf[512] = {0};
+    char lbuf[256] = {0};
     size_t lpos = 0;
     bool line_overflow = false;
     bool read_err = false;
@@ -721,84 +784,139 @@ static size_t format_offsets_tsv_locked(char *buf, size_t cap) {
     return pos;
 }
 
-#ifdef CNWOW_HELPER_TEST
-static cache_load_status_t load_offsets_from_dir_ex_locked(
-    const char *dir,
-    const char *path,
-    uid_t required_uid,
-    cache_read_fn_t read_fn
-) {
-    offset_entry_t staged[MAX_OFFSETS];
-    int nstaged = 0;
-    cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
-    if (st != CACHE_LOAD_OK) return st;
-
-    for (int i = 0; i < nstaged; i++) {
-        /* Built-in verified entries [0..BUILTIN_OFFSETS-1] must never be overwritten by disk cache (#05) */
-        if (!is_builtin_offset_uuid_locked(staged[i].uuid)) {
-            (void)add_offset_locked(staged[i].uuid, staged[i].uncensor_rva, staged[i].cvar_ptr_rva, NULL);
-        }
+static void cache_io_acquire(void) {
+    pthread_mutex_lock(&g_lock);
+    while (g_cache_io_busy) {
+        pthread_cond_wait(&g_cache_io_cond, &g_lock);
     }
-    return CACHE_LOAD_OK;
+    g_cache_io_busy = true;
+    pthread_mutex_unlock(&g_lock);
 }
 
-static bool recover_degraded_cache_locked(
+static void cache_io_release(void) {
+    pthread_mutex_lock(&g_lock);
+    g_cache_io_busy = false;
+    pthread_cond_broadcast(&g_cache_io_cond);
+    pthread_mutex_unlock(&g_lock);
+}
+
+/*
+ * Unified production cache merge + serialized snapshot/publish entrypoint (R7 P2 #1 & P3 #10):
+ *  - Serializes cache disk I/O via g_cache_io_busy (condvar) so g_lock is NEVER held across disk I/O
+ *    (IPC stays unblocked), while guaranteeing snapshot generation and atomic publish happen in identical
+ *    order so a slower older snapshot can never overwrite a newer concurrent calibration.
+ *  - On degraded-cache recovery, merges disk + in-memory records and keeps g_cache_dirty=true until a clean
+ *    atomic write succeeds, so recovered disk hits never drop in-memory calibrations made during read failure.
+ */
+static bool sync_and_persist_offsets_ex(
     const char *dir,
     const char *path,
     uid_t required_uid,
-    cache_read_fn_t read_fn
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    bool add_entry,
+    const char *uuid,
+    uint64_t uncensor_rva,
+    uint64_t cvar_ptr_rva,
+    bool *out_evicted,
+    bool *out_wrote_disk
 ) {
-    if (!g_cache_load_degraded) return true;
+    if (out_evicted) *out_evicted = false;
+    if (out_wrote_disk) *out_wrote_disk = false;
+
+    cache_write_fn_t wfn = write_fn ? write_fn : atomic_write_file_in_dir;
+    bool persisted = false;
+
+    cache_io_acquire();
+
+    bool need_disk_reload = false;
+    pthread_mutex_lock(&g_lock);
+    need_disk_reload = g_cache_load_degraded;
+    pthread_mutex_unlock(&g_lock);
 
     offset_entry_t disk_staged[MAX_OFFSETS];
     int ndisk = 0;
-    cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, disk_staged, &ndisk);
-    if (st == CACHE_LOAD_FAILED) return false;
-
-    offset_entry_t session_dyn[MAX_OFFSETS];
-    int nsession = 0;
-    int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-    for (int i = bn; i < g_offset_count; i++) {
-        session_dyn[nsession++] = g_offsets[i];
+    cache_load_status_t rst = CACHE_LOAD_OK;
+    if (need_disk_reload) {
+        rst = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, disk_staged, &ndisk);
     }
-    g_offset_count = bn;
-    if (st == CACHE_LOAD_OK) {
-        for (int i = 0; i < ndisk; i++) {
-            if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
-                (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
-                                        disk_staged[i].cvar_ptr_rva, NULL);
+
+    char save_buf[MAX_OFFSETS * 96];
+    size_t save_len = 0;
+    uint64_t snap_epoch = 0;
+    bool should_write = false;
+    bool already_clean = false;
+
+    pthread_mutex_lock(&g_lock);
+    if (need_disk_reload && g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
+        offset_entry_t session_dyn[MAX_OFFSETS];
+        int nsession = 0;
+        int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
+        for (int i = bn; i < g_offset_count; i++) {
+            session_dyn[nsession++] = g_offsets[i];
+        }
+        g_offset_count = bn;
+        if (rst == CACHE_LOAD_OK) {
+            for (int i = 0; i < ndisk; i++) {
+                if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
+                    (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
+                                            disk_staged[i].cvar_ptr_rva, NULL);
+                }
             }
         }
-    }
-    for (int i = 0; i < nsession; i++) {
-        if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
-            (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
-                                    session_dyn[i].cvar_ptr_rva, NULL);
+        for (int i = 0; i < nsession; i++) {
+            if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
+                (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                        session_dyn[i].cvar_ptr_rva, NULL);
+            }
+        }
+        g_cache_load_degraded = false;
+        if (nsession > 0 || rst == CACHE_LOAD_MISSING) {
+            g_offset_epoch++;
+            g_cache_dirty = true;
         }
     }
-    g_cache_load_degraded = false;
-    return true;
-}
 
-static bool save_offsets_to_path_ex_locked(
-    const char *dir,
-    const char *path,
-    uid_t required_uid,
-    cache_read_fn_t read_fn
-) {
-    if (g_cache_load_degraded && !recover_degraded_cache_locked(dir, path, required_uid, read_fn)) {
-        return false;
+    bool add_ok = true;
+    if (add_entry) {
+        add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, out_evicted);
+        if (add_ok) {
+            g_offset_epoch++;
+            g_cache_dirty = true;
+        }
     }
-    char buf[MAX_OFFSETS * 96];
-    size_t pos = format_offsets_tsv_locked(buf, sizeof(buf));
-    if (pos == (size_t)-1) return false;
-    return atomic_write_file_in_dir(dir, path, buf, pos, required_uid);
-}
 
-static bool save_offsets_to_path_locked(const char *dir, const char *path) {
-    return save_offsets_to_path_ex_locked(dir, path, default_cache_required_uid(), NULL);
+    if (add_ok && !g_cache_load_degraded) {
+        if (g_cache_dirty || g_cache_flushed_epoch < g_offset_epoch) {
+            save_len = format_offsets_tsv_locked(save_buf, sizeof(save_buf));
+            if (save_len != (size_t)-1) {
+                snap_epoch = g_offset_epoch;
+                should_write = true;
+            }
+        } else {
+            already_clean = true;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (should_write) {
+        if (wfn(dir, path, save_buf, save_len, required_uid)) {
+            pthread_mutex_lock(&g_lock);
+            g_cache_flushed_epoch = snap_epoch;
+            if (g_offset_epoch == snap_epoch) {
+                g_cache_dirty = false;
+            }
+            pthread_mutex_unlock(&g_lock);
+            persisted = true;
+            if (out_wrote_disk) *out_wrote_disk = true;
+        }
+    } else if (already_clean) {
+        persisted = true;
+    }
+
+    cache_io_release();
+    return persisted;
 }
-#endif /* CNWOW_HELPER_TEST */
 
 static cache_load_status_t load_offsets_at_ex(
     const char *dir,
@@ -807,6 +925,8 @@ static cache_load_status_t load_offsets_at_ex(
     cache_read_fn_t read_fn,
     bool *out_save_ok
 ) {
+    cache_io_acquire();
+
     offset_entry_t staged[MAX_OFFSETS];
     int nstaged = 0;
     cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
@@ -818,6 +938,9 @@ static cache_load_status_t load_offsets_at_ex(
     pthread_mutex_lock(&g_lock);
     g_offset_count = 0;
     g_cache_load_degraded = false;
+    g_cache_dirty = false;
+    g_offset_epoch = 0;
+    g_cache_flushed_epoch = 0;
     /* Built-in verified entries (arm64) */
     (void)add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL, NULL); /* WoW Forever 1.60.1.71309 */
     (void)add_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", 0x63656B8ULL, 0x6365600ULL, NULL); /* WoW Retail  12.1.7.71319 */
@@ -839,9 +962,16 @@ static cache_load_status_t load_offsets_at_ex(
     bool save_ok = true;
     if (st == CACHE_LOAD_MISSING) {
         save_ok = need_init_write && atomic_write_file_in_dir(dir, path, init_buf, init_len, required_uid);
+        if (!save_ok) {
+            pthread_mutex_lock(&g_lock);
+            g_cache_dirty = true;
+            pthread_mutex_unlock(&g_lock);
+        }
     } else if (st == CACHE_LOAD_FAILED) {
         save_ok = false;
     }
+
+    cache_io_release();
     if (out_save_ok) *out_save_ok = save_ok;
     return st;
 }
@@ -887,6 +1017,8 @@ typedef struct {
     bool (*pin_target)(pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
                        uint64_t rva, uint64_t cvar_ptr_rva, cnwow_pin_phase1_cb_t on_phase1,
                        void *cb_ctx, cnwow_pin_report_t *rep);
+    cache_read_fn_t cache_read;
+    cache_write_fn_t cache_write;
 } uncensor_target_ops_t;
 
 static bool real_inspect_running_binary(
@@ -1140,37 +1272,14 @@ static void run_uncensor_target_with_ops(
     pthread_mutex_unlock(&g_lock);
 
     if (need_recover) {
-        offset_entry_t disk_staged[MAX_OFFSETS];
-        int ndisk = 0;
-        cache_load_status_t rst = read_offsets_stage_from_dir(cache_dir, cache_file, cache_uid, NULL,
-                                                              disk_staged, &ndisk);
-        if (rst != CACHE_LOAD_FAILED) {
-            pthread_mutex_lock(&g_lock);
-            if (g_cache_load_degraded) {
-                offset_entry_t session_dyn[MAX_OFFSETS];
-                int nsession = 0;
-                int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-                for (int i = bn; i < g_offset_count; i++) session_dyn[nsession++] = g_offsets[i];
-                g_offset_count = bn;
-                if (rst == CACHE_LOAD_OK) {
-                    for (int i = 0; i < ndisk; i++) {
-                        if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
-                            (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
-                                                    disk_staged[i].cvar_ptr_rva, NULL);
-                        }
-                    }
-                }
-                for (int i = 0; i < nsession; i++) {
-                    if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
-                        (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
-                                                session_dyn[i].cvar_ptr_rva, NULL);
-                    }
-                }
-                g_cache_load_degraded = false;
-            }
-            cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
-            pthread_mutex_unlock(&g_lock);
-        }
+        (void)sync_and_persist_offsets_ex(
+            cache_dir, cache_file, cache_uid,
+            ops->cache_read, ops->cache_write,
+            false, NULL, 0, 0, NULL, NULL
+        );
+        pthread_mutex_lock(&g_lock);
+        cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+        pthread_mutex_unlock(&g_lock);
     }
 
     if (!cached) {
@@ -1203,52 +1312,15 @@ static void run_uncensor_target_with_ops(
 
         bool cache_saved = false;
         bool evicted_old = false;
-        char save_buf[MAX_OFFSETS * 96];
-        size_t save_len = 0;
-        bool can_write_disk = false;
 
         if (cal_ok) {
-            /* If degraded, recover disk entries outside g_lock before formatting save_buf */
-            bool was_degraded = false;
+            cache_saved = sync_and_persist_offsets_ex(
+                cache_dir, cache_file, cache_uid,
+                ops->cache_read, ops->cache_write,
+                true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
+                &evicted_old, NULL
+            );
             pthread_mutex_lock(&g_lock);
-            was_degraded = g_cache_load_degraded;
-            pthread_mutex_unlock(&g_lock);
-
-            offset_entry_t disk_staged[MAX_OFFSETS];
-            int ndisk = 0;
-            cache_load_status_t rst = CACHE_LOAD_OK;
-            if (was_degraded) {
-                rst = read_offsets_stage_from_dir(cache_dir, cache_file, cache_uid, NULL, disk_staged, &ndisk);
-            }
-
-            pthread_mutex_lock(&g_lock);
-            if (g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
-                offset_entry_t session_dyn[MAX_OFFSETS];
-                int nsession = 0;
-                int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-                for (int i = bn; i < g_offset_count; i++) session_dyn[nsession++] = g_offsets[i];
-                g_offset_count = bn;
-                if (rst == CACHE_LOAD_OK) {
-                    for (int i = 0; i < ndisk; i++) {
-                        if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
-                            (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
-                                                    disk_staged[i].cvar_ptr_rva, NULL);
-                        }
-                    }
-                }
-                for (int i = 0; i < nsession; i++) {
-                    if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
-                        (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
-                                                session_dyn[i].cvar_ptr_rva, NULL);
-                    }
-                }
-                g_cache_load_degraded = false;
-            }
-            if (add_offset_locked(bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva, &evicted_old) &&
-                !g_cache_load_degraded) {
-                save_len = format_offsets_tsv_locked(save_buf, sizeof(save_buf));
-                can_write_disk = (save_len != (size_t)-1);
-            }
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
                     g_procs[i].calibrating = false;
@@ -1256,10 +1328,6 @@ static void run_uncensor_target_with_ops(
                 }
             }
             pthread_mutex_unlock(&g_lock);
-
-            if (can_write_disk) {
-                cache_saved = atomic_write_file_in_dir(cache_dir, cache_file, save_buf, save_len, cache_uid);
-            }
         } else {
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
@@ -1297,6 +1365,19 @@ static void run_uncensor_target_with_ops(
     if (rep.late_intercepts > 0) {
         emit_log("登录阶段补充拦截 [%s] (PID %d): 重新压回 %llu 次",
                  cnwow_flavor_name(flavor), pid, (unsigned long long)rep.late_intercepts);
+    }
+
+    /* Flush any deferred dirty in-memory cache records without delaying Phase 1 pin */
+    bool flush_pending = false;
+    pthread_mutex_lock(&g_lock);
+    flush_pending = g_cache_dirty;
+    pthread_mutex_unlock(&g_lock);
+    if (flush_pending) {
+        (void)sync_and_persist_offsets_ex(
+            cache_dir, cache_file, cache_uid,
+            ops->cache_read, ops->cache_write,
+            false, NULL, 0, 0, NULL, NULL
+        );
     }
 }
 
