@@ -126,8 +126,8 @@ enum StatusFormatter {
             retailSuffix = "载入界面已写入（末轮复核未验证）"
             retailCompact = "12.0未复核"
         case 6:
-            retailSuffix = "载入界面已写入（复核中…）"
-            retailCompact = "12.0复核中"
+            retailSuffix = "载入界面 → 12.0"
+            retailCompact = "12.0"
         default:
             retailSuffix = "载入界面扫描中…"
             retailCompact = "界面扫描中"
@@ -160,7 +160,7 @@ enum StatusFormatter {
                 tone = .red
                 tray = .ready
             } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
-                let retailDone = (rState != "active" || st.retailPatchState == 1)
+                let retailDone = (rState != "active" || st.retailPatchState == 1 || st.retailPatchState == 6)
                 let retailProblem = (rState == "active" && (st.retailPatchState == 2 || st.retailPatchState == 4 || st.retailPatchState == 5))
                 tone = retailProblem ? .orange : .green
                 tray = retailDone ? .active : .ready
@@ -202,7 +202,7 @@ enum StatusFormatter {
             return DisplayStatus(text: text, tone: .green, trayMode: .active, menuTitle: "CN-WoW Patcher · \(text)")
         case "active", "locked":
             let isVerified = (effState == "active")
-            let retailComplete = !st.hasRetail || st.retailPatchState == 1
+            let retailComplete = !st.hasRetail || st.retailPatchState == 1 || st.retailPatchState == 6
             let retailProblem = st.hasRetail && (st.retailPatchState == 2 || st.retailPatchState == 3 || st.retailPatchState == 4 || st.retailPatchState == 5)
             let allVerified = isVerified && retailComplete
             let tone: StatusTone = (isVerified && !retailProblem) ? .green : .orange
@@ -231,5 +231,15 @@ enum StatusFormatter {
             let text = "检测到运行中游戏 (\(st.procCount) 个进程)"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         }
+    }
+
+    static func daemonLabel(_ st: HelperState) -> String {
+        if !st.enabled {
+            return "后台常驻 · 已暂停"
+        }
+        if st.gameRunning {
+            return "后台常驻 · 运行中"
+        }
+        return st.fastGear ? "后台常驻 · 待命" : "后台常驻 · 省电"
     }
 }

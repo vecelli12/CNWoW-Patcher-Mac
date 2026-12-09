@@ -233,19 +233,35 @@ func testStatusFormatterMatrix() {
     let dMixUnv = StatusFormatter.format(stMixUnv)
     check(dMixUnv.tone == .orange && dMixUnv.trayMode == .ready && dMixUnv.text.contains("12.0未复核"), "mixed dual-box rpatch=5: \(dMixUnv.text)")
 
-    // R6 P2 #6: rpatch=6 (written, verifying) MUST NOT claim final 12.0 active / tray .active
+    // rpatch=6 (written while background monitoring continues) shows 12.0 immediately without confusing "复核中";
+    // any subsequent failure/unverified still transitions to rpatch=3/5 alerts above.
     var stVer = HelperState()
     _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stVer)
     _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0", into: &stVer)
     check(stVer.retailPatchState == 6, "IPC rpatch=6 parsed into retailPatchState")
     let dRVer = StatusFormatter.format(stVer)
-    check(dRVer.tone == .green && dRVer.trayMode == .ready, "rpatch=6 verifying keeps tray .ready (not .active)")
-    check(dRVer.text.contains("复核中") && dRVer.menuTitle != "已生效 · 反和谐运行中", "rpatch=6 text/menu: \(dRVer.text) | \(dRVer.menuTitle)")
+    check(dRVer.tone == .green && dRVer.trayMode == .active, "rpatch=6 displays green active 12.0 immediately")
+    check(dRVer.text.contains("载入界面 → 12.0") && !dRVer.text.contains("复核中") && dRVer.menuTitle == "已生效 · 反和谐运行中",
+          "rpatch=6 text/menu: \(dRVer.text) | \(dRVer.menuTitle)")
     var stMixVer = stVer
     stMixVer.hasForever = true
     stMixVer.foreverState = "non_cn"
     let dMixVer = StatusFormatter.format(stMixVer)
-    check(dMixVer.trayMode == .ready && dMixVer.text.contains("12.0复核中"), "mixed dual-box rpatch=6: \(dMixVer.text)")
+    check(dMixVer.trayMode == .active && dMixVer.text.contains("已生效(12.0)") && !dMixVer.text.contains("复核中"),
+          "mixed dual-box rpatch=6: \(dMixVer.text)")
+
+    // Top-right daemon lifecycle label: 省电 / 待命 / 运行中 / 已暂停
+    var stLbl = HelperState()
+    stLbl.phase = .ready; stLbl.daemonMode = true; stLbl.helperVersion = kExpectedHelperVer; stLbl.enabled = true
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 省电", "idle daemon label")
+    stLbl.fastGear = true
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 待命", "bnet-ready daemon label")
+    stLbl.gameRunning = true
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 运行中", "in-game daemon label (bnet open)")
+    stLbl.fastGear = false
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 运行中", "in-game daemon label (bnet closed)")
+    stLbl.enabled = false
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 已暂停", "paused daemon label")
 
     // Same-flavor dual-box: need_restart outranks perm_denied in uncensor/rstate, but perm=1 keeps hasPermDenied=true (#12)
     var stPermFlag = HelperState()

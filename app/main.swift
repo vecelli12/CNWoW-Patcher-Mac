@@ -611,7 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
             lblHelper.stringValue = st.daemonMode ? "后台服务待更新 (\(verLabel))" : "检测到旧按需服务，请安装常驻"
         } else {
-            lblHelper.stringValue = st.fastGear ? "后台常驻 · 待命" : "后台常驻 · 省电"
+            lblHelper.stringValue = StatusFormatter.daemonLabel(st)
         }
 
         dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
@@ -692,6 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let plan = self.daemonSession.applyUninstallCompletion(ok: ok, stderr: err)
             if plan.shouldDisconnectAndClearState {
                 self.client.disconnect()
+                self.latestState = HelperState()
             }
             for msg in plan.logs { self.appendLog(msg) }
             self.updateDaemonButtonTitle()
