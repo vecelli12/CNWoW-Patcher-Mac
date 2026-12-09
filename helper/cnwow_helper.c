@@ -1573,6 +1573,15 @@ static int extract_client_lines(client_slot_t *c, const char *chunk, size_t n, b
     return count;
 }
 
+/* Allow root (0) and interactive macOS user accounts (UID >= 500, including enterprise AD/LDAP high UIDs),
+ * while explicitly rejecting reserved unprivileged/invalid sentinel UIDs (nobody = 65534 / -2, invalid = -1). */
+static bool is_permitted_client_uid(uid_t euid) {
+    if (euid == 0) return true;
+    if (euid < 500) return false;
+    if (euid == (uid_t)65534 || euid == (uid_t)-2 || euid == (uid_t)-1) return false;
+    return true;
+}
+
 #ifndef CNWOW_HELPER_TEST
 int main(int argc, char **argv) {
     (void)argc;
@@ -1695,8 +1704,7 @@ int main(int argc, char **argv) {
                 uid_t euid = (uid_t)-1;
                 gid_t egid = (gid_t)-1;
                 if (getpeereid(cfd, &euid, &egid) == 0) {
-                    /* Allow root or standard macOS interactive user accounts (UID >= 500) */
-                    permit = (euid == 0 || euid >= 500);
+                    permit = is_permitted_client_uid(euid);
                 }
                 if (!permit) {
                     close(cfd);

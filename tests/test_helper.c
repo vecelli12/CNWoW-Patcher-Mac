@@ -397,6 +397,18 @@ static void test_offset_cache(const char *tmpdir) {
         /* Dynamic entry with existing non-zero cvar_ptr_rva also preserves it on 2-column reload */
         assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
         assert(!add_offset_locked("", 0x1000, 0x1008, NULL));
+
+        /* Corrupted / zero-RVA / garbage lines in offsets.tsv MUST be safely ignored without hurting valid entries */
+        lf = fopen(cfile, "w");
+        assert(lf);
+        fprintf(lf, "NOT_A_VALID_LINE\nZERO-UUID\t0x0\t0x100\n\t\nCORRUPT-HEX\tzzzz\nGOOD-EXTRA\t0xABCD\t0xABC0\n");
+        fclose(lf);
+        load_offsets_from_file_locked(cfile);
+        assert(!lookup_offset_locked("NOT_A_VALID_LINE", &rva, &cptr));
+        assert(!lookup_offset_locked("ZERO-UUID", &rva, &cptr));
+        assert(!lookup_offset_locked("CORRUPT-HEX", &rva, &cptr));
+        assert(lookup_offset_locked("GOOD-EXTRA", &rva, &cptr) && rva == 0xABCD && cptr == 0xABC0);
+        assert(lookup_offset_locked("BUILTIN-FOREVER", &rva, &cptr) && rva == 0x1000 && cptr == 0x1008);
     }
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
@@ -775,6 +787,38 @@ static void test_retail_state_machine(void) {
     printf("  [OK] retail cold-start / warm-start / near-t2 burst / single-copy / write-fail / give-up state machine\n");
 }
 
+static void test_client_uid_policy(void) {
+    static const struct {
+        uid_t uid;
+        bool expected;
+        const char *label;
+    } cases[] = {
+        { (uid_t)0,           true,  "root" },
+        { (uid_t)1,           false, "daemon(1)" },
+        { (uid_t)70,          false, "_www(70)" },
+        { (uid_t)499,         false, "system_max(499)" },
+        { (uid_t)500,         true,  "interactive_min(500)" },
+        { (uid_t)501,         true,  "primary_user(501)" },
+        { (uid_t)1000,        true,  "standard_user(1000)" },
+        { (uid_t)65533,       true,  "user_65533" },
+        { (uid_t)65534,       false, "reserved_nobody_65534" },
+        { (uid_t)65536,       true,  "high_uid_65536" },
+        { (uid_t)1000001,     true,  "enterprise_ad_uid(1000001)" },
+        { (uid_t)2147483647u, true,  "enterprise_high_uid" },
+        { (uid_t)-2,          false, "macos_nobody(-2/4294967294)" },
+        { (uid_t)-1,          false, "invalid_sentinel(-1)" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool got = is_permitted_client_uid(cases[i].uid);
+        if (got != cases[i].expected) {
+            fprintf(stderr, "FAIL UID policy [%s] uid=%u: exp=%d got=%d\n",
+                    cases[i].label, (unsigned)cases[i].uid, cases[i].expected, got);
+            exit(1);
+        }
+    }
+    printf("  [OK] client UID policy table (14 cases: root, system, normal, nobody 65534/-2, invalid -1, high AD UIDs)\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -801,6 +845,7 @@ int main(int argc, char **argv) {
     test_state_matrix();
     test_retail_state_machine();
     test_socket_framing_and_outbuf();
+    test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_instance_lock(argv[1], argv[2]);
     printf("=== HELPER TESTS: ALL PASSED ===\n");
