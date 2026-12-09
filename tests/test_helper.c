@@ -1517,6 +1517,9 @@ static struct {
     pthread_cond_t cv;
     int cal_arrived;
     int write_calls;
+    bool hold_first_write;
+    bool first_write_entered;
+    bool release_first_write;
     bool fail_write;
     int pin_calls;
     char fix_a[512];
@@ -1604,19 +1607,23 @@ static bool conc_cache_write(
     size_t len,
     uid_t required_uid
 ) {
-    /* Prove g_lock is NOT held during disk I/O (IPC remains completely unblocked!) */
-    int trc = pthread_mutex_trylock(&g_lock);
-    assert(trc == 0);
-    pthread_mutex_unlock(&g_lock);
-
     pthread_mutex_lock(&g_conc_cache.mu);
     int call_no = ++g_conc_cache.write_calls;
     bool should_fail = g_conc_cache.fail_write;
+    bool hold_now = (call_no == 1 && g_conc_cache.hold_first_write);
+    if (hold_now) {
+        g_conc_cache.first_write_entered = true;
+        pthread_cond_broadcast(&g_conc_cache.cv);
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 5;
+        while (!g_conc_cache.release_first_write) {
+            if (pthread_cond_timedwait(&g_conc_cache.cv, &g_conc_cache.mu, &dl) != 0) break;
+        }
+    }
     pthread_mutex_unlock(&g_conc_cache.mu);
 
     if (should_fail) return false;
-    /* Slow down the 1st publisher to guarantee the 2nd thread collides on cache serialization */
-    if (call_no == 1) usleep(35000);
     return atomic_write_file_in_dir(dir, path, content, len, required_uid);
 }
 
@@ -1672,24 +1679,102 @@ static void test_concurrent_calibration_and_recovery_flush(const char *tmpdir) {
     };
 
     /* 1. R7 P2 #1: Two concurrent production worker threads calibrating A and B simultaneously ->
-     *    neither thread can overwrite the other's record AND g_lock is never held during disk publish! */
+     *    hold 1st snapshot inside disk write, prove production IPC PING immediately replies STATE,
+     *    then release and verify fresh disk reload retains BOTH A and B! */
     bool save_ok = false;
     assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
 
+    int sv[2] = { -1, -1 };
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+
     pthread_mutex_lock(&g_lock);
+    g_client_count = 1;
+    memset(&g_clients[0], 0, sizeof(g_clients[0]));
+    g_clients[0].fd = sv[0];
+    g_clients[0].dead = false;
     g_proc_count = 2;
     memset(g_procs, 0, sizeof(g_procs[0]) * 2);
     g_procs[0].pid = 7001; g_procs[0].start_time_us = 111111ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL; g_procs[0].pin_started = true;
     g_procs[1].pid = 7002; g_procs[1].start_time_us = 222222ULL; g_procs[1].flavor = CNWOW_FLAVOR_RETAIL; g_procs[1].pin_started = true;
     pthread_mutex_unlock(&g_lock);
 
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.hold_first_write = true;
+    g_conc_cache.first_write_entered = false;
+    g_conc_cache.release_first_write = false;
+    pthread_mutex_unlock(&g_conc_cache.mu);
+
     conc_worker_arg_t wa = { 7001, 111111ULL, g_conc_cache.fix_a, &ops };
     conc_worker_arg_t wb = { 7002, 222222ULL, g_conc_cache.fix_b, &ops };
     pthread_t t1, t2;
     assert(pthread_create(&t1, NULL, conc_worker_thread, &wa) == 0);
     assert(pthread_create(&t2, NULL, conc_worker_thread, &wb) == 0);
+
+    /* Wait until 1st publisher pauses inside conc_cache_write */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 5;
+        while (!g_conc_cache.first_write_entered) {
+            if (pthread_cond_timedwait(&g_conc_cache.cv, &g_conc_cache.mu, &dl) != 0) break;
+        }
+        assert(g_conc_cache.first_write_entered);
+    }
+    pthread_mutex_unlock(&g_conc_cache.mu);
+
+    /* Drain any pre-existing LOG/STATE frames, then invoke production IPC PING while disk write is paused! */
+    {
+        char drain[2048];
+        while (recv(sv[1], drain, sizeof(drain), 0) > 0) {}
+
+        handle_client_cmd(sv[0], "PING");
+
+        char ipc_buf[4096];
+        size_t ipc_len = 0;
+        bool saw_state = false;
+        uint64_t t_end = helper_monotonic_ms() + 2000ULL;
+        while (!saw_state && helper_monotonic_ms() < t_end && ipc_len + 1 < sizeof(ipc_buf)) {
+            ssize_t r = recv(sv[1], ipc_buf + ipc_len, sizeof(ipc_buf) - 1 - ipc_len, 0);
+            if (r > 0) {
+                ipc_len += (size_t)r;
+                ipc_buf[ipc_len] = '\0';
+                const char *p = ipc_buf;
+                while (p && *p) {
+                    if (strncmp(p, "STATE\t", 6) == 0 && strchr(p, '\n') != NULL) {
+                        assert(strstr(p, "uncensor=calibrating") != NULL);
+                        saw_state = true;
+                        break;
+                    }
+                    const char *nl = strchr(p, '\n');
+                    p = nl ? (nl + 1) : NULL;
+                }
+            } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                usleep(1000);
+            } else {
+                break;
+            }
+        }
+        assert(saw_state);
+    }
+
+    /* Release paused 1st disk write so both serialized publishes complete */
+    pthread_mutex_lock(&g_conc_cache.mu);
+    g_conc_cache.release_first_write = true;
+    g_conc_cache.hold_first_write = false;
+    pthread_cond_broadcast(&g_conc_cache.cv);
+    pthread_mutex_unlock(&g_conc_cache.mu);
+
     pthread_join(t1, NULL);
     pthread_join(t2, NULL);
+
+    pthread_mutex_lock(&g_lock);
+    g_client_count = 0;
+    pthread_mutex_unlock(&g_lock);
+    close(sv[0]);
+    close(sv[1]);
 
     /* Fresh reload from disk MUST recover BOTH A and B! */
     assert(load_offsets_at_ex(g_conc_cache.cdir, g_conc_cache.cfile, g_conc_cache.uid, NULL, &save_ok) == CACHE_LOAD_OK);
