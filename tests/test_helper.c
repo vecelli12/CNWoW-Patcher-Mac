@@ -1620,6 +1620,7 @@ static bool conc_cache_write(
         while (!g_conc_cache.release_first_write) {
             if (pthread_cond_timedwait(&g_conc_cache.cv, &g_conc_cache.mu, &dl) != 0) break;
         }
+        assert(g_conc_cache.release_first_write);
     }
     pthread_mutex_unlock(&g_conc_cache.mu);
 
