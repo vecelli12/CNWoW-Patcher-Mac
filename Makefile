@@ -1,5 +1,7 @@
 .PHONY: all app probe test zip clean
 
+CORE_SRCS := core/proc_macho.c core/arm64_calibrate.c core/uncensor_pin.c core/retail_locale.c
+
 all: app
 
 app:
@@ -8,7 +10,7 @@ app:
 
 probe:
 	mkdir -p build
-	clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror core/mach_patcher.c cli/cnwow_probe.c -o build/cnwow-probe
+	clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror $(CORE_SRCS) cli/cnwow_probe.c -o build/cnwow-probe
 	codesign --force --sign - build/cnwow-probe
 
 test:

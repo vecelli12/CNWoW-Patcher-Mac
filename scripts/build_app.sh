@@ -8,11 +8,18 @@ APP_VER="${APP_VER:-2.3.2}"
 APP_BUILD="${APP_BUILD:-2302}"
 MIN_MACOS="14.0"
 
+CORE_SRCS=(
+    "$ROOT/core/proc_macho.c"
+    "$ROOT/core/arm64_calibrate.c"
+    "$ROOT/core/uncensor_pin.c"
+    "$ROOT/core/retail_locale.c"
+)
+
 mkdir -p "$BUILD"
 
 echo "[1/5] Compiling cnwow-probe & cnwow-helper (arm64 C, min macOS ${MIN_MACOS})..."
 clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror \
-    "$ROOT/core/mach_patcher.c" "$ROOT/cli/cnwow_probe.c" \
+    "${CORE_SRCS[@]}" "$ROOT/cli/cnwow_probe.c" \
     -o "$BUILD/cnwow-probe"
 
 # Embed minimal Info.plist in cnwow-helper so macOS tccd/launchd can construct helperInfoDict cleanly
@@ -35,7 +42,7 @@ EOF
 
 clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror -pthread \
     -sectcreate __TEXT __info_plist "$BUILD/helper-Info.plist" \
-    "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/helper/cnwow_helper.c" \
+    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/helper/cnwow_helper.c" \
     -o "$BUILD/cnwow-helper"
 
 # Sign cnwow-helper once with stable identifier and embed its SHA-256 digest into the GUI binary

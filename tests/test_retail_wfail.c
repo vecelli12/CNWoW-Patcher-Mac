@@ -1,4 +1,5 @@
-#include "../core/mach_patcher.c"
+#include "../core/retail_locale.c"
+#include <stdio.h>
 #include <assert.h>
 
 int main(void) {

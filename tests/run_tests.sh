@@ -5,15 +5,22 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/cnwow-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+CORE_SRCS=(
+    "$ROOT/core/proc_macho.c"
+    "$ROOT/core/arm64_calibrate.c"
+    "$ROOT/core/uncensor_pin.c"
+    "$ROOT/core/retail_locale.c"
+)
+
 echo "=== [1/5] Core C tests (Release + ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
-    "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_core.c" \
+    "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core"
 "$TMP/test_core"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror \
-    "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_core.c" \
+    "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core_asan"
 "$TMP/test_core_asan"
 
@@ -21,20 +28,20 @@ echo ""
 echo "=== [2/5] Retail write_failed & probe pin_tracker unit tests (ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function \
-    "$ROOT/tests/test_retail_wfail.c" \
+    "$ROOT/core/proc_macho.c" "$ROOT/tests/test_retail_wfail.c" \
     -o "$TMP/test_retail_wfail"
 "$TMP/test_retail_wfail"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function \
-    "$ROOT/core/mach_patcher.c" "$ROOT/tests/test_probe.c" \
+    "${CORE_SRCS[@]}" "$ROOT/tests/test_probe.c" \
     -o "$TMP/test_probe"
 "$TMP/test_probe"
 
 echo ""
 echo "=== [3/5] Helper & instance_lock tests (Release + ASan/UBSan + TSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_rel"
 cp "$TMP/test_helper_rel" "$TMP/cnwow-helper"
 chmod +x "$TMP/cnwow-helper"
@@ -42,13 +49,13 @@ chmod +x "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_asan"
 "$TMP/test_helper_asan" "$TMP" "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "$ROOT/core/mach_patcher.c" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_tsan"
 "$TMP/test_helper_tsan" "$TMP" "$TMP/cnwow-helper"
 
