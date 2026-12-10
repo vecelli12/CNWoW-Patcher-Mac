@@ -1565,39 +1565,22 @@ static uint32_t arm64_written_gpr_mask(uint32_t insn) {
     return 0x7fffffffu; /* fail-closed on UDF / SVE / SME / reserved */
 }
 
-static bool decode_got_canary_load(
-    const uint32_t *insns,
-    int idx,
-    uint64_t callee_rva,
-    int *out_reg,
-    uint64_t *out_page,
-    uint32_t *out_got_off
-) {
-    int rd = -1;
-    uint64_t page = 0;
-    if (!decode_adrp(insns[idx], callee_rva + (uint64_t)idx * 4ULL, &rd, &page) || rd >= 31) {
-        return false;
-    }
-    uint32_t ldr_got = insns[idx + 1];
-    if ((ldr_got & 0xffc00000u) != 0xf9400000u ||
-        (int)(ldr_got & 0x1fu) != rd ||
-        (int)((ldr_got >> 5) & 0x1fu) != rd) {
-        return false;
-    }
-    uint32_t got_off = ((ldr_got >> 10) & 0xfffu) * 8u;
+typedef enum {
+    CANARY_REG_NONE      = 0,
+    CANARY_REG_PAGE      = 1, /* ADRP page */
+    CANARY_REG_GOT_PTR   = 2, /* LDR [page, #got_off] */
+    CANARY_REG_GUARD_VAL = 3, /* LDR [got_ptr, #0] == *GOT[page + got_off] */
+    CANARY_REG_SLOT_VAL  = 4, /* LDR/LDUR [SP/X29, #slot_off] */
+} canary_reg_kind_t;
 
-    uint32_t ldr_val = insns[idx + 2];
-    if ((ldr_val & 0xffc00000u) != 0xf9400000u ||
-        (int)(ldr_val & 0x1fu) != rd ||
-        (int)((ldr_val >> 5) & 0x1fu) != rd ||
-        ((ldr_val >> 10) & 0xfffu) != 0u) {
-        return false;
-    }
-    *out_reg = rd;
-    *out_page = page;
-    *out_got_off = got_off;
-    return true;
-}
+typedef struct {
+    canary_reg_kind_t kind;
+    uint64_t page;
+    uint32_t got_off;
+    int      slot_base;
+    int32_t  slot_off;
+    int      slot_load_idx;
+} canary_reg_state_t;
 
 static bool decode_stack_canary_slot(
     uint32_t insn,
@@ -1610,9 +1593,9 @@ static bool decode_stack_canary_slot(
     if ((insn & 0xffc00000u) == uimm_op) {
         int rt = (int)(insn & 0x1fu);
         int rn = (int)((insn >> 5) & 0x1fu);
-        if (rt < 31 && rn == 31) {
+        if (rt < 31 && (rn == 31 || rn == 29)) {
             *out_reg = rt;
-            *out_base = 31;
+            *out_base = rn;
             *out_off = (int32_t)(((insn >> 10) & 0xfffu) * 8u);
             return true;
         }
@@ -1631,6 +1614,109 @@ static bool decode_stack_canary_slot(
         }
     }
     return false;
+}
+
+static bool arm64_modifies_stack_base(uint32_t insn, int base_reg) {
+    uint32_t wmask = arm64_written_gpr_mask(insn);
+    if (wmask == 0x7fffffffu) return true; /* fail-closed on unmodeled instructions */
+    if (base_reg == 29) {
+        return (wmask & (1u << 29)) != 0;
+    }
+    if (base_reg != 31) return true;
+
+    /* SP (reg 31) modifications: non-flag-setting ADD/SUB/logical (imm) or ADD/SUB (extended reg) to SP,
+     * pre/post-indexed LDP/STP/LDR/STR, PAC LDRAA/LDRAB writeback, and post-indexed SIMD LD/ST with Rn == SP. */
+    if ((insn & 0x1f000000u) == 0x11000000u && (insn & 0x20000000u) == 0u && (insn & 0x1fu) == 31u) {
+        return true; /* ADD/SUB (immediate) -> SP (includes MOV SP, Xn) */
+    }
+    if ((insn & 0x1f800000u) == 0x12000000u && (insn & 0x60000000u) != 0x60000000u && (insn & 0x1fu) == 31u) {
+        return true; /* AND/ORR/EOR (immediate) -> SP (e.g. AND SP, Xn, #-16) */
+    }
+    if ((insn & 0x1fe00000u) == 0x0b200000u && (insn & 0x20000000u) == 0u && (insn & 0x1fu) == 31u) {
+        return true; /* ADD/SUB (extended register) -> SP */
+    }
+    if ((insn & 0x3a000000u) == 0x28000000u) {
+        uint32_t addr_mode = (insn >> 23) & 3u;
+        if ((addr_mode == 1u || addr_mode == 3u) && ((insn >> 5) & 0x1fu) == 31u) return true;
+    }
+    if ((insn & 0x3a000000u) == 0x38000000u && (insn & (1u << 24)) == 0u) {
+        if ((insn & (1u << 21)) == 0u) {
+            uint32_t idx_mode = (insn >> 10) & 3u;
+            if ((idx_mode == 1u || idx_mode == 3u) && ((insn >> 5) & 0x1fu) == 31u) return true;
+        } else if ((insn & (1u << 26)) == 0u && (((insn >> 10) & 1u) != 0u) &&
+                   (insn & (1u << 11)) != 0u && ((insn >> 5) & 0x1fu) == 31u) {
+            return true; /* PAC LDRAA/LDRAB writeback with Rn == SP */
+        }
+    }
+    if ((insn & 0xbe000000u) == 0x0c000000u && (insn & (1u << 23)) != 0u && ((insn >> 5) & 0x1fu) == 31u) {
+        return true; /* Post-indexed SIMD LD1..LD4 / ST1..ST4 with Rn == SP */
+    }
+    return false;
+}
+
+static void step_canary_reg_state(
+    uint32_t insn,
+    uint64_t pc_rva,
+    int insn_idx,
+    canary_reg_state_t regs[31],
+    bool track_slot_load
+) {
+    int rd = -1, src = -1;
+    uint64_t page = 0;
+    if (decode_adrp(insn, pc_rva, &rd, &page)) {
+        if (rd < 31) {
+            memset(&regs[rd], 0, sizeof(regs[rd]));
+            regs[rd].kind = CANARY_REG_PAGE;
+            regs[rd].page = page;
+        }
+        return;
+    }
+    if (decode_arm64_mov64(insn, &rd, &src)) {
+        regs[rd] = regs[src];
+        return;
+    }
+    if ((insn & 0xffc00000u) == 0xf9400000u) {
+        int rt = (int)(insn & 0x1fu);
+        int rn = (int)((insn >> 5) & 0x1fu);
+        uint32_t uimm = (insn >> 10) & 0xfffu;
+        if (rt >= 31) return;
+        canary_reg_state_t next;
+        memset(&next, 0, sizeof(next));
+        if (rn < 31 && regs[rn].kind == CANARY_REG_PAGE) {
+            next.kind = CANARY_REG_GOT_PTR;
+            next.page = regs[rn].page;
+            next.got_off = uimm * 8u;
+        } else if (rn < 31 && regs[rn].kind == CANARY_REG_GOT_PTR && uimm == 0u) {
+            next.kind = CANARY_REG_GUARD_VAL;
+            next.page = regs[rn].page;
+            next.got_off = regs[rn].got_off;
+        } else if (track_slot_load && (rn == 31 || rn == 29)) {
+            next.kind = CANARY_REG_SLOT_VAL;
+            next.slot_base = rn;
+            next.slot_off = (int32_t)(uimm * 8u);
+            next.slot_load_idx = insn_idx;
+        }
+        regs[rt] = next;
+        return;
+    }
+    if (track_slot_load) {
+        int rt = -1, base = -1;
+        int32_t off = 0;
+        if (decode_stack_canary_slot(insn, true, &rt, &base, &off)) {
+            memset(&regs[rt], 0, sizeof(regs[rt]));
+            regs[rt].kind = CANARY_REG_SLOT_VAL;
+            regs[rt].slot_base = base;
+            regs[rt].slot_off = off;
+            regs[rt].slot_load_idx = insn_idx;
+            return;
+        }
+    }
+    uint32_t wmask = arm64_written_gpr_mask(insn);
+    for (int r = 0; r < 31; r++) {
+        if ((wmask & (1u << r)) != 0) {
+            regs[r].kind = CANARY_REG_NONE;
+        }
+    }
 }
 
 static bool is_arm64_trap(uint32_t insn) {
@@ -1665,10 +1751,14 @@ bool cnwow_insn_block_is_noreturn_trap(const uint32_t *insns, int n) {
 }
 
 /*
- * Verify Apple Clang's standard arm64 stack-protector epilogue check:
- *  - Prologue (linear before first branch/call) loaded *GOT[guard] and stored to [SP+#off] (or [X29+#off])
- *  - Epilogue immediately before bne_idx reloads the exact same slot & exact same GOT[guard], compares
- *    them with CMP (SUBS XZR, Xn, Xm), and branches via B.NE to ret_idx + 1
+ * Verify Apple Clang's standard arm64 stack-protector epilogue check (resilient to Clang instruction
+ * scheduling interleaving unrelated non-clobbering instructions within the same linear basic block):
+ *  - Single-entry linear epilogue block before CMP+B.NE loads the stack canary slot [SP/X29+#off] and
+ *    *GOT[guard] without intervening clobbers or incoming branches, compares them with CMP, and branches
+ *    via B.NE to ret_idx + 1.
+ *  - Linear prologue (before first branch/call/incoming target) loads the exact same *GOT[guard] and
+ *    stores it to the exact same [SP/X29+#off], with neither the prologue slot overwritten nor the stack
+ *    base register (SP/X29) modified between the prologue store and the epilogue check.
  *  - insns[ret_idx + 1] is EITHER a hardware trap (BRK / UDF) OR a direct BL whose target block
  *    (`cold_target_insns`) is independently proven noreturn via cnwow_insn_block_is_noreturn_trap().
  */
@@ -1685,60 +1775,110 @@ static bool is_stack_canary_epilogue_guard(
     if (bne_idx < 5 || ret_idx + 1 >= n) return false;
 
     /* insns[bne_idx - 1]: 64-bit CMP Xn, Xm (SUBS XZR, Xn, Xm, LSL #0) */
-    uint32_t cmp = insns[bne_idx - 1];
+    int cmp_idx = bne_idx - 1;
+    uint32_t cmp = insns[cmp_idx];
     if ((cmp & 0xffe0fc1fu) != 0xeb00001fu) return false;
     int cmp_rn = (int)((cmp >> 5) & 0x1fu);
     int cmp_rm = (int)((cmp >> 16) & 0x1fu);
     if (cmp_rn >= 31 || cmp_rm >= 31 || cmp_rn == cmp_rm) return false;
 
-    int epi_slot_reg = -1, epi_base = -1, epi_got_reg = -1;
+    /* Determine single-entry straight-line epilogue block [epi_start .. cmp_idx) (max 24 insns) */
+    int min_epi = (cmp_idx > 24) ? (cmp_idx - 24) : 0;
+    int epi_start = cmp_idx;
+    while (epi_start > min_epi) {
+        int prev = epi_start - 1;
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insns[prev], prev, &tgt, NULL) ||
+            is_arm64_call(insns[prev]) ||
+            is_arm64_indirect_br(insns[prev])) {
+            break;
+        }
+        epi_start = prev;
+    }
+    for (int j = 0; j < ret_idx; j++) {
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insns[j], j, &tgt, NULL)) {
+            if (tgt > (int64_t)epi_start && tgt <= (int64_t)cmp_idx) {
+                epi_start = (int)tgt;
+            }
+        }
+    }
+
+    canary_reg_state_t epi_regs[31];
+    memset(epi_regs, 0, sizeof(epi_regs));
+    for (int i = epi_start; i < cmp_idx; i++) {
+        step_canary_reg_state(insns[i], callee_rva + (uint64_t)i * 4ULL, i, epi_regs, true);
+    }
+
+    int epi_base = -1;
     int32_t epi_off = 0;
+    int epi_slot_load_idx = -1;
     uint64_t epi_page = 0;
     uint32_t epi_got_off = 0;
-    bool epi_ok = false;
-
-    /* Order 1: LDR slot; ADRP+LDR+LDR guard; CMP; B.NE */
-    if (decode_stack_canary_slot(insns[bne_idx - 5], true, &epi_slot_reg, &epi_base, &epi_off) &&
-        decode_got_canary_load(insns, bne_idx - 4, callee_rva, &epi_got_reg, &epi_page, &epi_got_off)) {
-        epi_ok = true;
-    } else if (decode_got_canary_load(insns, bne_idx - 5, callee_rva, &epi_got_reg, &epi_page, &epi_got_off) &&
-               decode_stack_canary_slot(insns[bne_idx - 2], true, &epi_slot_reg, &epi_base, &epi_off)) {
-        /* Order 2: ADRP+LDR+LDR guard; LDR slot; CMP; B.NE */
-        epi_ok = true;
-    }
-    if (!epi_ok) return false;
-    if (!((epi_slot_reg == cmp_rn && epi_got_reg == cmp_rm) ||
-          (epi_slot_reg == cmp_rm && epi_got_reg == cmp_rn))) {
+    if (epi_regs[cmp_rn].kind == CANARY_REG_SLOT_VAL &&
+        epi_regs[cmp_rm].kind == CANARY_REG_GUARD_VAL) {
+        epi_base          = epi_regs[cmp_rn].slot_base;
+        epi_off           = epi_regs[cmp_rn].slot_off;
+        epi_slot_load_idx = epi_regs[cmp_rn].slot_load_idx;
+        epi_page          = epi_regs[cmp_rm].page;
+        epi_got_off       = epi_regs[cmp_rm].got_off;
+    } else if (epi_regs[cmp_rm].kind == CANARY_REG_SLOT_VAL &&
+               epi_regs[cmp_rn].kind == CANARY_REG_GUARD_VAL) {
+        epi_base          = epi_regs[cmp_rm].slot_base;
+        epi_off           = epi_regs[cmp_rm].slot_off;
+        epi_slot_load_idx = epi_regs[cmp_rm].slot_load_idx;
+        epi_page          = epi_regs[cmp_rn].page;
+        epi_got_off       = epi_regs[cmp_rn].got_off;
+    } else {
         return false;
     }
 
-    /* Confirm matching canary save in the linear prologue before the first branch or call */
-    int linear_end = bne_idx - 5;
+    /* Confirm matching canary save in the single-entry linear prologue [0 .. linear_end)
+     * strictly before the epilogue slot reload (supports both multi-block and short straight-line leaf callees). */
+    int linear_end = epi_slot_load_idx;
+    if (linear_end <= 0) return false;
     for (int i = 0; i < linear_end; i++) {
         int64_t tgt = 0;
-        if (arm64_decode_branch_target(insns[i], i, &tgt, NULL) || is_arm64_call(insns[i])) {
+        if (arm64_decode_branch_target(insns[i], i, &tgt, NULL) ||
+            is_arm64_call(insns[i]) ||
+            is_arm64_indirect_br(insns[i])) {
             linear_end = i;
             break;
         }
     }
-    bool prologue_matched = false;
-    for (int p = 0; p + 3 < linear_end; p++) {
-        int pro_got_reg = -1, pro_slot_reg = -1, pro_base = -1;
-        uint64_t pro_page = 0;
-        uint32_t pro_got_off = 0;
-        int32_t pro_off = 0;
-        if (decode_got_canary_load(insns, p, callee_rva, &pro_got_reg, &pro_page, &pro_got_off) &&
-            decode_stack_canary_slot(insns[p + 3], false, &pro_slot_reg, &pro_base, &pro_off) &&
-            pro_got_reg == pro_slot_reg &&
-            pro_page == epi_page &&
-            pro_got_off == epi_got_off &&
-            pro_base == epi_base &&
-            pro_off == epi_off) {
-            prologue_matched = true;
-            break;
+    for (int j = 0; j < ret_idx; j++) {
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insns[j], j, &tgt, NULL)) {
+            if (tgt >= 0 && tgt < (int64_t)linear_end) {
+                linear_end = (int)tgt;
+            }
         }
     }
-    if (!prologue_matched) return false;
+
+    canary_reg_state_t pro_regs[31];
+    memset(pro_regs, 0, sizeof(pro_regs));
+    bool prologue_matched = false;
+    int pro_store_idx = -1;
+    for (int p = 0; p < linear_end; p++) {
+        int st_reg = -1, st_base = -1;
+        int32_t st_off = 0;
+        if (decode_stack_canary_slot(insns[p], false, &st_reg, &st_base, &st_off) &&
+            st_base == epi_base && st_off == epi_off) {
+            prologue_matched = (pro_regs[st_reg].kind == CANARY_REG_GUARD_VAL &&
+                                pro_regs[st_reg].page == epi_page &&
+                                pro_regs[st_reg].got_off == epi_got_off);
+            pro_store_idx = p;
+        }
+        step_canary_reg_state(insns[p], callee_rva + (uint64_t)p * 4ULL, p, pro_regs, false);
+    }
+    if (!prologue_matched || pro_store_idx < 0) return false;
+
+    /* Ensure the stack base register (SP or X29) is never modified between prologue store and CMP */
+    for (int i = pro_store_idx + 1; i < cmp_idx; i++) {
+        if (arm64_modifies_stack_base(insns[i], epi_base)) {
+            return false;
+        }
+    }
 
     /* Independently prove insns[ret_idx + 1] cannot return to a second epilogue */
     uint32_t cold = insns[ret_idx + 1];
@@ -1881,10 +2021,22 @@ bool cnwow_callee_returns_arg0_ex(
         if (!arm64_decode_branch_target(insns[i], i, &target, &is_bne)) continue;
         if (i <= save_idx || i >= mov_x0_idx) return false;
         if (target > (int64_t)save_idx && target <= (int64_t)mov_x0_idx) continue;
-        if (i == mov_x0_idx - 1 && is_bne && target == (int64_t)ret_idx + 1 &&
-            is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx,
-                                           cold_target_insns, cold_target_n, out_cold_target_rva)) {
-            continue;
+        if (is_bne && target == (int64_t)ret_idx + 1 && mov_x0_idx - i <= 8) {
+            bool straight_to_mov = true;
+            for (int k = i + 1; k < mov_x0_idx; k++) {
+                int64_t kt = 0;
+                if (arm64_decode_branch_target(insns[k], k, &kt, NULL) ||
+                    is_arm64_call(insns[k]) ||
+                    is_arm64_indirect_br(insns[k])) {
+                    straight_to_mov = false;
+                    break;
+                }
+            }
+            if (straight_to_mov &&
+                is_stack_canary_epilogue_guard(insns, n, callee_rva, i, ret_idx,
+                                               cold_target_insns, cold_target_n, out_cold_target_rva)) {
+                continue;
+            }
         }
         return false;
     }

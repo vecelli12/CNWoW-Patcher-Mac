@@ -107,8 +107,8 @@ awk '
 test -s "$PKG_SH"
 
 for CASE_SPEC in \
-    "audit/v2.3.1-candidate:CN-WoW-Patcher-Mac-audit-v2.3.1-candidate-arm64.zip" \
-    "v2.3.1:CN-WoW-Patcher-Mac-v2.3.1-arm64.zip"
+    "candidate/v2.3.2:CN-WoW-Patcher-Mac-candidate-v2.3.2-arm64.zip" \
+    "v2.3.2:CN-WoW-Patcher-Mac-v2.3.2-arm64.zip"
 do
     REF_IN="${CASE_SPEC%%:*}"
     EXP_ZIP="${CASE_SPEC#*:}"
@@ -129,7 +129,7 @@ if [ "$(grep -cF '${{ steps.pkg.outputs.zip_path }}' "$REL_YML")" -lt 2 ]; then
     echo "FAIL: release.yml upload/release steps do not reference steps.pkg.outputs.zip_path!" >&2
     exit 1
 fi
-echo "  [OK] release.yml packaging: audit/v2.3.1-candidate & v2.3.1 emit single-segment zip_path"
+echo "  [OK] release.yml packaging: candidate/v2.3.2 & v2.3.2 emit single-segment zip_path"
 
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"

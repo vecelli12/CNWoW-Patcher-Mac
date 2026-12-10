@@ -1536,9 +1536,84 @@ int main(int argc, char **argv) {
         memcpy(cal_bad_cold, k_retail_base, sizeof(cal_bad_cold));
         cal_bad_cold[n_ret_base - 1] = 0xaa0103e0u; /* MOV X0, X1 instead of trap */
 
+        /* v2.3.2: Schedule-resilient stack-canary prologue/epilogue verification (interleaved Clang -O2 instructions,
+         * register-forwarding MOV, SP and X29 STUR/LDUR slots, short branchless leaf callee, post-B.NE LDP restore)
+         * + adversarial rejections (mid-epilogue branch target, clobbered slot register, SP modified via SUB/AND/LD1/LDRAA,
+         * overwritten prologue canary slot, leaf entry-loop back to idx 0, BL between B.NE and MOV X0, X19). */
+        uint32_t cal_sched_sp[] = {
+            0xd10103ffu, 0xaa0003f3u, 0x90000088u, 0xaa0103f4u, 0xf941f50au, 0x91000455u,
+            0xf9400149u, 0xaa0303f6u, 0xf90017e9u, 0x94000010u, 0xf94017e8u, 0x9000008au,
+            0x91000aabu, 0xf941f54au, 0xaa0803ecu, 0xf9400149u, 0xeb0c013fu, 0x54000081u,
+            0xaa1303e0u, 0x910103ffu, 0xd65f03c0u, 0xd4200020u
+        };
+        uint32_t cal_sched_fp[] = {
+            0xd10103ffu, 0x9100c3fdu, 0xaa0003f3u, 0x90000088u, 0xaa0103f4u, 0xf941f508u,
+            0xf9400108u, 0xaa0203f5u, 0xf81e83a8u, 0x94000010u, 0x90000089u, 0xf85e83a8u,
+            0xf941f529u, 0xaa0303f6u, 0xf9400129u, 0xeb09011fu, 0x54000081u, 0xaa1303e0u,
+            0x910103ffu, 0xd65f03c0u, 0xd4200020u
+        };
+        uint32_t cal_sched_leaf[] = {
+            0xd100c3ffu, 0x90000008u, 0xf941f508u, 0xf9400108u, 0xf90017e8u,
+            0xb9001001u, 0xf94017e9u, 0x9000000au, 0xf941f54au, 0xf940014au,
+            0xeb09015fu, 0x54000061u, 0x9100c3ffu, 0xd65f03c0u, 0xd4200020u
+        };
+        uint32_t cal_sched_post_bne_ldp[] = {
+            0xd10103ffu, 0xaa0003f3u, 0x90000088u, 0xaa0103f4u, 0xf941f50au, 0x91000455u,
+            0xf9400149u, 0xaa0303f6u, 0xf90017e9u, 0x94000010u, 0xf94017e8u, 0x9000008au,
+            0x91000aabu, 0xf941f54au, 0xaa0803ecu, 0xf9400149u, 0xeb0c013fu, 0x540000a1u,
+            0xa9417bfdu, /* LDP X29, X30, [SP, #0x10] scheduled between B.NE and MOV X0, X19 */
+            0xaa1303e0u, 0x910103ffu, 0xd65f03c0u, 0xd4200020u
+        };
+        int n_sched_sp = (int)(sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0]));
+        int n_sched_fp = (int)(sizeof(cal_sched_fp) / sizeof(cal_sched_fp[0]));
+        int n_sched_leaf = (int)(sizeof(cal_sched_leaf) / sizeof(cal_sched_leaf[0]));
+        int n_sched_ldp = (int)(sizeof(cal_sched_post_bne_ldp) / sizeof(cal_sched_post_bne_ldp[0]));
+
+        uint32_t cal_sched_mid_br[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_mid_br, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_mid_br[9] = 0xb4000041u; /* CBZ X1 -> idx 11 (skips LDR X8, [SP, #0x28] at idx 10!) */
+
+        uint32_t cal_sched_clob_slot[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_clob_slot, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_clob_slot[14] = 0xaa0103ecu; /* MOV X12, X1 instead of MOV X12, X8 */
+
+        uint32_t cal_sched_mod_sp[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_mod_sp, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_mod_sp[9] = 0xd10043ffu; /* SUB SP, SP, #0x10 between store and check! */
+
+        uint32_t cal_sched_and_sp[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_and_sp, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_and_sp[9] = 0x927ced1fu; /* AND SP, X8, #-16 between store and check! */
+
+        uint32_t cal_sched_ld1_sp[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_ld1_sp, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_ld1_sp[9] = 0x4cdf73e0u; /* LD1 {V0.16B}, [SP], #16 post-index SP update! */
+
+        uint32_t cal_sched_ldraa_sp[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_ldraa_sp, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_ldraa_sp[9] = 0xf8201fe8u; /* LDRAA X8, [SP, #8]! PAC writeback SP update! */
+
+        uint32_t cal_sched_overwrite[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+        memcpy(cal_sched_overwrite, cal_sched_sp, sizeof(cal_sched_sp));
+        cal_sched_overwrite[7] = 0xf90017e9u; /* STR X9, [SP, #0x28] (canary) */
+        cal_sched_overwrite[8] = 0xf90017e1u; /* STR X1, [SP, #0x28] (overwrites canary with non-canary!) */
+
+        uint32_t cal_sched_leaf_loop0[sizeof(cal_sched_leaf) / sizeof(cal_sched_leaf[0])];
+        memcpy(cal_sched_leaf_loop0, cal_sched_leaf, sizeof(cal_sched_leaf));
+        cal_sched_leaf_loop0[5] = 0xb4ffff61u; /* CBZ X1 -> idx 0 (re-enters SUB SP prologue!) */
+
+        uint32_t cal_sched_post_bne_bl[sizeof(cal_sched_post_bne_ldp) / sizeof(cal_sched_post_bne_ldp[0])];
+        memcpy(cal_sched_post_bne_bl, cal_sched_post_bne_ldp, sizeof(cal_sched_post_bne_ldp));
+        cal_sched_post_bne_bl[18] = 0x94000010u; /* BL between B.NE and MOV X0, X19! */
+
         bool r6j_pos = cnwow_callee_returns_arg0(cal_leaf_ok, 2, 0x2000ULL) &&
                        cnwow_callee_returns_arg0(cal_cas_ro_ok, 4, 0x2000ULL) &&
                        cnwow_callee_returns_arg0(cal_direct_brk, n_ret_base, 0xB6874ULL) &&
+                       cnwow_callee_returns_arg0(cal_sched_sp, n_sched_sp, 0x10000ULL) &&
+                       cnwow_callee_returns_arg0(cal_sched_fp, n_sched_fp, 0x10000ULL) &&
+                       cnwow_callee_returns_arg0(cal_sched_leaf, n_sched_leaf, 0x10000ULL) &&
+                       cnwow_callee_returns_arg0(cal_sched_post_bne_ldp, n_sched_ldp, 0x10000ULL) &&
+                       cnwow_ctor_find_default_field_with_callee(k_retail_ctor, n_ret_ctor, cal_sched_sp, n_sched_sp, 0x10000ULL) == 0xC8 &&
                        cnwow_insn_block_is_noreturn_trap(k_wow_noreturn_trap, n_trap);
         bool r6j_neg =
             r6h_ret_no_cold || r6h_for_no_cold ||
@@ -1554,6 +1629,15 @@ int main(int argc, char **argv) {
             cnwow_callee_returns_arg0(cal_clob_post, 4, 0x2000ULL) ||
             cnwow_callee_returns_arg0(cal_unknown_op, 4, 0x2000ULL) ||
             cnwow_callee_returns_arg0(cal_bad_cold, n_ret_base, 0xB6874ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_mid_br, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_clob_slot, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_mod_sp, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_and_sp, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_ld1_sp, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_ldraa_sp, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_overwrite, n_sched_sp, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_leaf_loop0, n_sched_leaf, 0x10000ULL) ||
+            cnwow_callee_returns_arg0(cal_sched_post_bne_bl, n_sched_ldp, 0x10000ULL) ||
             cnwow_callee_returns_arg0_ex(cal_base_with_ret2, n_ret_base + 1, 0xB6874ULL, cal_cold_ret_helper, 2, NULL) ||
             cnwow_insn_block_is_noreturn_trap(cal_cold_ret_helper, 2) ||
             cnwow_insn_block_is_noreturn_trap(cal_cold_branch_trap, 3) ||

@@ -421,6 +421,7 @@ static void test_offset_cache(const char *tmpdir) {
     assert(add_offset_locked("BUILTIN-FOREVER",       0x1000, 0x1008, &ev) && !ev);
     assert(add_offset_locked("BUILTIN-FOREVER-71346", 0x1800, 0x1808, &ev) && !ev);
     assert(add_offset_locked("BUILTIN-RETAIL",        0x2000, 0x2008, &ev) && !ev);
+    assert(add_offset_locked("BUILTIN-RETAIL-71401",  0x2800, 0x2808, &ev) && !ev);
     for (int i = 0; i < MAX_OFFSETS - BUILTIN_OFFSETS; i++) {
         char u[40];
         snprintf(u, sizeof(u), "DYN-%04d", i);
@@ -430,6 +431,7 @@ static void test_offset_cache(const char *tmpdir) {
     assert(strcmp(g_offsets[0].uuid, "BUILTIN-FOREVER") == 0);
     assert(strcmp(g_offsets[1].uuid, "BUILTIN-FOREVER-71346") == 0);
     assert(strcmp(g_offsets[2].uuid, "BUILTIN-RETAIL") == 0);
+    assert(strcmp(g_offsets[3].uuid, "BUILTIN-RETAIL-71401") == 0);
     uint64_t rva = 0, cptr = 0;
     assert(!lookup_offset_locked("DYN-0000", &rva, &cptr));
     assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
@@ -449,6 +451,7 @@ static void test_offset_cache(const char *tmpdir) {
         fprintf(lf, "E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70\t0xDEAD\n");
         fprintf(lf, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50\t0xCAFE\t0x0\n");
         fprintf(lf, "511EEEFB-B0FE-3CCD-95F3-20F34610C75D\t0xBEEF\t0x0\n");
+        fprintf(lf, "6EB15B05-7B92-3E76-8213-395F6D31C1EC\t0xF00D\t0x0\n");
         fprintf(lf, "DYN-LEGACY-2COL\t0x4444\n");
         fprintf(lf, "DYN-ZERO-CPTR\t0x5555\t0x0\n");
         fprintf(lf, "DYN-GOOD-3COL\t0xABCD\t0xABC0\n");
@@ -473,6 +476,7 @@ static void test_offset_cache(const char *tmpdir) {
         assert(lookup_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", &rva, &cptr) && rva == 0x6326BD8ULL && cptr == 0x6326B20ULL);
         assert(lookup_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", &rva, &cptr) && rva == 0x632EBD8ULL && cptr == 0x632EB20ULL);
         assert(lookup_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", &rva, &cptr) && rva == 0x63656B8ULL && cptr == 0x6365600ULL);
+        assert(lookup_offset_locked("6EB15B05-7B92-3E76-8213-395F6D31C1EC", &rva, &cptr) && rva == 0x63716B8ULL && cptr == 0x6371600ULL);
         /* Valid legacy 2-column, 0x0 default 3rd column, and 3-column rows all loaded */
         assert(lookup_offset_locked("DYN-LEGACY-2COL", &rva, &cptr) && rva == 0x4444ULL && cptr == 0ULL);
         assert(lookup_offset_locked("DYN-ZERO-CPTR", &rva, &cptr) && rva == 0x5555ULL && cptr == 0ULL);

@@ -13,16 +13,23 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.3.1 READY parses cleanly
+    // 1. Slim v2.3.2 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.3.1\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.3.2\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.3.1" && !st.isDaemonOutdated, "current v2.3.1 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.3.2" && !st.isDaemonOutdated, "current v2.3.2 metadata")
 
-    // 2. Connecting to an older v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    // 2. Connecting to an older v2.3.1, v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev231 = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.3.1\tenabled=1",
+        into: &stPrev231
+    )
+    check(stPrev231.phase == .ready && stPrev231.helperVersion == "2.3.1" && stPrev231.isDaemonOutdated, "old v2.3.1 daemon detected as outdated")
+
     var stPrev230 = HelperState()
     _ = HelperClient.parseProtocolLine(
         "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.3.0\tenabled=1",
@@ -2754,7 +2761,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.3.1\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.3.2\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -2768,7 +2775,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.3.1" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.3.2" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -2787,7 +2794,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.3.1")
+    check(sawReady, "fragmented READY parsed with ver=2.3.2")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
@@ -2822,7 +2829,7 @@ func testHelperClientSecurityAndEofFraming() {
         serverQueue.async {
             let cfd = accept(srv, nil, nil)
             if cfd >= 0 {
-                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.3.1\tenabled=1\nLOG\tSTALE_LOG\n"
+                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.3.2\tenabled=1\nLOG\tSTALE_LOG\n"
                 _ = msg.withCString { Darwin.send(cfd, $0, strlen($0), 0) }
                 usleep(30_000)
                 sentSem.signal()
@@ -2856,10 +2863,10 @@ func testHelperClientSecurityAndEofFraming() {
                 usleep(30_000)
                 oldClosed.signal()
             }
-            // Session 2: stay open with fresh READY (ver=2.3.1)
+            // Session 2: stay open with fresh READY (ver=2.3.2)
             let cfd2 = accept(srv, nil, nil)
             if cfd2 >= 0 {
-                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.3.1\tenabled=1\n"
+                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.3.2\tenabled=1\n"
                 _ = msg2.withCString { Darwin.send(cfd2, $0, strlen($0), 0) }
                 usleep(30_000)
                 newReadySent.signal()
@@ -2873,7 +2880,7 @@ func testHelperClientSecurityAndEofFraming() {
         let c5 = HelperClient()
         c5.onState = { st in
             if st.helperVersion == "2.0.0" { gotOldVer = true }
-            if st.phase == .ready && st.helperVersion == "2.3.1" { gotNewReady = true }
+            if st.phase == .ready && st.helperVersion == "2.3.2" { gotNewReady = true }
         }
         c5.onDisconnect = {
             if !gotNewReady { gotDisconnectBeforeNewReady = true }
@@ -3221,7 +3228,7 @@ func testHelperClientSecurityAndEofFraming() {
         // --- Branch D (R6 P2 #8): "安装后打开战网" MUST bind strictly to post-deploy verification READY ---
         // Regression sequence: beginInstall(openBattleNetOnReady: true) -> old READY -> applyInstallCompletion -> new READY
         //   1) Outdated old READY (2.3.0) during install MUST NOT consume pendingOpenBattleNet; final new READY opens once!
-        //   2) Same-version old READY (2.3.1) during install MUST NOT open Battle.net prematurely; final new READY opens once!
+        //   2) Same-version old READY (kExpectedHelperVer) during install MUST NOT open Battle.net prematurely; final new READY opens once!
         do {
             // Live socket end-to-end Case 1: old connection delivers outdated 2.3.0 READY during install
             let hostBnet1 = TestDaemonMaintenanceAppHost()
@@ -3245,7 +3252,7 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostBnet1.bnetOpenCount == 0 && hostBnet1.daemonSession.pendingOpenBattleNet,
                   "R6 #8-1 old 2.3.0 READY + disconnect MUST NOT consume pendingOpenBattleNet")
 
-            // Install finishes -> post-deploy verification starts -> new 2.3.1 READY arrives -> opens ONCE!
+            // Install finishes -> post-deploy verification starts -> new kExpectedHelperVer READY arrives -> opens ONCE!
             let planBnet1 = hostBnet1.daemonSession.applyInstallCompletion(ok: true, stderr: "")
             check(planBnet1.shouldVerifyHandshake && hostBnet1.daemonSession.pendingOpenBattleNet,
                   "R6 #8-1 post-deploy verify armed")
@@ -3255,8 +3262,8 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostBnet1.client.connect(path: toSock, requireRootPeer: false), "R6 #8-1 post-deploy connect")
             let pNew1 = accept(tsrv, nil, nil)
             check(pNew1 >= 0, "R6 #8-1 accept new peer")
-            let newMsg231 = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
-            _ = newMsg231.withCString { Darwin.send(pNew1, $0, strlen($0), 0) }
+            let newMsgExpected = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
+            _ = newMsgExpected.withCString { Darwin.send(pNew1, $0, strlen($0), 0) }
             let dlNew1 = Date().addingTimeInterval(1.0)
             while hostBnet1.readyCallbackCount <= readyBeforeNew1 && Date() < dlNew1 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -3267,14 +3274,14 @@ func testHelperClientSecurityAndEofFraming() {
             close(pNew1)
             hostBnet1.client.disconnect()
 
-            // Live socket end-to-end Case 2: old connection delivers SAME-VERSION 2.3.1 READY BEFORE applyInstallCompletion
+            // Live socket end-to-end Case 2: old connection delivers SAME-VERSION READY BEFORE applyInstallCompletion
             let hostBnet2 = TestDaemonMaintenanceAppHost()
             check(hostBnet2.client.connect(path: toSock, requireRootPeer: false), "R6 #8-2 old socket handshaking")
             let pOld2 = accept(tsrv, nil, nil)
             check(pOld2 >= 0, "R6 #8-2 accept old peer")
             check(hostBnet2.daemonSession.beginInstall(openBattleNetOnReady: true), "R6 #8-2 beginInstall")
 
-            _ = newMsg231.withCString { Darwin.send(pOld2, $0, strlen($0), 0) }
+            _ = newMsgExpected.withCString { Darwin.send(pOld2, $0, strlen($0), 0) }
             let dlOld2 = Date().addingTimeInterval(1.0)
             while hostBnet2.readyCallbackCount < 1 && Date() < dlOld2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -3293,7 +3300,7 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostBnet2.client.connect(path: toSock, requireRootPeer: false), "R6 #8-2 post-deploy connect")
             let pNew2 = accept(tsrv, nil, nil)
             check(pNew2 >= 0, "R6 #8-2 accept post-deploy peer")
-            _ = newMsg231.withCString { Darwin.send(pNew2, $0, strlen($0), 0) }
+            _ = newMsgExpected.withCString { Darwin.send(pNew2, $0, strlen($0), 0) }
             let dlNew2 = Date().addingTimeInterval(1.0)
             while hostBnet2.readyCallbackCount <= readyBeforeNew2 && Date() < dlNew2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -3313,7 +3320,7 @@ func testHelperClientSecurityAndEofFraming() {
             // Live socket queue-barrier Cases 3 & 4 (R6 P2 #3 & P3 #14):
             // EOF closes fd on background IPC queue BEFORE main queue delivers the old socket's queued READY.
             // Unconditional client.disconnect() on entering post-deploy verify MUST invalidate both same-version
-            // (2.3.1) and outdated (2.3.0) queued READY callbacks so ONLY the post-deploy connection opens Battle.net once!
+            // (kExpectedHelperVer) and outdated (2.3.0) queued READY callbacks so ONLY the post-deploy connection opens Battle.net once!
             do {
                 // Barrier negative control: prove that spinning with usleep (without pumping RunLoop.main) genuinely
                 // leaves the old READY queued on DispatchQueue.main AFTER !client.isSocketOpen!
@@ -3326,7 +3333,7 @@ func testHelperClientSecurityAndEofFraming() {
                 let pProbe = accept(tsrv, nil, nil)
                 check(pProbe >= 0, "R6 #3 barrier-probe accept")
                 RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-                _ = newMsg231.withCString { Darwin.send(pProbe, $0, strlen($0), 0) }
+                _ = newMsgExpected.withCString { Darwin.send(pProbe, $0, strlen($0), 0) }
                 close(pProbe)
                 let dlProbe = Date().addingTimeInterval(1.0)
                 while probeClient.isSocketOpen && Date() < dlProbe { usleep(1_000) }
@@ -3338,7 +3345,7 @@ func testHelperClientSecurityAndEofFraming() {
             }
 
             for (caseLabel, staleReadyLine) in [
-                ("same-ver-2.3.1", newMsg231),
+                ("same-ver-\(kExpectedHelperVer)", newMsgExpected),
                 ("outdated-2.3.0", oldMsg230),
             ] {
                 let hostRace = TestDaemonMaintenanceAppHost()
@@ -3379,7 +3386,7 @@ func testHelperClientSecurityAndEofFraming() {
                 check(hostRace.client.connect(path: toSock, requireRootPeer: false), "R6 #3(\(caseLabel)) post-deploy connect")
                 let pNewRace = accept(tsrv, nil, nil)
                 check(pNewRace >= 0, "R6 #3(\(caseLabel)) accept post-deploy peer")
-                _ = newMsg231.withCString { Darwin.send(pNewRace, $0, strlen($0), 0) }
+                _ = newMsgExpected.withCString { Darwin.send(pNewRace, $0, strlen($0), 0) }
                 let dlNewRace = Date().addingTimeInterval(1.0)
                 while hostRace.readyCallbackCount < 1 && Date() < dlNewRace {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -3460,7 +3467,7 @@ func testHelperClientSecurityAndEofFraming() {
                   !hostMenu.menuEnableItem.isEnabled,
                   "R6 #9 busy(pending verify): trayMenu.update() MUST keep maintenance items disabled!")
 
-            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.3.1, connected outdated 2.3.0)
+            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.3.2, connected outdated 2.3.1)
             check(hostMenu.handleScheduledVerifyTimeout(expectedGen: planMenu.verifyGen), "R6 #9 timeout recovery")
             hostMenu.trayMenu.update()
             check(hostMenu.btnDaemon.isEnabled &&
@@ -3479,17 +3486,17 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostMenu.menuEnableItem.isEnabled &&
                   hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "卸载后台服务" &&
                   hostMenu.menuUninstallItem.isHidden && !hostMenu.menuUninstallItem.isEnabled,
-                  "R6 #9 connected(current v2.3.1) after trayMenu.update()")
+                  "R6 #9 connected(current \(kAppVersion)) after trayMenu.update()")
 
             var stReadyOld = stReadyCur
-            stReadyOld.helperVersion = "2.3.0"
+            stReadyOld.helperVersion = "2.3.1"
             _ = hostMenu.daemonSession.applyReadyState(stReadyOld)
             hostMenu.applyDaemonControls(hostMenu.daemonSession.controlsState(installed: true))
             hostMenu.trayMenu.update()
             check(hostMenu.menuEnableItem.isEnabled &&
                   hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "更新后台服务到 \(kAppVersion)" &&
                   !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled,
-                  "R6 #9 connected(outdated v2.3.0) after trayMenu.update()")
+                  "R6 #9 connected(outdated v2.3.1) after trayMenu.update()")
         }
 
         close(tsrv)
