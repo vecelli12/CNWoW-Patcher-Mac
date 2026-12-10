@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.3.2"
+#define HELPER_VER        "2.4.0-rc1"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
