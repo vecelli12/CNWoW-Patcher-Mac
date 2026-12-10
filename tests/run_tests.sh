@@ -138,5 +138,69 @@ if [ "$(grep -cF '${{ steps.pkg.outputs.zip_path }}' "$REL_YML")" -lt 2 ]; then
 fi
 echo "  [OK] release.yml packaging: candidate/v2.3.2 & v2.3.2 emit single-segment zip_path"
 
+# Core 4-module boundary & symbol-level DAG gate (enforces core/core_internal.h contract)
+MOD_OBJ="$TMP/mod_obj"
+mkdir -p "$MOD_OBJ"
+for m in proc_macho arm64_calibrate uncensor_pin retail_locale; do
+    clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wshadow \
+        -c "$ROOT/core/${m}.c" -o "$MOD_OBJ/${m}.o"
+    BAD_GLOBS="$(nm -g -U "$MOD_OBJ/${m}.o" | awk '$2 != "T" { print }')"
+    if [ -n "$BAD_GLOBS" ]; then
+        echo "FAIL: core/${m}.c exports non-text global symbol(s): $BAD_GLOBS" >&2
+        exit 1
+    fi
+    nm -g -U "$MOD_OBJ/${m}.o" | awk '{print $3}' | LC_ALL=C sort -u > "$MOD_OBJ/${m}.def"
+    nm -u "$MOD_OBJ/${m}.o" | awk '{print $NF}' | LC_ALL=C sort -u > "$MOD_OBJ/${m}.undef"
+    if [ ! -s "$MOD_OBJ/${m}.def" ]; then
+        echo "FAIL: core/${m}.o produced no exported symbols!" >&2
+        exit 1
+    fi
+done
+
+LC_ALL=C sort -u "$MOD_OBJ/arm64_calibrate.def" "$MOD_OBJ/uncensor_pin.def" "$MOD_OBJ/retail_locale.def" > "$MOD_OBJ/layer1.def"
+LC_ALL=C sort -u "$MOD_OBJ/arm64_calibrate.def" "$MOD_OBJ/retail_locale.def" > "$MOD_OBJ/cal_retail.def"
+LC_ALL=C sort -u "$MOD_OBJ/arm64_calibrate.def" "$MOD_OBJ/uncensor_pin.def" > "$MOD_OBJ/cal_pin.def"
+
+# 1. Layer 0 (proc_macho.c): no core_internal.h, zero dependency on any Layer 1 module
+if grep -qE '^[[:space:]]*#[[:space:]]*include[[:space:]]*"core_internal\.h"' "$ROOT/core/proc_macho.c"; then
+    echo "FAIL: core/proc_macho.c must not include core_internal.h!" >&2
+    exit 1
+fi
+BAD_L0="$(LC_ALL=C comm -12 "$MOD_OBJ/proc_macho.undef" "$MOD_OBJ/layer1.def")"
+if [ -n "$BAD_L0" ]; then
+    echo "FAIL: Layer 0 proc_macho.c depends on Layer 1 symbol(s): $BAD_L0" >&2
+    exit 1
+fi
+
+# 2. Layer 1a (arm64_calibrate.c): strictly READ-ONLY (no mach_vm.h, no write/remap symbols, no retail_locale deps,
+#    and from uncensor_pin.c ONLY the 2 read-only CVar slot query helpers)
+if grep -qE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<mach/mach_vm\.h>' "$ROOT/core/arm64_calibrate.c"; then
+    echo "FAIL: core/arm64_calibrate.c must not include <mach/mach_vm.h>!" >&2
+    exit 1
+fi
+BAD_CAL_WR="$(grep -E '^_(mach_vm_write|mach_vm_remap|vm_write|vm_remap|cnwow_vm_write_byte)$' "$MOD_OBJ/arm64_calibrate.undef" || true)"
+BAD_CAL_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/arm64_calibrate.undef" "$MOD_OBJ/retail_locale.def")"
+BAD_CAL_PIN="$(LC_ALL=C comm -12 "$MOD_OBJ/arm64_calibrate.undef" "$MOD_OBJ/uncensor_pin.def" | grep -Ev '^(_cnwow_resolve_cvar_slot_addr|_cnwow_int_read_cvar_int_value_at_slot)$' || true)"
+if [ -n "$BAD_CAL_WR" ] || [ -n "$BAD_CAL_RET" ] || [ -n "$BAD_CAL_PIN" ]; then
+    echo "FAIL: core/arm64_calibrate.c violated read-only/isolation contract: $BAD_CAL_WR $BAD_CAL_RET $BAD_CAL_PIN" >&2
+    exit 1
+fi
+
+# 3. Layer 1b (uncensor_pin.c): zero dependency on arm64_calibrate.c or retail_locale.c
+BAD_PIN="$(LC_ALL=C comm -12 "$MOD_OBJ/uncensor_pin.undef" "$MOD_OBJ/cal_retail.def")"
+if [ -n "$BAD_PIN" ]; then
+    echo "FAIL: core/uncensor_pin.c depends on calibrate/retail symbol(s): $BAD_PIN" >&2
+    exit 1
+fi
+
+# 4. Layer 1c (retail_locale.c): zero dependency on arm64_calibrate.c or uncensor_pin.c, and no mach_vm_remap
+BAD_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/retail_locale.undef" "$MOD_OBJ/cal_pin.def")"
+BAD_RET_RM="$(grep -E '^_(mach_vm_remap|vm_remap)$' "$MOD_OBJ/retail_locale.undef" || true)"
+if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
+    echo "FAIL: core/retail_locale.c violated isolation contract: $BAD_RET $BAD_RET_RM" >&2
+    exit 1
+fi
+echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, strict DAG"
+
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"
