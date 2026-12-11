@@ -171,12 +171,19 @@ int cnwow_analyze_ref_window(
 /* Centralized ARM64 auto-calibration scan window limits */
 #define CNWOW_CAL_MAX_REFS           256
 #define CNWOW_CAL_REF_BEFORE_INSNS   24
-#define CNWOW_CAL_REF_AFTER_INSNS    24
+#define CNWOW_CAL_REF_AFTER_INSNS    64
 #define CNWOW_CAL_MAX_CTOR_INSNS     64
 #define CNWOW_CAL_MAX_CALLEE_INSNS   512
 #define CNWOW_CAL_MAX_COLD_INSNS     32
 #define CNWOW_CAL_MAX_EPI_BACK_INSNS 24
 #define CNWOW_CAL_MAX_BNE_TO_MOV     8
+
+/* Structured running-image identity verification failure classification */
+typedef enum {
+    CNWOW_ID_FAIL_NONE       = 0, /* identity verified (or non-identity business failure) */
+    CNWOW_ID_FAIL_UNREADABLE = 1, /* running Mach-O image temporarily unreadable -> downgrade to PENDING */
+    CNWOW_ID_FAIL_MISMATCH   = 2, /* running Mach-O UUID/segment or process instance mismatched -> REJECTED */
+} cnwow_id_fail_t;
 
 /* Single qualified overrideArchive calibration candidate extracted from one code reference */
 typedef struct {
@@ -232,6 +239,7 @@ typedef struct {
     uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
     uint32_t unread_text_pages; /* Unique unreadable 16KB pages in __text fallback scan (0 on success) */
     bool terminal_error;        /* true ONLY for deterministic structural rejections (conflict / unproven callsite / >256 refs) */
+    cnwow_id_fail_t identity_fail; /* structured running-image identity failure reason (NONE on normal business errors) */
     char error[256];
 } cnwow_calibration_t;
 
@@ -318,6 +326,7 @@ typedef struct {
     uint64_t cvar_init_ms;      /* ms when verified overrideArchive CVar* appeared */
     uint64_t elapsed_ms;
     kern_return_t last_kr;
+    cnwow_id_fail_t identity_fail; /* structured running-image/instance identity failure reason */
     char error[256];
 } cnwow_pin_report_t;
 

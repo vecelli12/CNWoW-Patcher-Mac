@@ -217,6 +217,7 @@ bool cnwow_pin_uncensor_inst_ex(
         return false;
     }
     if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        report->identity_fail = CNWOW_ID_FAIL_MISMATCH;
         snprintf(report->error, sizeof(report->error), "目标进程实例已退出或 PID 已复用，已中止操作");
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
@@ -226,6 +227,9 @@ bool cnwow_pin_uncensor_inst_ex(
     kern_return_t kr = cnwow_attach_task(pid, &task);
     if (kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
         report->last_kr = kr;
+        if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+            report->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+        }
         snprintf(report->error, sizeof(report->error),
                  "task_for_pid(%d) 失败: %s (kr=%d)", pid, mach_error_string(kr), kr);
         if (on_phase1) on_phase1(report, cb_ctx);
@@ -233,6 +237,7 @@ bool cnwow_pin_uncensor_inst_ex(
     }
     if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
         mach_port_deallocate(mach_task_self(), task);
+        report->identity_fail = CNWOW_ID_FAIL_MISMATCH;
         snprintf(report->error, sizeof(report->error), "目标进程实例已退出或 PID 已复用，已中止操作");
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
@@ -248,6 +253,9 @@ bool cnwow_pin_uncensor_inst_ex(
 
     if (!base) {
         mach_port_deallocate(mach_task_self(), task);
+        report->identity_fail = (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))
+                                    ? CNWOW_ID_FAIL_MISMATCH
+                                    : CNWOW_ID_FAIL_UNREADABLE;
         snprintf(report->error, sizeof(report->error), "等待 5 秒仍未获取到进程 %d 的 __TEXT 基址", pid);
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
@@ -257,11 +265,19 @@ bool cnwow_pin_uncensor_inst_ex(
     {
         cnwow_binary_info_t live_bin;
         char id_err[192] = {0};
-        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
-            !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err))) {
             mach_port_deallocate(mach_task_self(), task);
+            report->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
             snprintf(report->error, sizeof(report->error), "%s",
-                     id_err[0] ? id_err : "无法确认运行中客户端镜像身份，已安全中止写入");
+                     id_err[0] ? id_err : "无法读取运行中客户端镜像身份，已安全中止写入");
+            if (on_phase1) on_phase1(report, cb_ctx);
+            return false;
+        }
+        if (!cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+            mach_port_deallocate(mach_task_self(), task);
+            report->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+            snprintf(report->error, sizeof(report->error), "%s",
+                     id_err[0] ? id_err : "运行中客户端镜像身份不符，已安全中止写入");
             if (on_phase1) on_phase1(report, cb_ctx);
             return false;
         }

@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.2"
+#define HELPER_VER        "2.4.3"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -352,7 +352,8 @@ static void build_state_line_locked(char *buf, size_t cap) {
             if (!g_procs[i].non_cn_skipped && !g_procs[i].region_perm_denied &&
                 !g_procs[i].region_unknown && !g_procs[i].paused_launch &&
                 !g_procs[i].need_restart && !g_procs[i].calibrating &&
-                g_procs[i].bin_id_state != BIN_ID_REJECTED) {
+                g_procs[i].bin_id_state != BIN_ID_REJECTED &&
+                !(g_procs[i].bin_id_state != BIN_ID_VERIFIED && g_procs[i].pin_done && !g_procs[i].pin_ok)) {
                 if (g_procs[i].retail_write_failed) {
                     any_retail_write_failed = true;
                 } else if (g_procs[i].retail_patched) {
@@ -841,7 +842,15 @@ static void cache_io_release(void) {
  *  - On degraded-cache recovery, merges disk + in-memory records and keeps g_cache_dirty=true until a clean
  *    atomic write succeeds, so recovered disk hits never drop in-memory calibrations made during read failure.
  */
-static bool sync_and_persist_offsets_ex(
+typedef struct {
+    char uuid[40];
+    uint64_t disk_rva;
+    uint64_t disk_cptr;
+    uint64_t sess_rva;
+    uint64_t sess_cptr;
+} recovery_conflict_t;
+
+static bool sync_and_persist_offsets_full(
     const char *dir,
     const char *path,
     uid_t required_uid,
@@ -852,10 +861,12 @@ static bool sync_and_persist_offsets_ex(
     uint64_t uncensor_rva,
     uint64_t cvar_ptr_rva,
     bool *out_evicted,
-    bool *out_wrote_disk
+    bool *out_wrote_disk,
+    bool *out_recovery_conflict
 ) {
     if (out_evicted) *out_evicted = false;
     if (out_wrote_disk) *out_wrote_disk = false;
+    if (out_recovery_conflict) *out_recovery_conflict = false;
 
     cache_write_fn_t wfn = write_fn ? write_fn : atomic_write_file_in_dir;
     bool persisted = false;
@@ -879,6 +890,8 @@ static bool sync_and_persist_offsets_ex(
     uint64_t snap_epoch = 0;
     bool should_write = false;
     bool already_clean = false;
+    recovery_conflict_t recovery_conflicts[MAX_OFFSETS];
+    int recovery_conflict_cnt = 0;
 
     pthread_mutex_lock(&g_lock);
     if (need_disk_reload && g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
@@ -897,16 +910,34 @@ static bool sync_and_persist_offsets_ex(
                 }
             }
         }
+        bool recovery_changed = false;
         for (int i = 0; i < nsession; i++) {
-            if (!is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
-                (void)add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
-                                        session_dyn[i].cvar_ptr_rva, NULL);
+            if (is_builtin_offset_uuid_locked(session_dyn[i].uuid)) continue;
+            uint64_t prev_rva = 0, prev_cptr = 0;
+            bool existed = lookup_offset_locked(session_dyn[i].uuid, &prev_rva, &prev_cptr);
+            if (!add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                   session_dyn[i].cvar_ptr_rva, NULL)) {
+                if (recovery_conflict_cnt < MAX_OFFSETS) {
+                    recovery_conflict_t *rc = &recovery_conflicts[recovery_conflict_cnt++];
+                    snprintf(rc->uuid, sizeof(rc->uuid), "%s", session_dyn[i].uuid);
+                    rc->disk_rva  = prev_rva;
+                    rc->disk_cptr = prev_cptr;
+                    rc->sess_rva  = session_dyn[i].uncensor_rva;
+                    rc->sess_cptr = session_dyn[i].cvar_ptr_rva;
+                }
+            } else if (!existed || (prev_cptr == 0 && session_dyn[i].cvar_ptr_rva != 0)) {
+                recovery_changed = true;
             }
         }
         g_cache_load_degraded = false;
-        if (nsession > 0 || rst == CACHE_LOAD_MISSING) {
+        if (recovery_changed || rst == CACHE_LOAD_MISSING) {
             g_offset_epoch++;
             g_cache_dirty = true;
+        } else {
+            /* Recovered in-memory table matches disk authoritatively (any conflicting session entries
+             * were discarded in favor of disk): avoid a redundant disk rewrite. */
+            g_cache_dirty = false;
+            g_cache_flushed_epoch = g_offset_epoch;
         }
     }
 
@@ -935,6 +966,17 @@ static bool sync_and_persist_offsets_ex(
     }
     pthread_mutex_unlock(&g_lock);
 
+    if (recovery_conflict_cnt > 0) {
+        if (out_recovery_conflict) *out_recovery_conflict = true;
+        for (int i = 0; i < recovery_conflict_cnt; i++) {
+            emit_log("警告: 缓存恢复时发现同 UUID 会话记录冲突 (UUID %.8s…, 保留磁盘 RVA=0x%llX/0x%llX, 舍弃会话 RVA=0x%llX/0x%llX)",
+                     recovery_conflicts[i].uuid,
+                     (unsigned long long)recovery_conflicts[i].disk_rva,
+                     (unsigned long long)recovery_conflicts[i].disk_cptr,
+                     (unsigned long long)recovery_conflicts[i].sess_rva,
+                     (unsigned long long)recovery_conflicts[i].sess_cptr);
+        }
+    }
     if (conflict_rejected) {
         emit_log("警告: 拒绝写入冲突的同 UUID 偏移记录 (UUID %.8s…, 新 RVA=0x%llX/0x%llX)，已保留原记录",
                  uuid, (unsigned long long)uncensor_rva, (unsigned long long)cvar_ptr_rva);
@@ -957,6 +999,26 @@ static bool sync_and_persist_offsets_ex(
 
     cache_io_release();
     return persisted;
+}
+
+static bool sync_and_persist_offsets_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    bool add_entry,
+    const char *uuid,
+    uint64_t uncensor_rva,
+    uint64_t cvar_ptr_rva,
+    bool *out_evicted,
+    bool *out_wrote_disk
+) {
+    return sync_and_persist_offsets_full(
+        dir, path, required_uid, read_fn, write_fn,
+        add_entry, uuid, uncensor_rva, cvar_ptr_rva,
+        out_evicted, out_wrote_disk, NULL
+    );
 }
 
 static cache_load_status_t load_offsets_at_ex(
@@ -1141,28 +1203,41 @@ typedef struct {
 
 static cal_step_result_t real_calibrate_attempt(void *vctx, cnwow_calibration_t *out) {
     const real_cal_ctx_t *ctx = (const real_cal_ctx_t *)vctx;
+    out->identity_fail = CNWOW_ID_FAIL_NONE;
     if ((kill(ctx->pid, 0) != 0 && errno == ESRCH) ||
         (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us))) {
+        out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
         snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
         return CAL_STEP_TERMINAL;
     }
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(ctx->pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
         return CAL_STEP_RETRY;
     }
     if (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us)) {
         mach_port_deallocate(mach_task_self(), task);
+        out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
         snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
         return CAL_STEP_TERMINAL;
     }
     uint64_t base = 0;
     char m[32] = {0};
     cal_step_result_t res = CAL_STEP_RETRY;
-    if (cnwow_get_main_base(task, &base, m, sizeof(m))) {
+    if (!cnwow_get_main_base(task, &base, m, sizeof(m))) {
+        out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+    } else {
         cnwow_binary_info_t live_bin;
         char id_err[192] = {0};
-        if (!cnwow_inspect_binary_from_task(task, base, ctx->bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
-            !cnwow_verify_running_binary_identity(ctx->bin, &live_bin, id_err, sizeof(id_err))) {
+        if (!cnwow_inspect_binary_from_task(task, base, ctx->bin->binary_path, false, &live_bin, id_err, sizeof(id_err))) {
+            out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "无法读取运行中进程镜像身份，已中止校准");
+            mach_port_deallocate(mach_task_self(), task);
+            return CAL_STEP_TERMINAL;
+        }
+        if (!cnwow_verify_running_binary_identity(ctx->bin, &live_bin, id_err, sizeof(id_err))) {
+            out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
             snprintf(out->error, sizeof(out->error), "%s",
                      id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
             mach_port_deallocate(mach_task_self(), task);
@@ -1170,7 +1245,7 @@ static cal_step_result_t real_calibrate_attempt(void *vctx, cnwow_calibration_t 
         }
         if (cnwow_auto_calibrate(task, base, ctx->bin, out)) {
             res = CAL_STEP_OK;
-        } else if (out->terminal_error) {
+        } else if (out->terminal_error || out->identity_fail != CNWOW_ID_FAIL_NONE) {
             res = CAL_STEP_TERMINAL;
         }
     }
@@ -1276,11 +1351,23 @@ typedef struct {
     uint64_t rva;
 } phase1_ctx_t;
 
+static void apply_identity_fail_locked(tracked_proc_t *p, cnwow_id_fail_t id_fail) {
+    if (!p) return;
+    if (id_fail == CNWOW_ID_FAIL_MISMATCH) {
+        p->bin_id_state = BIN_ID_REJECTED;
+    } else if (id_fail == CNWOW_ID_FAIL_UNREADABLE && p->bin_id_state == BIN_ID_VERIFIED) {
+        p->bin_id_state = BIN_ID_PENDING;
+    }
+}
+
 static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     const phase1_ctx_t *ctx = (const phase1_ctx_t *)vctx;
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].pid == ctx->pid && g_procs[i].start_time_us == ctx->start_time_us) {
+            if (rep->identity_fail != CNWOW_ID_FAIL_NONE) {
+                apply_identity_fail_locked(&g_procs[i], rep->identity_fail);
+            }
             g_procs[i].pin_done = true;
             g_procs[i].pin_ok = rep->ok;
             g_procs[i].cvar_val_after = rep->cvar_val_after;
@@ -1487,6 +1574,9 @@ static void run_uncensor_target_with_ops(
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                    if (cal.identity_fail != CNWOW_ID_FAIL_NONE) {
+                        apply_identity_fail_locked(&g_procs[i], cal.identity_fail);
+                    }
                     g_procs[i].calibrating = false;
                     g_procs[i].pin_done = true;
                     g_procs[i].pin_ok = false;
@@ -1530,6 +1620,16 @@ static void run_uncensor_target_with_ops(
     cnwow_pin_report_t rep;
     memset(&rep, 0, sizeof(rep));
     ops->pin_target(pid, start_time_us, &bin, rva, cvar_ptr_rva, on_uncensor_phase1, &pctx, &rep);
+    if (rep.identity_fail != CNWOW_ID_FAIL_NONE) {
+        pthread_mutex_lock(&g_lock);
+        for (int i = 0; i < g_proc_count; i++) {
+            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                apply_identity_fail_locked(&g_procs[i], rep.identity_fail);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
     if (rep.late_intercepts > 0) {
         emit_log("登录阶段补充拦截 [%s] (PID %d): 重新压回 %llu 次",
                  cnwow_flavor_name(flavor), pid, (unsigned long long)rep.late_intercepts);
