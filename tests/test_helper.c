@@ -496,6 +496,73 @@ static void test_offset_cache(const char *tmpdir) {
         assert(!add_offset_locked("", 0x1000, 0x1008, NULL));
     }
 
+    /* Same-UUID conflict guard (Finding 4): NEVER Franken-merge conflicting primary/auxiliary RVAs,
+     * covering both orders, auxiliary conflict, legacy 2-column backfill, and duplicate disk TSV lines! */
+    {
+        char cf_dir[512], cf_file[560];
+        snprintf(cf_dir, sizeof(cf_dir), "%s/uuid_conflict_cache", tmpdir);
+        snprintf(cf_file, sizeof(cf_file), "%s/offsets.tsv", cf_dir);
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cf_dir);
+        assert(system(cmd) == 0);
+
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cf_dir, cf_file, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+
+        /* Order 1: (0x1000, 0x1110) then conflicting (0x2000, 0) -> MUST reject & keep (0x1000, 0x1110) */
+        assert(sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                           true, "UUID-CONFLICT-1", 0x1000ULL, 0x1110ULL, NULL, NULL));
+        char snap1[4096], after1[4096];
+        size_t len1 = 0, alen1 = 0;
+        assert(read_file_bytes(cf_file, snap1, sizeof(snap1), &len1));
+        assert(!sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                            true, "UUID-CONFLICT-1", 0x2000ULL, 0ULL, NULL, NULL));
+        assert(lookup_offset_locked("UUID-CONFLICT-1", &rva, &cptr) && rva == 0x1000ULL && cptr == 0x1110ULL);
+        assert(read_file_bytes(cf_file, after1, sizeof(after1), &alen1));
+        assert(alen1 == len1 && memcmp(after1, snap1, len1) == 0);
+
+        /* Auxiliary conflict: (0x1000, 0x1110) then (0x1000, 0x1220) -> MUST reject & preserve disk */
+        assert(!sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                            true, "UUID-CONFLICT-1", 0x1000ULL, 0x1220ULL, NULL, NULL));
+        assert(lookup_offset_locked("UUID-CONFLICT-1", &rva, &cptr) && rva == 0x1000ULL && cptr == 0x1110ULL);
+        assert(read_file_bytes(cf_file, after1, sizeof(after1), &alen1));
+        assert(alen1 == len1 && memcmp(after1, snap1, len1) == 0);
+
+        /* Order 2: (0x2000, 0) then conflicting (0x1000, 0x1110) -> MUST reject & keep (0x2000, 0) */
+        assert(sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                           true, "UUID-CONFLICT-2", 0x2000ULL, 0ULL, NULL, NULL));
+        assert(read_file_bytes(cf_file, snap1, sizeof(snap1), &len1));
+        assert(!sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                            true, "UUID-CONFLICT-2", 0x1000ULL, 0x1110ULL, NULL, NULL));
+        assert(lookup_offset_locked("UUID-CONFLICT-2", &rva, &cptr) && rva == 0x2000ULL && cptr == 0ULL);
+        assert(read_file_bytes(cf_file, after1, sizeof(after1), &alen1));
+        assert(alen1 == len1 && memcmp(after1, snap1, len1) == 0);
+
+        /* Legacy 2-column recovery: same primary RVA (0x2000, 0) -> (0x2000, 0x2220) MUST backfill cleanly */
+        assert(sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
+                                           true, "UUID-CONFLICT-2", 0x2000ULL, 0x2220ULL, NULL, NULL));
+        assert(load_offsets_at_ex(cf_dir, cf_file, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
+        assert(lookup_offset_locked("UUID-CONFLICT-2", &rva, &cptr) && rva == 0x2000ULL && cptr == 0x2220ULL);
+
+        /* Disk duplicate-line reload via parse_offset_line_into_stage(): same guards in both orders + backfill */
+        FILE *df = fopen(cf_file, "w");
+        assert(df);
+        fprintf(df, "DISK-ORD1\t0x1000\t0x1110\n");
+        fprintf(df, "DISK-ORD1\t0x2000\t0x0\n");      /* primary conflict -> ignored */
+        fprintf(df, "DISK-ORD1\t0x1000\t0x1220\n");   /* aux conflict -> ignored */
+        fprintf(df, "DISK-ORD2\t0x2000\n");           /* legacy 2-col */
+        fprintf(df, "DISK-ORD2\t0x1000\t0x1110\n");   /* primary conflict -> ignored */
+        fprintf(df, "DISK-BACKFILL\t0x3000\n");       /* legacy 2-col */
+        fprintf(df, "DISK-BACKFILL\t0x3000\t0x3330\n"); /* matching primary -> backfills cvar_ptr_rva */
+        fclose(df);
+        assert(load_offsets_at_ex(cf_dir, cf_file, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
+        assert(lookup_offset_locked("DISK-ORD1", &rva, &cptr) && rva == 0x1000ULL && cptr == 0x1110ULL);
+        assert(lookup_offset_locked("DISK-ORD2", &rva, &cptr) && rva == 0x2000ULL && cptr == 0ULL);
+        assert(lookup_offset_locked("DISK-BACKFILL", &rva, &cptr) && rva == 0x3000ULL && cptr == 0x3330ULL);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cf_dir);
+        assert(system(cmd) == 0);
+    }
+
     /* R6 P1 #1: Verified cache directory gate — NEVER follow symlink dir or chown/chmod/modify anomalous paths! */
     {
         char target_dir[512], target_file[560], link_dir[512], link_file[560];
@@ -1423,6 +1490,38 @@ static bool mock_id_pin_target(
     return true;
 }
 
+static bool mock_id_pin_fail(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    (void)pid; (void)expected_start_us; (void)bin; (void)rva; (void)cvar_ptr_rva;
+    g_id_test.pin_calls++;
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = false;
+    snprintf(rep->error, sizeof(rep->error), "simulated uncensor pin failure");
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return false;
+}
+
+static bool mock_id_cal_fail(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    (void)pid; (void)expected_start_us; (void)bin;
+    g_id_test.calibrate_calls++;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->error, sizeof(out->error), "simulated calibration business failure");
+    return false;
+}
+
 static int g_mock_retail_op_calls = 0;
 static int mock_retail_patch_full(pid_t p, uint64_t st_us, int exp, cnwow_retail_scan_t *o) {
     (void)p; (void)st_us; (void)exp;
@@ -1526,10 +1625,12 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     run_uncensor_target_with_ops(6001, 100000ULL, CNWOW_FLAVOR_RETAIL, missing_disk, &mock_ops, cdir, cfile, my_uid);
     assert(g_id_test.pin_calls == 1 && strcmp(g_id_test.last_pinned_uuid, info_b.uuid_str) == 0);
 
-    /* 6. R6 P2 #5: Queued Retail task with reused PID (same PID, different start_time_us) MUST reject BEFORE operation! */
+    /* 6. R6 P2 #5 + Finding 02: Queued Retail task gated by BOTH live (pid, start_time_us) AND
+     *    shared binary-identity state (BIN_ID_PENDING / BIN_ID_VERIFIED / BIN_ID_REJECTED)! */
     {
         const retail_patch_ops_t mock_retail_ops = {
             .verify_instance = mock_id_verify_instance,
+            .verify_bin_id   = is_tracked_bin_id_verified,
             .patch_full      = mock_retail_patch_full,
             .patch_near      = mock_retail_patch_near,
         };
@@ -1537,18 +1638,130 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         g_id_test.live_pid = 8888;
         g_id_test.live_start_us = 2000000ULL; /* New instance #2 now owns PID 8888! */
 
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 8888;
+        g_procs[0].start_time_us = 2000000ULL;
+        g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        assert(!retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+
         cnwow_retail_scan_t rstats;
         uint64_t t2_center = 0x120000000ULL;
-        /* Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) MUST be rejected with 0 ops */
+        /* (a) BIN_ID_PENDING MUST block Retail execution with 0 callbacks */
+        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 0);
+
+        /* (b) Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) MUST be rejected with 0 ops */
+        set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
         assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
         assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
         assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_CONFIRM, NULL, 0, &mock_retail_ops, &rstats));
         assert(!retail_execute_todo_item(8888, 0ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
-        /* Current live instance #2 (pid=8888, start=2000000ULL) proceeds cleanly */
+        /* (c) Queued while BIN_ID_VERIFIED, then rejected BEFORE execution -> MUST abort with 0 callbacks */
+        pthread_mutex_lock(&g_lock);
+        assert(retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_REJECTED);
+        pthread_mutex_lock(&g_lock);
+        assert(!retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 0);
+
+        /* (d) Current live & verified instance #2 proceeds cleanly */
+        set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
         assert(retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
+
+        /* (e) End-to-end Finding 02: disk=Image B vs running=Image A mismatch -> run_uncensor_target_with_ops
+         *     marks BIN_ID_REJECTED, Retail scheduler excludes it, and execution callback stays 0! */
+        g_mock_retail_op_calls = 0;
+        g_id_test.pin_calls = 0;
+        g_id_test.calibrate_calls = 0;
+        g_id_test.live_pid = 8890;
+        g_id_test.live_start_us = 3000000ULL;
+        g_id_test.running_readable = true;
+        snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_a);
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 8890;
+        g_procs[0].start_time_us = 3000000ULL;
+        g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        g_procs[0].pin_started = true;
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        pthread_mutex_unlock(&g_lock);
+        run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+        pthread_mutex_lock(&g_lock);
+        assert(g_procs[0].bin_id_state == BIN_ID_REJECTED);
+        assert(!retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0 && g_mock_retail_op_calls == 0);
+
+        /* (f) External-drive TCC positive case: disk unreadable, running Image B confirmed from VM ->
+         *     BIN_ID_VERIFIED -> Retail eligible & executes cleanly! */
+        g_mock_retail_op_calls = 0;
+        g_id_test.pin_calls = 0;
+        snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
+        pthread_mutex_lock(&g_lock);
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        g_procs[0].pin_done = false;
+        g_procs[0].pin_ok = false;
+        pthread_mutex_unlock(&g_lock);
+        run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, missing_disk, &mock_ops, cdir, cfile, my_uid);
+        pthread_mutex_lock(&g_lock);
+        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED);
+        assert(retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
+
+        /* (g) Independence after identity verification: uncensor pin_target failure (AND uncached calibration
+         *     business failure) MUST preserve BIN_ID_VERIFIED so Retail loading screen still executes! */
+        uncensor_target_ops_t pin_fail_ops = mock_ops;
+        pin_fail_ops.pin_target = mock_id_pin_fail;
+        g_mock_retail_op_calls = 0;
+        g_id_test.pin_calls = 0;
+        pthread_mutex_lock(&g_lock);
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        g_procs[0].pin_done = false;
+        g_procs[0].pin_ok = false;
+        pthread_mutex_unlock(&g_lock);
+        run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &pin_fail_ops, cdir, cfile, my_uid);
+        pthread_mutex_lock(&g_lock);
+        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].pin_done && !g_procs[0].pin_ok);
+        assert(retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
+
+        uncensor_target_ops_t cal_fail_ops = mock_ops;
+        cal_fail_ops.calibrate_running = mock_id_cal_fail;
+        g_mock_retail_op_calls = 0;
+        g_id_test.calibrate_calls = 0;
+        snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_a); /* uncached Image A */
+        pthread_mutex_lock(&g_lock);
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        g_procs[0].calibrating = false;
+        g_procs[0].pin_done = false;
+        g_procs[0].pin_ok = false;
+        pthread_mutex_unlock(&g_lock);
+        run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_a, &cal_fail_ops, cdir, cfile, my_uid);
+        pthread_mutex_lock(&g_lock);
+        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && !g_procs[0].calibrating && g_procs[0].pin_done && !g_procs[0].pin_ok);
+        assert(retail_proc_eligible_locked(&g_procs[0]));
+        pthread_mutex_unlock(&g_lock);
+        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_id_test.calibrate_calls == 1 && g_mock_retail_op_calls == 1);
     }
 
     /* 7. R6 P2 #8: Initial verify_instance failure ends pinning on matching live entry without polluting reused PID */
@@ -2886,6 +3099,136 @@ static void test_calibration_e2e_retry_and_cache(const char *tmpdir) {
     assert(lookup_offset_locked(info1.uuid_str, &rva, &cptr) && rva == GUARD_A + 0xE8ULL);
     assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
     assert_states("need_restart", "idle", "need_restart", "0", "9e 256-ref + unreadable cur_default_val succeeds & persists");
+
+    /* 9f (Finding 01 cross-layer cache verification): Replicate reviewer's 4-row table + unproven callsite
+     *     variants (X0 clobbered, ADD X0 after BL) in BOTH orders through run_uncensor_target_with_ops + disk reload! */
+    {
+        char fix3[512], fix4[512];
+        snprintf(fix3, sizeof(fix3), "%s/e2e_cal_f01_a.macho", tmpdir);
+        snprintf(fix4, sizeof(fix4), "%s/e2e_cal_f01_b.macho", tmpdir);
+        const uint8_t uuid3[16] = { 0xC1,0xC2,0xC3,0xC4, 0xD1,0xD2,0x4E,0xE2, 0x8F,0xF2,0x11,0x12,0x13,0x14,0x15,0x16 };
+        const uint8_t uuid4[16] = { 0xD1,0xD2,0xD3,0xD4, 0xE1,0xE2,0x4F,0xF2, 0x90,0x02,0x21,0x22,0x23,0x24,0x25,0x26 };
+        write_arm64_macho_fixture(fix3, uuid3, 0x90000ULL, 0x10000ULL);
+        write_arm64_macho_fixture(fix4, uuid4, 0x90000ULL, 0x10000ULL);
+        cnwow_binary_info_t info3, info4;
+        assert(cnwow_inspect_binary_ex(fix3, false, &info3, NULL, 0));
+        assert(cnwow_inspect_binary_ex(fix4, false, &info4, NULL, 0));
+
+        g_e2e_cal.fail_addr_lo = g_e2e_cal.fail_addr_hi = 0;
+        g_e2e_cal.fail_max_len = 0;
+        g_e2e_cal.fail_until_attempt = 0;
+        g_e2e_cal.pin_calls = 0;
+
+        char base_tsv[4096], chk_tsv[4096];
+        size_t base_len = 0, chk_len = 0;
+        assert(read_file_bytes(cfile, base_tsv, sizeof(base_tsv), &base_len));
+
+        /* Row 1 & Row 2: A & B with unrelated ADD X9 (matching B's offset!) in BOTH orders ->
+         * MUST reject on attempt 1 with ZERO cache mutation (byte-identical offsets.tsv)! */
+        for (int swap = 0; swap <= 1; swap++) {
+            snprintf(g_e2e_cal.fix_path, sizeof(g_e2e_cal.fix_path), "%s", fix3);
+            g_e2e_cal.live_pid = 8110;
+            g_e2e_cal.live_start_us = 303030ULL;
+            memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+            e2e_emit_simple_ctor(CTOR0);
+            uint64_t sa = swap ? SITE1 : SITE0;
+            uint64_t sb = swap ? SITE0 : SITE1;
+            /* Site A: unrelated ADD X9 = GUARD_A+0x20 (== B!), actual X0 = GUARD_A+0x40 (A = 0x90208) */
+            e2e_put_insn(sa + 0,  h_enc_adrp(8, sa + 0, GUARD_A));
+            e2e_put_insn(sa + 4,  h_enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+            e2e_put_insn(sa + 8,  h_enc_add_imm(9, 8, 0x20u));
+            e2e_put_insn(sa + 12, h_enc_add_imm(0, 8, 0x40u));
+            e2e_put_insn(sa + 16, h_enc_adrp(1, sa + 16, g_e2e_cal.str_rva));
+            e2e_put_insn(sa + 20, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+            e2e_put_insn(sa + 24, h_enc_bl(sa + 24, CTOR0));
+            /* Site B: X0 = GUARD_A+0x20 (B = 0x901E8) */
+            e2e_emit_site(sb, GUARD_A, 0x20u, CTOR0);
+
+            pthread_mutex_lock(&g_lock);
+            memset(g_procs, 0, sizeof(g_procs));
+            g_proc_count = 1;
+            g_procs[0].pid = 8110; g_procs[0].start_time_us = 303030ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+
+            run_uncensor_target_with_ops(8110, 303030ULL, CNWOW_FLAVOR_RETAIL, fix3, &ops, cdir, cfile, my_uid);
+            assert(g_e2e_cal.last_attempts == 1);
+            assert(!lookup_offset_locked(info3.uuid_str, &rva, &cptr));
+            assert(read_file_bytes(cfile, chk_tsv, sizeof(chk_tsv), &chk_len));
+            assert(chk_len == base_len && memcmp(chk_tsv, base_tsv, base_len) == 0);
+        }
+
+        /* Unproven Site A (X0 overwritten by LDR X0, [X9] OR ADD X0 after BL) paired with valid Site B
+         * in BOTH orders -> MUST reject entire calibration on attempt 1 & preserve byte-identical disk cache! */
+        for (int bad_kind = 0; bad_kind < 2; bad_kind++) {
+            for (int swap = 0; swap <= 1; swap++) {
+                memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+                e2e_emit_simple_ctor(CTOR0);
+                uint64_t sb = swap ? SITE0 : SITE1;
+                uint64_t sa = swap ? SITE1 : SITE0;
+                e2e_emit_site(sb, GUARD_B, 0x20u, CTOR0);
+                if (bad_kind == 0) {
+                    e2e_put_insn(sa + 0,  h_enc_adrp(8, sa + 0, GUARD_A));
+                    e2e_put_insn(sa + 4,  h_enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                    e2e_put_insn(sa + 8,  h_enc_add_imm(0, 8, 0x40u));
+                    e2e_put_insn(sa + 12, h_enc_adrp(1, sa + 12, g_e2e_cal.str_rva));
+                    e2e_put_insn(sa + 16, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+                    e2e_put_insn(sa + 20, 0xf9400120u); /* LDR X0, [X9] */
+                    e2e_put_insn(sa + 24, h_enc_bl(sa + 24, CTOR0));
+                } else {
+                    e2e_put_insn(sa + 0,  h_enc_adrp(8, sa + 0, GUARD_A));
+                    e2e_put_insn(sa + 4,  h_enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                    e2e_put_insn(sa + 8,  h_enc_adrp(1, sa + 8, g_e2e_cal.str_rva));
+                    e2e_put_insn(sa + 12, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+                    e2e_put_insn(sa + 16, h_enc_bl(sa + 16, CTOR0));
+                    e2e_put_insn(sa + 20, h_enc_add_imm(0, 8, 0x40u)); /* AFTER BL */
+                }
+
+                pthread_mutex_lock(&g_lock);
+                memset(g_procs, 0, sizeof(g_procs));
+                g_proc_count = 1;
+                g_procs[0].pid = 8110; g_procs[0].start_time_us = 303030ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+                pthread_mutex_unlock(&g_lock);
+
+                run_uncensor_target_with_ops(8110, 303030ULL, CNWOW_FLAVOR_RETAIL, fix3, &ops, cdir, cfile, my_uid);
+                assert(g_e2e_cal.last_attempts == 1);
+                assert(!lookup_offset_locked(info3.uuid_str, &rva, &cptr));
+                assert(read_file_bytes(cfile, chk_tsv, sizeof(chk_tsv), &chk_len));
+                assert(chk_len == base_len && memcmp(chk_tsv, base_tsv, base_len) == 0);
+            }
+        }
+
+        /* Only A with unrelated ADD X9 (GUARD_A+0x20) + real X0 (GUARD_A+0x40) ->
+         * MUST persist exact A (GUARD_A + 0x40 + 0xC8 = 0x90208) and survive disk reload! */
+        snprintf(g_e2e_cal.fix_path, sizeof(g_e2e_cal.fix_path), "%s", fix4);
+        g_e2e_cal.live_pid = 8111;
+        g_e2e_cal.live_start_us = 404040ULL;
+        memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+        e2e_emit_simple_ctor(CTOR0);
+        e2e_put_insn(SITE0 + 0,  h_enc_adrp(8, SITE0 + 0, GUARD_A));
+        e2e_put_insn(SITE0 + 4,  h_enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+        e2e_put_insn(SITE0 + 8,  h_enc_add_imm(9, 8, 0x20u));  /* unrelated X9 */
+        e2e_put_insn(SITE0 + 12, h_enc_add_imm(0, 8, 0x40u));  /* real X0 = GUARD_A + 0x40 */
+        e2e_put_insn(SITE0 + 16, h_enc_adrp(1, SITE0 + 16, g_e2e_cal.str_rva));
+        e2e_put_insn(SITE0 + 20, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+        e2e_put_insn(SITE0 + 24, h_enc_bl(SITE0 + 24, CTOR0));
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 8111; g_procs[0].start_time_us = 404040ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(8111, 404040ULL, CNWOW_FLAVOR_RETAIL, fix4, &ops, cdir, cfile, my_uid);
+        assert(g_e2e_cal.last_attempts == 1);
+        assert(g_e2e_cal.pin_calls == 0);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(lookup_offset_locked(info4.uuid_str, &rva, &cptr) &&
+               rva == GUARD_A + 0x40ULL + 0xC8ULL && cptr == GUARD_A + 0x40ULL + 0x10ULL);
+        assert(!lookup_offset_locked(info3.uuid_str, &rva, &cptr));
+        assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", fix3, fix4);
+        assert(system(cmd) == 0);
+    }
 
     g_proc_count = 0;
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix1, fix2);

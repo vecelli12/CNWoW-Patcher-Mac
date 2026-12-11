@@ -189,12 +189,14 @@ typedef struct {
     uint64_t cvar_ptr_rva;
 } cnwow_cal_candidate_t;
 
-/* Reduce all qualified calibration candidates into a single order-independent result:
- *  returns  1 and sets *out_idx if unique (or all candidates agree on obj_rva/uncensor_rva/cvar_ptr_rva)
+/* Reduce parsed calibration candidates into a single order-independent result:
+ *  returns  1 and sets *out_idx if unique (or all parsed candidates agree on obj_rva/uncensor_rva/cvar_ptr_rva)
  *             and neither truncated nor incomplete,
  *  returns  0 if count == 0 and !truncated and !incomplete,
- *  returns -1 (fail-closed) on candidate conflict (terminal), capacity truncation (terminal),
- *             or incomplete read of required text/candidate input (retryable). */
+ *  returns -1 (fail-closed) on conflict among parsed candidates (terminal; takes priority over
+ *             truncated/incomplete within the already-parsed set — note cnwow_calibrate_scan_with_reader()
+ *             halts early on >256 reference overflow before per-ref parsing, also terminal),
+ *             capacity truncation (terminal), or incomplete read of required text/candidate input (retryable). */
 int cnwow_cal_select_unique_candidate_ex(
     const cnwow_cal_candidate_t *cands,
     int count,
@@ -228,8 +230,8 @@ typedef struct {
     bool cur_default_readable;  /* true iff cnwow_vm_read succeeded for cur_default_val */
     int32_t cur_cvar_val;       /* Live CVar int value at [cvar_ptr + 0x14], or -1 if unreadable */
     uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
-    uint32_t unread_text_pages; /* Unreadable 16KB pages encountered in __text fallback scan (0 on success) */
-    bool terminal_error;        /* true ONLY for deterministic structural rejections (conflict / >256 refs) */
+    uint32_t unread_text_pages; /* Unique unreadable 16KB pages in __text fallback scan (0 on success) */
+    bool terminal_error;        /* true ONLY for deterministic structural rejections (conflict / unproven callsite / >256 refs) */
     char error[256];
 } cnwow_calibration_t;
 

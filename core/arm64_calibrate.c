@@ -57,6 +57,8 @@ static int find_override_archive_refs_with_reader(
     int found = 0;
     uint32_t ret_cnt = 0;
     uint32_t failed_pages = 0;
+    /* Deduplicate failed 16KB pages across the 64-byte chunk overlap (spans at most 2 pages) */
+    uint64_t recent_failed_pages[2] = { UINT64_MAX, UINT64_MAX };
 
     for (uint64_t off = 0; off < bin->text_sect_size; off += CHUNK_BYTES) {
         size_t chunk = (size_t)((bin->text_sect_size - off < CHUNK_BYTES) ? (bin->text_sect_size - off) : CHUNK_BYTES);
@@ -78,7 +80,12 @@ static int find_override_archive_refs_with_reader(
                 size_t to_boundary = (size_t)(0x4000ULL - ((base + page_rva) & 0x3FFFULL));
                 size_t plen = (read_len - p < to_boundary) ? (read_len - p) : to_boundary;
                 if (!read_fn(read_ctx, base + page_rva, buf + p, plen)) {
-                    failed_pages++;
+                    uint64_t cur_page = (base + page_rva) & ~0x3FFFULL;
+                    if (cur_page != recent_failed_pages[0] && cur_page != recent_failed_pages[1]) {
+                        failed_pages++;
+                        recent_failed_pages[0] = recent_failed_pages[1];
+                        recent_failed_pages[1] = cur_page;
+                    }
                 }
                 p += plen;
             }
@@ -466,13 +473,26 @@ static uint32_t arm64_written_gpr_mask(uint32_t insn) {
         return 0x7fffffffu; /* fail-closed on unknown load/store encoding */
     }
 
-    /* 5. Scalar FP / Advanced SIMD (op0 = x111): FP-to-GPR & UMOV/SMOV write Rd; others touch V regs only */
+    /* 5. Scalar FP / Advanced SIMD (op0 = x111):
+     *    - 0x1e/0x9e (both bit21=0 fixed-point FCVTZS/FCVTZU and bit21=1 unscaled FCVT/FMOV/FJCVTZS): write Rd
+     *    - 0x0e/0x4e SMOV/UMOV: write Rd; other known ARMv8 vector-only FP/SIMD groups write V regs only
+     *    - Reserved / unallocated / unknown op0=x111 top-byte encodings: fail-closed (0x7fffffffu) */
     if ((insn & 0x0e000000u) == 0x0e000000u) {
-        if ((insn & 0x5f200000u) == 0x1e200000u || (insn & 0xbf20ec00u) == 0x0e002c00u) {
+        if ((insn & 0x7f000000u) == 0x1e000000u || (insn & 0xbf20ec00u) == 0x0e002c00u) {
             int rd = (int)(insn & 0x1fu);
             return (rd < 31) ? (1u << rd) : 0u;
         }
-        return 0u;
+        uint32_t top8 = insn >> 24;
+        if (top8 == 0x0eu || top8 == 0x0fu ||
+            top8 == 0x1fu ||
+            top8 == 0x2eu || top8 == 0x2fu ||
+            top8 == 0x4eu || top8 == 0x4fu ||
+            top8 == 0x5eu || top8 == 0x5fu ||
+            top8 == 0x6eu || top8 == 0x6fu ||
+            top8 == 0x7eu || top8 == 0x7fu) {
+            return 0u; /* known ARMv8 vector/FP-only encodings (never write GPRs) */
+        }
+        return 0x7fffffffu; /* fail-closed on reserved/unknown x111 encodings */
     }
 
     return 0x7fffffffu; /* fail-closed on UDF / SVE / SME / reserved */
@@ -704,6 +724,9 @@ static bool format_cal_reject_reason(cal_reject_t rej, int read_n, int max_n, ch
  *  - Covers all direct [base_reg, ...] stores: STP/STNP (GP & SIMD), STR/STUR/STTR (B/H/W/X/S/D/Q),
  *    STLUR* (ARMv8.4-RCPC2), register-offset stores [base_reg, Xm] (fail-closed), atomics
  *    (LDADD/SWP/etc.), exclusive/CAS stores, and SIMD ST1..ST4 structures.
+ *  - Also checked against the alternate stack base (SP <-> X29) in `is_stack_canary_epilogue_guard()`
+ *    whenever the linear prologue establishes a static `X29 = SP + delta` frame relation that stays
+ *    constant through the epilogue reload.
  *  - Indirect stores via non-stack pointers (e.g. [X0/X19] writing `this` fields) and calls (BL/BLR)
  *    are intentionally NOT rejected: real C++ base constructors always write `this` and call helpers,
  *    and the soundness of "every returning path returns X0" rests on the independent noreturn trap
@@ -870,6 +893,26 @@ bool cnwow_insn_block_is_noreturn_trap(const uint32_t *insns, int n) {
     return insn_block_is_noreturn_trap_internal(insns, n, NULL);
 }
 
+static void update_fp_sp_rel(uint32_t pinsn, bool *has_rel, int64_t *fp_minus_sp) {
+    if ((pinsn & 0xff8003ffu) == 0x910003fdu) { /* ADD X29, SP, #uimm12[, LSL #12] (incl. MOV X29, SP) */
+        uint32_t sh = (pinsn >> 22) & 1u;
+        *fp_minus_sp = (int64_t)(((pinsn >> 10) & 0xfffu) << (sh ? 12 : 0));
+        *has_rel = true;
+    } else if ((pinsn & 0xff8003ffu) == 0xd10003fdu) { /* SUB X29, SP, #uimm12[, LSL #12] */
+        uint32_t sh = (pinsn >> 22) & 1u;
+        *fp_minus_sp = -(int64_t)(((pinsn >> 10) & 0xfffu) << (sh ? 12 : 0));
+        *has_rel = true;
+    } else if (*has_rel && (pinsn & 0xff8003ffu) == 0xd10003ffu) { /* SUB SP, SP, #uimm12[, LSL #12] */
+        uint32_t sh = (pinsn >> 22) & 1u;
+        *fp_minus_sp += (int64_t)(((pinsn >> 10) & 0xfffu) << (sh ? 12 : 0));
+    } else if (*has_rel && (pinsn & 0xff8003ffu) == 0x910003ffu) { /* ADD SP, SP, #uimm12[, LSL #12] */
+        uint32_t sh = (pinsn >> 22) & 1u;
+        *fp_minus_sp -= (int64_t)(((pinsn >> 10) & 0xfffu) << (sh ? 12 : 0));
+    } else if (arm64_modifies_stack_base(pinsn, 29) || arm64_modifies_stack_base(pinsn, 31)) {
+        *has_rel = false;
+    }
+}
+
 /*
  * Verify Apple Clang's standard arm64 stack-protector epilogue check (resilient to Clang instruction
  * scheduling interleaving unrelated non-clobbering instructions within the same linear basic block):
@@ -991,6 +1034,10 @@ static bool is_stack_canary_epilogue_guard(
     memset(pro_regs, 0, sizeof(pro_regs));
     bool prologue_matched = false;
     int pro_store_idx = -1;
+    bool cur_has_fp_sp = false;
+    int64_t cur_fp_minus_sp = 0; /* live X29 - SP across straight-line prologue [0 .. linear_end) */
+    bool pro_has_fp_sp = false;
+    int64_t pro_fp_minus_sp = 0; /* snapshot of X29 - SP at final pro_store_idx */
     for (int p = 0; p < linear_end; p++) {
         int st_reg = -1, st_base = -1;
         int32_t st_off = 0;
@@ -1000,22 +1047,58 @@ static bool is_stack_canary_epilogue_guard(
                                 pro_regs[st_reg].page == epi_page &&
                                 pro_regs[st_reg].got_off == epi_got_off);
             pro_store_idx = p;
+            pro_has_fp_sp = cur_has_fp_sp;
+            pro_fp_minus_sp = cur_fp_minus_sp;
         }
+        update_fp_sp_rel(insns[p], &cur_has_fp_sp, &cur_fp_minus_sp);
         step_canary_reg_state(insns[p], callee_rva + (uint64_t)p * 4ULL, p, pro_regs, false);
     }
     if (!prologue_matched || pro_store_idx < 0) return false;
 
+    /* Check whether the alternate stack base (SP <-> X29) stays constant after the straight-line
+     * prologue [linear_end .. epi_slot_load_idx). Inside (pro_store_idx .. linear_end) we track
+     * exact straight-line updates to X29 - SP; after linear_end we rely on the relation only when
+     * both epi_base and other_base remain unmodified through epi_slot_load_idx. */
+    int other_base = (epi_base == 29) ? 31 : 29;
+    bool other_const_after_linear = true;
+    for (int i = linear_end; i < epi_slot_load_idx; i++) {
+        if (arm64_modifies_stack_base(insns[i], other_base)) {
+            other_const_after_linear = false;
+            break;
+        }
+    }
+
+    bool live_has_fp_sp = pro_has_fp_sp;
+    int64_t live_fp_minus_sp = pro_fp_minus_sp;
+    update_fp_sp_rel(insns[pro_store_idx], &live_has_fp_sp, &live_fp_minus_sp);
+
     /* Ensure neither the stack base register (SP/X29) is modified before CMP, nor any direct
-     * [SP/X29, ...] store overlaps the 8-byte canary slot [epi_off, epi_off + 8) before reload. */
+     * [epi_base, ...] (or equivalent static cross-base [SP]/[X29]) store overlaps [epi_off, epi_off + 8). */
     for (int i = pro_store_idx + 1; i < cmp_idx; i++) {
         if (arm64_modifies_stack_base(insns[i], epi_base)) {
             if (out_reject) *out_reject = CAL_REJ_CALLEE_SLOT_CLOBBERED;
             return false;
         }
-        if (i < epi_slot_load_idx &&
-            arm64_stack_store_may_overlap_slot(insns[i], epi_base, epi_off)) {
-            if (out_reject) *out_reject = CAL_REJ_CALLEE_SLOT_CLOBBERED;
-            return false;
+        if (i == linear_end && !other_const_after_linear) {
+            live_has_fp_sp = false;
+        }
+        if (i < epi_slot_load_idx) {
+            bool cross_overlap = false;
+            if (live_has_fp_sp) {
+                int64_t other_off = (epi_base == 29)
+                                        ? ((int64_t)epi_off + live_fp_minus_sp)
+                                        : ((int64_t)epi_off - live_fp_minus_sp);
+                if (other_off >= INT32_MIN && other_off <= INT32_MAX) {
+                    cross_overlap = arm64_stack_store_may_overlap_slot(insns[i], other_base, (int32_t)other_off);
+                }
+            }
+            if (arm64_stack_store_may_overlap_slot(insns[i], epi_base, epi_off) || cross_overlap) {
+                if (out_reject) *out_reject = CAL_REJ_CALLEE_SLOT_CLOBBERED;
+                return false;
+            }
+        }
+        if (i < linear_end) {
+            update_fp_sp_rel(insns[i], &live_has_fp_sp, &live_fp_minus_sp);
         }
     }
 
@@ -1508,6 +1591,185 @@ int cnwow_cal_select_unique_candidate(
         cands, count, truncated, false, out_idx, NULL, errbuf, errcap);
 }
 
+typedef enum {
+    CS_REG_UNKNOWN  = 0,
+    CS_REG_PAGE     = 1, /* ADRP page RVA */
+    CS_REG_DATA_PTR = 2, /* concrete RVA inside [data_rva_start, data_rva_end) with provenance guard_rva */
+    CS_REG_STR_PTR  = 3, /* concrete override_str_rva */
+} cs_reg_kind_t;
+
+typedef struct {
+    cs_reg_kind_t kind;
+    uint64_t val;        /* page (PAGE), obj/guard RVA (DATA_PTR), or override_str_rva (STR_PTR) */
+    uint64_t guard_rva;  /* root ADRP+ADD __DATA RVA before optional object offset (DATA_PTR) */
+} cs_reg_t;
+
+static bool cs_reg_equal(const cs_reg_t *a, const cs_reg_t *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == CS_REG_UNKNOWN) return true;
+    if (a->val != b->val) return false;
+    if (a->kind == CS_REG_DATA_PTR && a->guard_rva != b->guard_rva) return false;
+    return true;
+}
+
+static void step_callsite_insn(
+    uint32_t insn,
+    uint64_t pc_rva,
+    const cnwow_binary_info_t *bin,
+    cs_reg_t regs[31]
+) {
+    int rd = -1, src = -1;
+    uint64_t page = 0;
+    if (decode_adrp(insn, pc_rva, &rd, &page)) {
+        if (rd >= 0 && rd < 31) {
+            regs[rd].kind = CS_REG_PAGE;
+            regs[rd].val = page;
+            regs[rd].guard_rva = 0;
+        }
+        return;
+    }
+    if (decode_arm64_mov64(insn, &rd, &src)) {
+        regs[rd] = regs[src];
+        return;
+    }
+    /* ADD (immediate) 64-bit: 1001 0001 sh(1) imm12(12) rn(5) rd(5) */
+    if ((insn & 0xff800000u) == 0x91000000u) {
+        int dst = (int)(insn & 0x1fu);
+        int rn = (int)((insn >> 5) & 0x1fu);
+        uint32_t imm12 = (insn >> 10) & 0xfffu;
+        uint32_t sh = (insn >> 22) & 1u;
+        if (dst >= 31) return; /* ADD SP, ... does not modify X0..X30 */
+        uint64_t add_val = ((uint64_t)imm12) << (sh ? 12 : 0);
+        cs_reg_t next;
+        memset(&next, 0, sizeof(next));
+        if (rn < 31) {
+            cs_reg_t base_reg = regs[rn];
+            if (base_reg.kind == CS_REG_PAGE && sh == 0u && UINT64_MAX - base_reg.val >= add_val) {
+                uint64_t cand = base_reg.val + add_val;
+                if (cand == bin->override_str_rva) {
+                    next.kind = CS_REG_STR_PTR;
+                    next.val = cand;
+                } else if (cand >= bin->data_rva_start && cand < bin->data_rva_end) {
+                    next.kind = CS_REG_DATA_PTR;
+                    next.val = cand;
+                    next.guard_rva = cand;
+                }
+            } else if (base_reg.kind == CS_REG_DATA_PTR && UINT64_MAX - base_reg.val >= add_val) {
+                uint64_t cand = base_reg.val + add_val;
+                if (cand >= bin->data_rva_start && cand < bin->data_rva_end) {
+                    next.kind = CS_REG_DATA_PTR;
+                    next.val = cand;
+                    next.guard_rva = base_reg.guard_rva;
+                }
+            } else if (base_reg.kind == CS_REG_STR_PTR && add_val == 0ULL) {
+                next = base_reg;
+            }
+        }
+        regs[dst] = next;
+        return;
+    }
+
+    /* All other instructions (including intervening BL/BLR): clear written GPRs fail-closed */
+    uint32_t wmask = arm64_written_gpr_mask(insn);
+    for (int r = 0; r < 31; r++) {
+        if ((wmask & (1u << r)) != 0u) {
+            regs[r].kind = CS_REG_UNKNOWN;
+            regs[r].val = 0;
+            regs[r].guard_rva = 0;
+        }
+    }
+}
+
+#define CNWOW_CAL_WIN_MAX (CNWOW_CAL_REF_BEFORE_INSNS + CNWOW_CAL_REF_AFTER_INSNS)
+
+static void meet_callsite_state(
+    bool *has_pred,
+    cs_reg_t dst[31],
+    const cs_reg_t src[31]
+) {
+    if (!*has_pred) {
+        memcpy(dst, src, sizeof(cs_reg_t) * 31u);
+        *has_pred = true;
+        return;
+    }
+    for (int r = 0; r < 31; r++) {
+        if (!cs_reg_equal(&dst[r], &src[r])) {
+            dst[r].kind = CS_REG_UNKNOWN;
+            dst[r].val = 0;
+            dst[r].guard_rva = 0;
+        }
+    }
+}
+
+/*
+ * Forward abstract evaluation of GPRs X0..X30 strictly up to `bl_idx` (never reading past `bl_idx`):
+ *  - Tracks ADRP + ADD (into __DATA or overrideArchive) and 64-bit MOV/ADD propagation across
+ *    callee-saved registers (X19..X28 survive intervening BL/BLR; X0..X18, X30 are wiped).
+ *  - Performs an exact forward dataflow meet over intra-window branches so conditional bypasses
+ *    (e.g. CBZ jumping over ADD X0 onto BL) invalidate diverging registers to CS_REG_UNKNOWN, while
+ *    non-mutating diamonds (e.g. computing W2) preserve dominating callee-saved registers.
+ *  - Resets state at loop headers (backward branch targets) and after RET/BR/B terminators.
+ */
+static void eval_callsite_regs(
+    const uint32_t *insns,
+    int win_n,
+    uint64_t win_start,
+    int bl_idx,
+    const cnwow_binary_info_t *bin,
+    cs_reg_t out_regs[31]
+) {
+    memset(out_regs, 0, sizeof(cs_reg_t) * 31u);
+    if (!insns || !bin || bl_idx <= 0 || bl_idx >= win_n || win_n > CNWOW_CAL_WIN_MAX) return;
+
+    bool is_loop_hdr[CNWOW_CAL_WIN_MAX];
+    bool has_pred[CNWOW_CAL_WIN_MAX];
+    cs_reg_t node_in[CNWOW_CAL_WIN_MAX][31];
+    memset(is_loop_hdr, 0, sizeof(is_loop_hdr));
+    memset(has_pred, 0, sizeof(has_pred));
+    memset(node_in, 0, sizeof(node_in));
+
+    for (int j = 0; j < win_n; j++) {
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insns[j], j, &tgt, NULL)) {
+            if (tgt >= 0 && tgt <= (int64_t)j && tgt <= (int64_t)bl_idx) {
+                is_loop_hdr[(int)tgt] = true;
+            }
+        }
+    }
+
+    has_pred[0] = true;
+    for (int i = 0; i < bl_idx; i++) {
+        if (!has_pred[i] || is_loop_hdr[i]) {
+            memset(node_in[i], 0, sizeof(node_in[i]));
+            has_pred[i] = true;
+        }
+        cs_reg_t cur[31];
+        memcpy(cur, node_in[i], sizeof(cur));
+
+        uint32_t insn = insns[i];
+        if (is_arm64_ret(insn) || is_arm64_indirect_br(insn)) {
+            continue;
+        }
+        int64_t tgt = 0;
+        if (arm64_decode_branch_target(insn, i, &tgt, NULL)) {
+            bool is_uncond_b = ((insn & 0xfc000000u) == 0x14000000u);
+            if (tgt > (int64_t)i && tgt <= (int64_t)bl_idx) {
+                meet_callsite_state(&has_pred[(int)tgt], node_in[(int)tgt], cur);
+            }
+            if (!is_uncond_b) {
+                meet_callsite_state(&has_pred[i + 1], node_in[i + 1], cur);
+            }
+            continue;
+        }
+        step_callsite_insn(insn, win_start + (uint64_t)i * 4ULL, bin, cur);
+        meet_callsite_state(&has_pred[i + 1], node_in[i + 1], cur);
+    }
+
+    if (has_pred[bl_idx] && !is_loop_hdr[bl_idx]) {
+        memcpy(out_regs, node_in[bl_idx], sizeof(cs_reg_t) * 31u);
+    }
+}
+
 bool cnwow_calibrate_scan_with_reader(
     cnwow_vm_read_fn_t read_fn,
     void *read_ctx,
@@ -1549,9 +1811,7 @@ bool cnwow_calibrate_scan_with_reader(
         return false;
     }
 
-    uint64_t data_page_lo = bin->data_rva_start & ~0xFFFULL;
-    uint64_t data_page_hi = (bin->data_rva_end + 0xFFFULL) & ~0xFFFULL;
-    uint64_t text_end     = bin->text_sect_rva + bin->text_sect_size;
+    uint64_t text_end = bin->text_sect_rva + bin->text_sect_size;
     uint64_t last_fail_obj_rva = 0;
     uint64_t last_fail_ctor_rva = 0;
     uint64_t last_fail_callee_rva = 0;
@@ -1561,6 +1821,9 @@ bool cnwow_calibrate_scan_with_reader(
 
     bool incomplete = (failed_pages > 0);
     int unread_ref_cnt = 0;
+    bool unproven_callsite = false;
+    uint64_t last_unproven_ref_rva = 0;
+    uint64_t last_unproven_ctor_rva = 0;
 
     cnwow_cal_candidate_t matched[CNWOW_CAL_MAX_REFS];
     int matched_cnt = 0;
@@ -1569,7 +1832,7 @@ bool cnwow_calibrate_scan_with_reader(
         uint64_t ref_rva = refs[r].ref_rva;
         const int BEFORE = CNWOW_CAL_REF_BEFORE_INSNS;
         const int AFTER  = CNWOW_CAL_REF_AFTER_INSNS;
-        uint32_t insns[CNWOW_CAL_REF_BEFORE_INSNS + CNWOW_CAL_REF_AFTER_INSNS];
+        uint32_t insns[CNWOW_CAL_WIN_MAX];
         uint64_t win_start = (ref_rva > (uint64_t)BEFORE * 4) ? (ref_rva - (uint64_t)BEFORE * 4) : bin->text_sect_rva;
         if (win_start < bin->text_sect_rva) win_start = bin->text_sect_rva;
         uint64_t win_avail = (text_end > win_start) ? ((text_end - win_start) / 4ULL) : 0ULL;
@@ -1581,183 +1844,193 @@ bool cnwow_calibrate_scan_with_reader(
             continue;
         }
 
-        int center = (int)((ref_rva - win_start) / 4);
-        if (center < 0 || center >= win_n) {
+        int center = (int)((ref_rva - win_start) / 4ULL);
+        int add_idx = (refs[r].add_rva >= win_start) ? (int)((refs[r].add_rva - win_start) / 4ULL) : -1;
+        if (center < 0 || center >= win_n || add_idx <= center || add_idx >= win_n) {
             incomplete = true;
             unread_ref_cnt++;
             continue;
         }
 
-        /* 1. Walk backwards from ref_rva to find ADRP+ADD into __DATA (guard/object base) */
-        uint64_t guard_rva = 0;
-        int guard_reg = -1;
-        int guard_add_idx = -1;
-        for (int i = center - 1; i >= 0; i--) {
-            int rd = 0;
-            uint64_t page = 0;
-            uint64_t pc = win_start + (uint64_t)i * 4;
-            if (!decode_adrp(insns[i], pc, &rd, &page)) continue;
-            if (page < data_page_lo || page >= data_page_hi) continue;
-            int max_k = (i + 6 < center) ? (i + 6) : center;
-            for (int k = i + 1; k < max_k; k++) {
-                uint32_t next = insns[k];
-                if ((next & 0xffc00000u) == 0x91000000u && ((int)((next >> 5) & 0x1fu) == rd)) {
-                    uint64_t off = (next >> 10) & 0xfffu;
-                    uint64_t cand = page + off;
-                    if (cand >= bin->data_rva_start && cand < bin->data_rva_end) {
-                        guard_rva = cand;
-                        guard_reg = (int)(next & 0x1fu);
-                        guard_add_idx = k;
-                        break;
-                    }
-                }
-            }
-            if (guard_rva != 0) break;
-        }
-        if (guard_rva == 0) continue;
-
-        /* 2. Check for ADD xObj, xGuard, #obj_off between guard_add_idx and center+8 */
-        uint64_t obj_rva = guard_rva;
-        int obj_search_end = (center + 8 < win_n) ? (center + 8) : win_n;
-        for (int i = guard_add_idx + 1; i < obj_search_end; i++) {
-            uint32_t insn = insns[i];
-            if ((insn & 0xffc00000u) == 0x91000000u) {
-                int rn = (int)((insn >> 5) & 0x1fu);
-                uint32_t imm12 = (insn >> 10) & 0xfffu;
-                if (rn == guard_reg && imm12 > 0 && imm12 <= 0x200) {
-                    obj_rva = guard_rva + imm12;
-                    break;
-                }
-            }
-        }
-
-        /* 3. Walk forwards from ref_rva to find BL <CVarBool::CVarBool> */
-        uint64_t ctor_rva = 0;
-        int bl_end = (center + 16 < win_n) ? (center + 16) : win_n;
-        for (int i = center + 1; i < bl_end; i++) {
-            uint32_t insn = insns[i];
-            if ((insn & 0xfc000000u) == 0x94000000u) {
-                int32_t imm26 = (int32_t)(insn & 0x03ffffffu);
-                if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
-                uint64_t pc = win_start + (uint64_t)i * 4;
-                ctor_rva = pc + ((uint64_t)(int64_t)imm26 << 2);
+        /* Walk forwards from add_idx to locate direct BL <CVarBool::CVarBool>, evaluating X0/X1
+         * provenance strictly up to each BL (never reading instructions past bl_idx). */
+        int bl_end = (add_idx + 16 < win_n) ? (add_idx + 16) : win_n;
+        bool seen_bl_after_add = false;
+        for (int bl_idx = add_idx + 1; bl_idx < bl_end; bl_idx++) {
+            uint32_t binsn = insns[bl_idx];
+            if (is_arm64_ret(binsn) || is_arm64_indirect_br(binsn)) {
                 break;
             }
-        }
-        if (ctor_rva == 0 || ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
-            continue;
-        }
+            if ((binsn & 0xfc000000u) == 0x14000000u) {
+                int64_t btgt = 0;
+                if (!arm64_decode_branch_target(binsn, bl_idx, &btgt, NULL) ||
+                    btgt <= (int64_t)add_idx || btgt >= (int64_t)bl_end) {
+                    break;
+                }
+                continue;
+            }
+            if ((binsn & 0xfc000000u) != 0x94000000u) continue;
 
-        /* 4. Read up to CNWOW_CAL_MAX_CTOR_INSNS of ctor; if it makes a direct first BL with proven
-         *    X0 == this, read up to CNWOW_CAL_MAX_CALLEE_INSNS of that callee (and up to
-         *    CNWOW_CAL_MAX_COLD_INSNS of any stack-canary cold BL target) to independently verify
-         *    object identity & noreturn termination. */
-        uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
-        int ctor_n = (ctor_avail > (uint64_t)CNWOW_CAL_MAX_CTOR_INSNS) ? CNWOW_CAL_MAX_CTOR_INSNS : (int)ctor_avail;
-        uint32_t ctor_insns[CNWOW_CAL_MAX_CTOR_INSNS];
-        if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
-            !read_fn(read_ctx, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
-            incomplete = true;
-            unread_ref_cnt++;
-            continue;
-        }
+            int32_t bl_imm26 = (int32_t)(binsn & 0x03ffffffu);
+            if (bl_imm26 & 0x02000000) bl_imm26 |= (int32_t)0xfc000000u;
+            uint64_t bl_pc = win_start + (uint64_t)bl_idx * 4ULL;
+            uint64_t ctor_rva = bl_pc + ((uint64_t)(int64_t)bl_imm26 << 2);
+            if (ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
+                seen_bl_after_add = true;
+                continue;
+            }
 
-        int first_bl_idx = -1;
-        cal_reject_t ctor_rej = CAL_REJ_NONE;
-        cal_reject_t callee_rej = CAL_REJ_NONE;
-        uint64_t cur_callee_rva = 0;
-        int cur_callee_n = 0;
-        int cur_cold_n = 0;
-        bool cand_read_failed = false;
+            cs_reg_t cs_regs[31];
+            eval_callsite_regs(insns, win_n, win_start, bl_idx, bin, cs_regs);
+            bool x1_is_str = (cs_regs[1].kind == CS_REG_STR_PTR &&
+                              cs_regs[1].val == bin->override_str_rva);
+            bool has_str_any = false;
+            bool has_str_callee_saved = false;
+            for (int reg_i = 0; reg_i < 31; reg_i++) {
+                if (cs_regs[reg_i].kind == CS_REG_STR_PTR &&
+                    cs_regs[reg_i].val == bin->override_str_rva) {
+                    has_str_any = true;
+                    if (reg_i >= 19 && reg_i <= 28) has_str_callee_saved = true;
+                }
+            }
 
-        uint32_t field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, false, &first_bl_idx, &ctor_rej);
-        if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
-            uint32_t bl_insn = ctor_insns[first_bl_idx];
-            int32_t imm26 = (int32_t)(bl_insn & 0x03ffffffu);
-            if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
-            uint64_t bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
-            uint64_t callee_rva = bl_pc + ((uint64_t)(int64_t)imm26 << 2);
-            cur_callee_rva = callee_rva;
-            if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
-                (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
-                uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
-                int callee_n = (callee_avail > (uint64_t)CNWOW_CAL_MAX_CALLEE_INSNS)
-                                   ? CNWOW_CAL_MAX_CALLEE_INSNS : (int)callee_avail;
-                cur_callee_n = callee_n;
-                uint32_t callee_insns[CNWOW_CAL_MAX_CALLEE_INSNS];
-                if (callee_n <= 0 ||
-                    !read_fn(read_ctx, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
-                    cand_read_failed = true;
-                } else {
-                    uint64_t cold_target_rva = 0;
-                    bool callee_ok = callee_returns_arg0_internal(
-                        callee_insns, callee_n, callee_rva, NULL, 0, &cold_target_rva, &callee_rej);
-                    if (!callee_ok &&
-                        cold_target_rva != 0 &&
-                        cold_target_rva >= bin->text_sect_rva &&
-                        cold_target_rva < text_end &&
-                        (cold_target_rva & 3ULL) == 0 &&
-                        UINT64_MAX - base >= cold_target_rva) {
-                        uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
-                        int cold_n = (cold_avail > (uint64_t)CNWOW_CAL_MAX_COLD_INSNS)
-                                         ? CNWOW_CAL_MAX_COLD_INSNS : (int)cold_avail;
-                        cur_cold_n = cold_n;
-                        uint32_t cold_insns[CNWOW_CAL_MAX_COLD_INSNS];
-                        if (cold_n <= 0 ||
-                            !read_fn(read_ctx, base + cold_target_rva, cold_insns,
-                                     (size_t)cold_n * sizeof(uint32_t))) {
-                            cand_read_failed = true;
-                        } else {
-                            callee_ok = callee_returns_arg0_internal(
-                                callee_insns, callee_n, callee_rva, cold_insns, cold_n, NULL, &callee_rej);
+            bool inspect_bl = x1_is_str || (!seen_bl_after_add && (refs[r].reg == 1 || has_str_any));
+            if (!inspect_bl) {
+                seen_bl_after_add = true;
+                if (!has_str_callee_saved) break;
+                continue;
+            }
+
+            /* Read up to CNWOW_CAL_MAX_CTOR_INSNS of ctor; if it makes a direct first BL with proven
+             * X0 == this, read up to CNWOW_CAL_MAX_CALLEE_INSNS of that callee (and up to
+             * CNWOW_CAL_MAX_COLD_INSNS of any stack-canary cold BL target) to independently verify
+             * object identity & noreturn termination. */
+            uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
+            int ctor_n = (ctor_avail > (uint64_t)CNWOW_CAL_MAX_CTOR_INSNS) ? CNWOW_CAL_MAX_CTOR_INSNS : (int)ctor_avail;
+            uint32_t ctor_insns[CNWOW_CAL_MAX_CTOR_INSNS];
+            if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
+                !read_fn(read_ctx, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
+                incomplete = true;
+                unread_ref_cnt++;
+                break;
+            }
+
+            int first_bl_idx = -1;
+            cal_reject_t ctor_rej = CAL_REJ_NONE;
+            cal_reject_t callee_rej = CAL_REJ_NONE;
+            uint64_t cur_callee_rva = 0;
+            int cur_callee_n = 0;
+            int cur_cold_n = 0;
+            bool cand_read_failed = false;
+
+            uint32_t field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, false, &first_bl_idx, &ctor_rej);
+            if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
+                uint32_t first_bl_insn = ctor_insns[first_bl_idx];
+                int32_t callee_imm26 = (int32_t)(first_bl_insn & 0x03ffffffu);
+                if (callee_imm26 & 0x02000000) callee_imm26 |= (int32_t)0xfc000000u;
+                uint64_t first_bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
+                uint64_t callee_rva = first_bl_pc + ((uint64_t)(int64_t)callee_imm26 << 2);
+                cur_callee_rva = callee_rva;
+                if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
+                    (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
+                    uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
+                    int callee_n = (callee_avail > (uint64_t)CNWOW_CAL_MAX_CALLEE_INSNS)
+                                       ? CNWOW_CAL_MAX_CALLEE_INSNS : (int)callee_avail;
+                    cur_callee_n = callee_n;
+                    uint32_t callee_insns[CNWOW_CAL_MAX_CALLEE_INSNS];
+                    if (callee_n <= 0 ||
+                        !read_fn(read_ctx, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
+                        cand_read_failed = true;
+                    } else {
+                        uint64_t cold_target_rva = 0;
+                        bool callee_ok = callee_returns_arg0_internal(
+                            callee_insns, callee_n, callee_rva, NULL, 0, &cold_target_rva, &callee_rej);
+                        if (!callee_ok &&
+                            cold_target_rva != 0 &&
+                            cold_target_rva >= bin->text_sect_rva &&
+                            cold_target_rva < text_end &&
+                            (cold_target_rva & 3ULL) == 0 &&
+                            UINT64_MAX - base >= cold_target_rva) {
+                            uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
+                            int cold_n = (cold_avail > (uint64_t)CNWOW_CAL_MAX_COLD_INSNS)
+                                             ? CNWOW_CAL_MAX_COLD_INSNS : (int)cold_avail;
+                            cur_cold_n = cold_n;
+                            uint32_t cold_insns[CNWOW_CAL_MAX_COLD_INSNS];
+                            if (cold_n <= 0 ||
+                                !read_fn(read_ctx, base + cold_target_rva, cold_insns,
+                                         (size_t)cold_n * sizeof(uint32_t))) {
+                                cand_read_failed = true;
+                            } else {
+                                callee_ok = callee_returns_arg0_internal(
+                                    callee_insns, callee_n, callee_rva, cold_insns, cold_n, NULL, &callee_rej);
+                            }
+                        }
+                        if (!cand_read_failed && callee_ok) {
+                            field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, true, NULL, &ctor_rej);
                         }
                     }
-                    if (!cand_read_failed && callee_ok) {
-                        field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, true, NULL, &ctor_rej);
+                }
+            }
+            if (cand_read_failed) {
+                incomplete = true;
+                unread_ref_cnt++;
+                break;
+            }
+            if (field_off == 0) {
+                last_fail_obj_rva = (cs_regs[0].kind == CS_REG_DATA_PTR) ? cs_regs[0].val : 0ULL;
+                last_fail_ctor_rva = ctor_rva;
+                last_fail_callee_rva = cur_callee_rva;
+                if (callee_rej != CAL_REJ_NONE) {
+                    last_reject = callee_rej;
+                    if (callee_rej == CAL_REJ_COLD_WINDOW_EXHAUSTED) {
+                        last_reject_read_n = cur_cold_n;
+                        last_reject_max_n  = CNWOW_CAL_MAX_COLD_INSNS;
+                    } else {
+                        last_reject_read_n = cur_callee_n;
+                        last_reject_max_n  = CNWOW_CAL_MAX_CALLEE_INSNS;
                     }
-                }
-            }
-        }
-        if (cand_read_failed) {
-            incomplete = true;
-            unread_ref_cnt++;
-            continue;
-        }
-        if (field_off == 0) {
-            last_fail_obj_rva = obj_rva;
-            last_fail_ctor_rva = ctor_rva;
-            last_fail_callee_rva = cur_callee_rva;
-            if (callee_rej != CAL_REJ_NONE) {
-                last_reject = callee_rej;
-                if (callee_rej == CAL_REJ_COLD_WINDOW_EXHAUSTED) {
-                    last_reject_read_n = cur_cold_n;
-                    last_reject_max_n  = CNWOW_CAL_MAX_COLD_INSNS;
                 } else {
-                    last_reject_read_n = cur_callee_n;
-                    last_reject_max_n  = CNWOW_CAL_MAX_CALLEE_INSNS;
+                    last_reject = ctor_rej;
+                    last_reject_read_n = ctor_n;
+                    last_reject_max_n  = CNWOW_CAL_MAX_CTOR_INSNS;
                 }
-            } else {
-                last_reject = ctor_rej;
-                last_reject_read_n = ctor_n;
-                last_reject_max_n  = CNWOW_CAL_MAX_CTOR_INSNS;
+                seen_bl_after_add = true;
+                if (x1_is_str || !has_str_callee_saved) break;
+                continue;
             }
-            continue;
-        }
 
-        uint64_t uncensor_rva = obj_rva + field_off;
-        if (uncensor_rva < bin->data_rva_start || uncensor_rva >= bin->data_rva_end) continue;
+            /* Verified CVarBool::CVarBool call site: BOTH X1 == overrideArchive AND X0 == proven __DATA
+             * pointer (with in-__DATA default field) MUST hold, otherwise fail closed for the entire scan. */
+            if (!x1_is_str || cs_regs[0].kind != CS_REG_DATA_PTR ||
+                UINT64_MAX - cs_regs[0].val < (uint64_t)field_off) {
+                unproven_callsite = true;
+                last_unproven_ref_rva = ref_rva;
+                last_unproven_ctor_rva = ctor_rva;
+                break;
+            }
+            uint64_t obj_rva = cs_regs[0].val;
+            uint64_t guard_rva = cs_regs[0].guard_rva;
+            uint64_t uncensor_rva = obj_rva + (uint64_t)field_off;
+            if (uncensor_rva < bin->data_rva_start || uncensor_rva >= bin->data_rva_end) {
+                unproven_callsite = true;
+                last_unproven_ref_rva = ref_rva;
+                last_unproven_ctor_rva = ctor_rva;
+                break;
+            }
 
-        uint64_t cand_cptr_rva = (UINT64_MAX - obj_rva >= 0x10ULL) ? (obj_rva + 0x10ULL) : 0ULL;
-        uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, cand_cptr_rva);
-        if (matched_cnt < CNWOW_CAL_MAX_REFS) {
-            matched[matched_cnt].str_ref_rva  = ref_rva;
-            matched[matched_cnt].guard_rva    = guard_rva;
-            matched[matched_cnt].obj_rva      = obj_rva;
-            matched[matched_cnt].ctor_rva     = ctor_rva;
-            matched[matched_cnt].field_offset = field_off;
-            matched[matched_cnt].uncensor_rva = uncensor_rva;
-            matched[matched_cnt].cvar_ptr_rva = (cvar_slot_addr != 0) ? cand_cptr_rva : 0ULL;
-            matched_cnt++;
+            uint64_t cand_cptr_rva = (UINT64_MAX - obj_rva >= 0x10ULL) ? (obj_rva + 0x10ULL) : 0ULL;
+            uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, cand_cptr_rva);
+            if (matched_cnt < CNWOW_CAL_MAX_REFS) {
+                matched[matched_cnt].str_ref_rva  = ref_rva;
+                matched[matched_cnt].guard_rva    = guard_rva;
+                matched[matched_cnt].obj_rva      = obj_rva;
+                matched[matched_cnt].ctor_rva     = ctor_rva;
+                matched[matched_cnt].field_offset = field_off;
+                matched[matched_cnt].uncensor_rva = uncensor_rva;
+                matched[matched_cnt].cvar_ptr_rva = (cvar_slot_addr != 0) ? cand_cptr_rva : 0ULL;
+                matched_cnt++;
+            }
+            break;
         }
     }
 
@@ -1765,6 +2038,17 @@ bool cnwow_calibrate_scan_with_reader(
     int sel = cnwow_cal_select_unique_candidate_ex(
         matched, matched_cnt, refs_truncated, incomplete,
         &chosen_idx, &out->terminal_error, out->error, sizeof(out->error));
+    if (sel < 0 && out->terminal_error) {
+        return false;
+    }
+    if (unproven_callsite) {
+        out->terminal_error = true;
+        snprintf(out->error, sizeof(out->error),
+                 "存在无法证实参数来源的 overrideArchive 构造调用 (ref=0x%llX, ctor=0x%llX)，无法确认结果唯一，已拒绝校准",
+                 (unsigned long long)last_unproven_ref_rva,
+                 (unsigned long long)last_unproven_ctor_rva);
+        return false;
+    }
     if (sel < 0) {
         if (incomplete && !out->terminal_error) {
             snprintf(out->error, sizeof(out->error),

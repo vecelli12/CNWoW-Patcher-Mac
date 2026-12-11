@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.1"
+#define HELPER_VER        "2.4.2"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -72,11 +72,18 @@ typedef struct {
     uint64_t cvar_ptr_rva;
 } offset_entry_t;
 
+typedef enum {
+    BIN_ID_PENDING  = 0, /* initial state before worker confirms Mach-O identity */
+    BIN_ID_VERIFIED = 1, /* live Mach-O verified (and matches disk when disk is readable) */
+    BIN_ID_REJECTED = 2, /* instance/binary identity rejected or worker failed to start */
+} bin_id_state_t;
+
 typedef struct {
     pid_t pid;
     uint64_t start_time_us;
     cnwow_flavor_t flavor;
     char path[4096];
+    bin_id_state_t bin_id_state;
     bool pin_started;
     bool pin_done;
     bool pin_ok;
@@ -344,7 +351,8 @@ static void build_state_line_locked(char *buf, size_t cap) {
             accumulate_proc_state(&retail_b, &g_procs[i]);
             if (!g_procs[i].non_cn_skipped && !g_procs[i].region_perm_denied &&
                 !g_procs[i].region_unknown && !g_procs[i].paused_launch &&
-                !g_procs[i].need_restart && !g_procs[i].calibrating) {
+                !g_procs[i].need_restart && !g_procs[i].calibrating &&
+                g_procs[i].bin_id_state != BIN_ID_REJECTED) {
                 if (g_procs[i].retail_write_failed) {
                     any_retail_write_failed = true;
                 } else if (g_procs[i].retail_patched) {
@@ -580,8 +588,13 @@ static bool add_offset_locked(const char *uuid, uint64_t uncensor_rva, uint64_t 
     if (!uuid || !uuid[0] || uncensor_rva == 0) return false;
     for (int i = 0; i < g_offset_count; i++) {
         if (strcmp(g_offsets[i].uuid, uuid) == 0) {
-            g_offsets[i].uncensor_rva = uncensor_rva;
+            if (g_offsets[i].uncensor_rva != uncensor_rva) {
+                return false; /* primary RVA conflict: preserve original record and reject */
+            }
             if (cvar_ptr_rva != 0) {
+                if (g_offsets[i].cvar_ptr_rva != 0 && g_offsets[i].cvar_ptr_rva != cvar_ptr_rva) {
+                    return false; /* auxiliary cvar_ptr_rva conflict: preserve original record and reject */
+                }
                 g_offsets[i].cvar_ptr_rva = cvar_ptr_rva;
             }
             return true;
@@ -681,8 +694,15 @@ static void parse_offset_line_into_stage(
 
     for (int i = 0; i < *inout_count; i++) {
         if (strcmp(staged[i].uuid, uuid) == 0) {
-            staged[i].uncensor_rva = rva;
-            if (cptr != 0) staged[i].cvar_ptr_rva = cptr;
+            if (staged[i].uncensor_rva != rva) {
+                return; /* primary RVA conflict in duplicate line: preserve original, ignore conflict */
+            }
+            if (cptr != 0) {
+                if (staged[i].cvar_ptr_rva != 0 && staged[i].cvar_ptr_rva != cptr) {
+                    return; /* auxiliary cvar_ptr_rva conflict: preserve original, ignore conflict */
+                }
+                staged[i].cvar_ptr_rva = cptr;
+            }
             return;
         }
     }
@@ -891,11 +911,14 @@ static bool sync_and_persist_offsets_ex(
     }
 
     bool add_ok = true;
+    bool conflict_rejected = false;
     if (add_entry) {
         add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, out_evicted);
         if (add_ok) {
             g_offset_epoch++;
             g_cache_dirty = true;
+        } else if (uuid && uuid[0] && uncensor_rva != 0) {
+            conflict_rejected = true;
         }
     }
 
@@ -911,6 +934,11 @@ static bool sync_and_persist_offsets_ex(
         }
     }
     pthread_mutex_unlock(&g_lock);
+
+    if (conflict_rejected) {
+        emit_log("警告: 拒绝写入冲突的同 UUID 偏移记录 (UUID %.8s…, 新 RVA=0x%llX/0x%llX)，已保留原记录",
+                 uuid, (unsigned long long)uncensor_rva, (unsigned long long)cvar_ptr_rva);
+    }
 
     if (should_write) {
         if (wfn(dir, path, save_buf, save_len, required_uid)) {
@@ -1286,6 +1314,41 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     broadcast_state();
 }
 
+static void set_tracked_bin_id_state(pid_t pid, uint64_t start_time_us, bin_id_state_t state) {
+    bool wake_retail = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            g_procs[i].bin_id_state = state;
+            if (state == BIN_ID_VERIFIED &&
+                g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
+                g_uncensor_enabled) {
+                wake_retail = true;
+            }
+            break;
+        }
+    }
+    if (wake_retail) {
+        g_retail_wake_seq++;
+        pthread_cond_broadcast(&g_watch_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static bool is_tracked_bin_id_verified(pid_t pid, uint64_t expected_start_us) {
+    if (expected_start_us == 0) return false;
+    bool ok = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == expected_start_us) {
+            ok = (g_procs[i].bin_id_state == BIN_ID_VERIFIED);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
 static bool mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
     bool updated = false;
     pthread_mutex_lock(&g_lock);
@@ -1315,6 +1378,7 @@ static void run_uncensor_target_with_ops(
     uid_t cache_uid
 ) {
     if (!ops || !ops->verify_instance || start_time_us == 0 || !ops->verify_instance(pid, start_time_us)) {
+        set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
         if (mark_tracked_pin_failed(pid, start_time_us)) {
             emit_log("PID %d 实例身份核验失败，已终止反和谐以避免误附加", pid);
         }
@@ -1324,6 +1388,7 @@ static void run_uncensor_target_with_ops(
     cnwow_binary_info_t bin;
     char err[256] = {0};
     if (!resolve_verified_client_binary(pid, start_time_us, path, false, ops, &bin, err, sizeof(err))) {
+        set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
         emit_log("PID %d 二进制身份核验失败: %s", pid, err);
         mark_tracked_pin_failed(pid, start_time_us);
         return;
@@ -1352,6 +1417,7 @@ static void run_uncensor_target_with_ops(
         cnwow_binary_info_t full_bin;
         if (!resolve_verified_client_binary(pid, start_time_us, path, true, ops, &full_bin, err, sizeof(err)) ||
             !cnwow_verify_running_binary_identity(&bin, &full_bin, err, sizeof(err))) {
+            set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
             emit_log("PID %d 校准前镜像身份核验失败: %s", pid, err);
             mark_tracked_pin_failed(pid, start_time_us);
             return;
@@ -1360,7 +1426,10 @@ static void run_uncensor_target_with_ops(
 
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
-            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) g_procs[i].calibrating = true;
+            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                g_procs[i].bin_id_state = BIN_ID_VERIFIED;
+                g_procs[i].calibrating = true;
+            }
         }
         pthread_mutex_unlock(&g_lock);
         broadcast_state();
@@ -1371,12 +1440,14 @@ static void run_uncensor_target_with_ops(
         memset(&cal, 0, sizeof(cal));
         bool cal_ok = ops->calibrate_running(pid, start_time_us, &bin, &cal);
         if (cal_ok && !ops->verify_instance(pid, start_time_us)) {
+            set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
             cal_ok = false;
             snprintf(cal.error, sizeof(cal.error), "目标进程在校准提交前已退出或 PID 已复用");
         }
 
         bool cache_saved = false;
         bool evicted_old = false;
+        bool cache_conflict = false;
 
         if (cal_ok) {
             cache_saved = sync_and_persist_offsets_ex(
@@ -1385,6 +1456,24 @@ static void run_uncensor_target_with_ops(
                 true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
                 &evicted_old, NULL
             );
+            if (!cache_saved) {
+                uint64_t cur_rva = 0, cur_cptr = 0;
+                pthread_mutex_lock(&g_lock);
+                if (lookup_offset_locked(bin.uuid_str, &cur_rva, &cur_cptr) &&
+                    (cur_rva != cal.uncensor_rva ||
+                     (cal.cvar_ptr_rva != 0 && cur_cptr != 0 && cur_cptr != cal.cvar_ptr_rva))) {
+                    cache_conflict = true;
+                }
+                pthread_mutex_unlock(&g_lock);
+                if (cache_conflict) {
+                    cal_ok = false;
+                    snprintf(cal.error, sizeof(cal.error),
+                             "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交");
+                }
+            }
+        }
+
+        if (cal_ok) {
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
@@ -1394,13 +1483,23 @@ static void run_uncensor_target_with_ops(
             }
             pthread_mutex_unlock(&g_lock);
         } else {
+            bool wake_retail = false;
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
                     g_procs[i].calibrating = false;
                     g_procs[i].pin_done = true;
                     g_procs[i].pin_ok = false;
+                    if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
+                        g_procs[i].bin_id_state == BIN_ID_VERIFIED &&
+                        g_uncensor_enabled) {
+                        wake_retail = true;
+                    }
                 }
+            }
+            if (wake_retail) {
+                g_retail_wake_seq++;
+                pthread_cond_broadcast(&g_watch_cond);
             }
             pthread_mutex_unlock(&g_lock);
         }
@@ -1422,6 +1521,10 @@ static void run_uncensor_target_with_ops(
         broadcast_state();
         return;
     }
+
+    /* Binary identity confirmed: release Retail loading screen thread immediately in parallel,
+     * independent of whether pin_target succeeds or fails. */
+    set_tracked_bin_id_state(pid, start_time_us, BIN_ID_VERIFIED);
 
     phase1_ctx_t pctx = { pid, start_time_us, flavor, rva };
     cnwow_pin_report_t rep;
@@ -1739,7 +1842,6 @@ static void watch_step(
     uint64_t now_ms = helper_monotonic_ms();
     uint64_t now_us = wall_now_us();
     int resolved_boot_need_restart_cnt = 0;
-    bool wake_retail = false;
     pthread_mutex_lock(&g_lock);
     for (int k = 0; k < nresolve_boot; k++) {
         int i = resolve_boot_idx[k];
@@ -1773,9 +1875,6 @@ static void watch_step(
         tp->region_unknown = (gates[k].region == REGION_UNKNOWN);
         tp->launch_ms = now_ms;
         tp->last_retail_scan_ms = 0;
-        if (tp->flavor == CNWOW_FLAVOR_RETAIL && gates[k].region == REGION_CN && g_uncensor_enabled) {
-            wake_retail = true;
-        }
         changed = true;
 
         if (gates[k].region != REGION_CN) {
@@ -1785,15 +1884,12 @@ static void watch_step(
         } else {
             tp->pin_started = true;
             if (!ops->spawn_worker(cur[i].pid, cur[i].start_time_us, cur[i].flavor, cur[i].path)) {
+                tp->bin_id_state = BIN_ID_REJECTED;
                 tp->pin_done = true;
                 tp->pin_ok = false;
                 gates[k].spawn_failed = true;
             }
         }
-    }
-    if (wake_retail) {
-        g_retail_wake_seq++;
-        pthread_cond_broadcast(&g_watch_cond);
     }
     bool is_fast = g_fast_gear;
     if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
@@ -2149,8 +2245,23 @@ static retail_evt_t retail_apply_scan_result(
     return RETAIL_EVT_NONE;
 }
 
+static bool retail_proc_eligible_locked(const tracked_proc_t *p) {
+    return (p &&
+            p->flavor == CNWOW_FLAVOR_RETAIL &&
+            p->bin_id_state == BIN_ID_VERIFIED &&
+            !p->paused_launch &&
+            !p->need_restart &&
+            !p->calibrating &&
+            !p->non_cn_skipped &&
+            !p->region_perm_denied &&
+            !p->region_unknown &&
+            !p->retail_done &&
+            !p->retail_gave_up);
+}
+
 typedef struct {
     bool (*verify_instance)(pid_t pid, uint64_t expected_start_us);
+    bool (*verify_bin_id)(pid_t pid, uint64_t expected_start_us);
     int (*patch_full)(pid_t pid, uint64_t expected_start_us, int target_expansion, cnwow_retail_scan_t *out_stats);
     int (*patch_near)(pid_t pid, uint64_t expected_start_us, int target_expansion,
                       const uint64_t *centers, int center_count, uint64_t radius,
@@ -2159,13 +2270,15 @@ typedef struct {
 
 static const retail_patch_ops_t k_real_retail_ops = {
     .verify_instance = cnwow_verify_proc_start_us,
+    .verify_bin_id   = is_tracked_bin_id_verified,
     .patch_full      = cnwow_patch_retail_locale_ex,
     .patch_near      = cnwow_patch_retail_locale_near_ex,
 };
 
 /*
- * Confirm live (pid, expected_start_us) BEFORE performing any Retail memory scan/patch (R6 P2 #5).
- * Returns false immediately without invoking patch callbacks if the original process exited or PID was reused.
+ * Confirm live (pid, expected_start_us) AND shared binary-identity state (BIN_ID_VERIFIED) BEFORE
+ * performing any Retail memory scan/patch. Returns false with zero patch callbacks if the process
+ * exited, PID was reused, or binary identity is still pending / was rejected.
  */
 static bool retail_execute_todo_item(
     pid_t pid,
@@ -2177,13 +2290,16 @@ static bool retail_execute_todo_item(
     cnwow_retail_scan_t *out_stats
 ) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (!ops || !ops->verify_instance || expected_start_us == 0) return false;
+    if (!ops || !ops->verify_instance || !ops->verify_bin_id || expected_start_us == 0) return false;
     if (!ops->verify_instance(pid, expected_start_us)) return false;
+    if (!ops->verify_bin_id(pid, expected_start_us)) return false;
 
     if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+        if (!ops->patch_near) return false;
         ops->patch_near(pid, expected_start_us, RETAIL_TARGET_EXP,
                         t2_addrs, t2_count, CNWOW_RETAIL_NEAR_RADIUS, out_stats);
     } else {
+        if (!ops->patch_full) return false;
         ops->patch_full(pid, expected_start_us, RETAIL_TARGET_EXP, out_stats);
     }
     return true;
@@ -2249,15 +2365,7 @@ static void *retail_thread(void *arg) {
         rseq = g_retail_wake_seq;
         if (g_uncensor_enabled) {
             for (int i = 0; i < g_proc_count; i++) {
-                if (g_procs[i].flavor != CNWOW_FLAVOR_RETAIL ||
-                    g_procs[i].paused_launch ||
-                    g_procs[i].need_restart ||
-                    g_procs[i].calibrating ||
-                    g_procs[i].non_cn_skipped ||
-                    g_procs[i].region_perm_denied ||
-                    g_procs[i].region_unknown ||
-                    g_procs[i].retail_done ||
-                    g_procs[i].retail_gave_up) {
+                if (!retail_proc_eligible_locked(&g_procs[i])) {
                     continue;
                 }
                 retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent, &any_near_t2);
