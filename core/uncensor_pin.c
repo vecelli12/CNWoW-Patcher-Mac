@@ -227,9 +227,9 @@ bool cnwow_pin_uncensor_inst_ex(
     kern_return_t kr = cnwow_attach_task(pid, &task);
     if (kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
         report->last_kr = kr;
-        if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
-            report->identity_fail = CNWOW_ID_FAIL_MISMATCH;
-        }
+        report->identity_fail = (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))
+                                    ? CNWOW_ID_FAIL_MISMATCH
+                                    : CNWOW_ID_FAIL_UNREADABLE;
         snprintf(report->error, sizeof(report->error),
                  "task_for_pid(%d) 失败: %s (kr=%d)", pid, mach_error_string(kr), kr);
         if (on_phase1) on_phase1(report, cb_ctx);

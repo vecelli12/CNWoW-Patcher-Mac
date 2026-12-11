@@ -1602,6 +1602,7 @@ typedef struct {
     cs_reg_kind_t kind;
     uint64_t val;        /* page (PAGE), obj/guard RVA (DATA_PTR), or override_str_rva (STR_PTR) */
     uint64_t guard_rva;  /* root ADRP+ADD __DATA RVA before optional object offset (DATA_PTR) */
+    bool may_be_str;     /* MAY-analysis taint: true if register could hold override_str_rva on any path */
 } cs_reg_t;
 
 static bool cs_reg_equal(const cs_reg_t *a, const cs_reg_t *b) {
@@ -1625,6 +1626,7 @@ static void step_callsite_insn(
             regs[rd].kind = CS_REG_PAGE;
             regs[rd].val = page;
             regs[rd].guard_rva = 0;
+            regs[rd].may_be_str = false;
         }
         return;
     }
@@ -1649,6 +1651,7 @@ static void step_callsite_insn(
                 if (cand == bin->override_str_rva) {
                     next.kind = CS_REG_STR_PTR;
                     next.val = cand;
+                    next.may_be_str = true;
                 } else if (cand >= bin->data_rva_start && cand < bin->data_rva_end) {
                     next.kind = CS_REG_DATA_PTR;
                     next.val = cand;
@@ -1661,11 +1664,48 @@ static void step_callsite_insn(
                     next.val = cand;
                     next.guard_rva = base_reg.guard_rva;
                 }
-            } else if (base_reg.kind == CS_REG_STR_PTR && add_val == 0ULL) {
+            } else if (add_val == 0ULL && (base_reg.kind == CS_REG_STR_PTR || base_reg.may_be_str)) {
                 next = base_reg;
             }
         }
         regs[dst] = next;
+        return;
+    }
+    /* 64-bit Conditional Select (CSEL / CSINC / CSINV / CSNEG):
+     * sf=1, op(30), S=0, 11010100, Rm(20..16), cond(15..12), 0, o2(10), Rn(9..5), Rd(4..0).
+     * All four may select Rn unmodified when cond holds; CSEL (op=0, o2=0) also selects Rm unmodified. */
+    if ((insn & 0xbfe00800u) == 0x9a800000u) {
+        int dst = (int)(insn & 0x1fu);
+        int rn  = (int)((insn >> 5) & 0x1fu);
+        int rm  = (int)((insn >> 16) & 0x1fu);
+        if (dst < 31) {
+            bool is_csel = ((insn & 0x40000400u) == 0u);
+            cs_reg_t zero_r;
+            memset(&zero_r, 0, sizeof(zero_r));
+            cs_reg_t rnv = (rn < 31) ? regs[rn] : zero_r;
+            cs_reg_t rmv = (rm < 31) ? regs[rm] : zero_r;
+            if (is_csel && cs_reg_equal(&rnv, &rmv)) {
+                regs[dst] = rnv;
+                regs[dst].may_be_str = rnv.may_be_str || rmv.may_be_str;
+            } else {
+                memset(&regs[dst], 0, sizeof(regs[dst]));
+                regs[dst].may_be_str = rnv.may_be_str || (is_csel && rmv.may_be_str);
+            }
+        }
+        return;
+    }
+    /* 64-bit ADD / SUB (shifted or extended register): propagate may_be_str if a pointer operand
+     * could pass through with a runtime-zero offset (e.g. ADD X1, X19, X8 where X8 may be 0). */
+    if ((insn & 0x9f200000u) == 0x8b000000u || (insn & 0x9fe00000u) == 0x8b200000u) {
+        int dst = (int)(insn & 0x1fu);
+        if (dst < 31) {
+            int rn = (int)((insn >> 5) & 0x1fu);
+            int rm = (int)((insn >> 16) & 0x1fu);
+            bool is_sub = ((insn & 0x40000000u) != 0u);
+            bool may = (rn < 31 && regs[rn].may_be_str) || (!is_sub && rm < 31 && regs[rm].may_be_str);
+            memset(&regs[dst], 0, sizeof(regs[dst]));
+            regs[dst].may_be_str = may;
+        }
         return;
     }
 
@@ -1676,6 +1716,7 @@ static void step_callsite_insn(
             regs[r].kind = CS_REG_UNKNOWN;
             regs[r].val = 0;
             regs[r].guard_rva = 0;
+            regs[r].may_be_str = false;
         }
     }
 }
@@ -1693,11 +1734,13 @@ static void meet_callsite_state(
         return;
     }
     for (int r = 0; r < 31; r++) {
+        bool merged_may = dst[r].may_be_str || src[r].may_be_str;
         if (!cs_reg_equal(&dst[r], &src[r])) {
             dst[r].kind = CS_REG_UNKNOWN;
             dst[r].val = 0;
             dst[r].guard_rva = 0;
         }
+        dst[r].may_be_str = merged_may;
     }
 }
 
@@ -1736,8 +1779,7 @@ static bool insn_stores_str_reg(uint32_t insn, const cs_reg_t regs[31], uint64_t
     if (read_mask == 0u) return false;
     for (int r = 0; r < 31; r++) {
         if ((read_mask & (1u << r)) != 0u &&
-            regs[r].kind == CS_REG_STR_PTR &&
-            regs[r].val == str_rva) {
+            (regs[r].may_be_str || (regs[r].kind == CS_REG_STR_PTR && regs[r].val == str_rva))) {
             return true;
         }
     }
@@ -1745,52 +1787,146 @@ static bool insn_stores_str_reg(uint32_t insn, const cs_reg_t regs[31], uint64_t
 }
 
 typedef struct {
+    uint32_t field_off;
+    bool read_failed;
+    cal_reject_t ctor_rej;
+    cal_reject_t callee_rej;
+    uint64_t callee_rva;
+    int ctor_n;
+    int callee_n;
+    int cold_n;
+} ctor_probe_res_t;
+
+static void probe_ctor_target_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t text_end,
+    uint64_t ctor_rva,
+    ctor_probe_res_t *res
+) {
+    memset(res, 0, sizeof(*res));
+    if (!read_fn || !bin || ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
+        return;
+    }
+    uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
+    int ctor_n = (ctor_avail > (uint64_t)CNWOW_CAL_MAX_CTOR_INSNS) ? CNWOW_CAL_MAX_CTOR_INSNS : (int)ctor_avail;
+    res->ctor_n = ctor_n;
+    uint32_t ctor_insns[CNWOW_CAL_MAX_CTOR_INSNS];
+    if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
+        !read_fn(read_ctx, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
+        res->read_failed = true;
+        return;
+    }
+
+    int first_bl_idx = -1;
+    uint32_t field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, false, &first_bl_idx, &res->ctor_rej);
+    if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
+        uint32_t first_bl_insn = ctor_insns[first_bl_idx];
+        int32_t callee_imm26 = (int32_t)(first_bl_insn & 0x03ffffffu);
+        if (callee_imm26 & 0x02000000) callee_imm26 |= (int32_t)0xfc000000u;
+        uint64_t first_bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
+        uint64_t callee_rva = first_bl_pc + ((uint64_t)(int64_t)callee_imm26 << 2);
+        res->callee_rva = callee_rva;
+        if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
+            (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
+            uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
+            int callee_n = (callee_avail > (uint64_t)CNWOW_CAL_MAX_CALLEE_INSNS)
+                               ? CNWOW_CAL_MAX_CALLEE_INSNS : (int)callee_avail;
+            res->callee_n = callee_n;
+            uint32_t callee_insns[CNWOW_CAL_MAX_CALLEE_INSNS];
+            if (callee_n <= 0 ||
+                !read_fn(read_ctx, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
+                res->read_failed = true;
+                return;
+            }
+            uint64_t cold_target_rva = 0;
+            bool callee_ok = callee_returns_arg0_internal(
+                callee_insns, callee_n, callee_rva, NULL, 0, &cold_target_rva, &res->callee_rej);
+            if (!callee_ok &&
+                cold_target_rva != 0 &&
+                cold_target_rva >= bin->text_sect_rva &&
+                cold_target_rva < text_end &&
+                (cold_target_rva & 3ULL) == 0 &&
+                UINT64_MAX - base >= cold_target_rva) {
+                uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
+                int cold_n = (cold_avail > (uint64_t)CNWOW_CAL_MAX_COLD_INSNS)
+                                 ? CNWOW_CAL_MAX_COLD_INSNS : (int)cold_avail;
+                res->cold_n = cold_n;
+                uint32_t cold_insns[CNWOW_CAL_MAX_COLD_INSNS];
+                if (cold_n <= 0 ||
+                    !read_fn(read_ctx, base + cold_target_rva, cold_insns,
+                             (size_t)cold_n * sizeof(uint32_t))) {
+                    res->read_failed = true;
+                    return;
+                }
+                callee_ok = callee_returns_arg0_internal(
+                    callee_insns, callee_n, callee_rva, cold_insns, cold_n, NULL, &res->callee_rej);
+            }
+            if (callee_ok) {
+                field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, true, NULL, &res->ctor_rej);
+            }
+        }
+    }
+    res->field_off = field_off;
+}
+
+typedef struct {
     bool is_loop_hdr[CNWOW_CAL_WIN_MAX + 1];
     bool has_pred[CNWOW_CAL_WIN_MAX + 1];
     bool reachable_from_add[CNWOW_CAL_WIN_MAX + 1];
+    bool inwin_b_probed[CNWOW_CAL_WIN_MAX];
+    bool inwin_tail_ctor[CNWOW_CAL_WIN_MAX];
+    ctor_probe_res_t inwin_b_probe[CNWOW_CAL_WIN_MAX];
     cs_reg_t node_in[CNWOW_CAL_WIN_MAX + 1][31];
     bool str_escaped;
+    bool inwin_tail_read_failed;
 } cs_win_state_t;
 
 static void inspect_str_liveness(
     const cs_reg_t regs[31],
     uint64_t str_rva,
-    bool *out_x1_is_str,
-    bool *out_has_str_any,
-    bool *out_has_str_callee_saved
+    bool *out_x1_must_str,
+    bool *out_x1_may_str,
+    bool *out_has_may_str_any
 ) {
-    bool x1 = (regs[1].kind == CS_REG_STR_PTR && regs[1].val == str_rva);
-    bool any = false;
-    bool cs = false;
+    bool x1_must = (regs[1].kind == CS_REG_STR_PTR && regs[1].val == str_rva);
+    bool x1_may  = x1_must || regs[1].may_be_str;
+    bool any_may = false;
     for (int r = 0; r < 31; r++) {
-        if (regs[r].kind == CS_REG_STR_PTR && regs[r].val == str_rva) {
-            any = true;
-            if (r >= 19 && r <= 28) cs = true;
+        if (regs[r].may_be_str || (regs[r].kind == CS_REG_STR_PTR && regs[r].val == str_rva)) {
+            any_may = true;
+            break;
         }
     }
-    if (out_x1_is_str) *out_x1_is_str = x1;
-    if (out_has_str_any) *out_has_str_any = any;
-    if (out_has_str_callee_saved) *out_has_str_callee_saved = cs;
+    if (out_x1_must_str) *out_x1_must_str = x1_must;
+    if (out_x1_may_str) *out_x1_may_str = x1_may;
+    if (out_has_may_str_any) *out_has_may_str_any = any_may;
 }
 
 /*
  * Single-pass forward abstract evaluation of GPRs X0..X30 across the entire reference window [0 .. win_n]:
- *  - Tracks ADRP + ADD (into __DATA or overrideArchive) and 64-bit MOV/ADD propagation across
- *    callee-saved registers (X19..X28 survive intervening BL/BLR; X0..X18, X30 are wiped).
- *  - Performs an exact forward dataflow meet over intra-window branches so conditional bypasses
- *    invalidate diverging registers to CS_REG_UNKNOWN, while non-mutating diamonds preserve dominating
- *    callee-saved registers and early-return RET arms do NOT hide reachable sibling branches.
- *  - Tracks exact reachability from `add_idx` (`reachable_from_add`) so unrelated subsequent functions
- *    after RET/BR/B are never spuriously scanned, and marks `str_escaped` if the overrideArchive
- *    pointer escapes alive past `win_n`, across out-of-window conditional/backward branches, into
- *    memory via a store (stack spill), or into an indirect BLR/BR.
+ *  - Tracks exact MUST provenance (ADRP + ADD into __DATA or overrideArchive, 64-bit MOV/ADD) AND
+ *    orthogonal MAY taint (`may_be_str`, unioned across branch merges and propagated through 64-bit
+ *    CSEL/CSINC/CSINV/CSNEG & ADD/SUB) so conditional key selection cannot be confused with a provably
+ *    distinct constant key.
+ *  - On any reachable in-window unconditional `B` after `add_idx`, probes whether the target is a verified
+ *    CVarBool::CVarBool constructor; if so, treats `B` as a tail-call terminator (`inwin_tail_ctor[i]`)
+ *    without falling into the callee's body or misclassifying backward-adjacent ctors as loop escapes.
+ *  - Marks `str_escaped` if any `may_be_str` pointer escapes alive past `win_n`, across out-of-window
+ *    conditional/backward branches, into memory via a store (stack spill), or into an indirect BLR/BR.
  */
 static void eval_callsite_window(
     const uint32_t *insns,
     int win_n,
     uint64_t win_start,
     int add_idx,
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
     const cnwow_binary_info_t *bin,
+    uint64_t text_end,
     cs_win_state_t *st
 ) {
     memset(st, 0, sizeof(*st));
@@ -1820,20 +1956,22 @@ static void eval_callsite_window(
         cs_reg_t cur[31];
         memcpy(cur, st->node_in[i], sizeof(cur));
 
-        bool x1_str = false, any_str = false, cs_str = false;
+        bool x1_must = false, x1_may = false, any_may = false;
         if (st->reachable_from_add[i] && i > add_idx) {
-            inspect_str_liveness(cur, bin->override_str_rva, &x1_str, &any_str, &cs_str);
-            if (any_str && insn_stores_str_reg(insns[i], cur, bin->override_str_rva)) {
+            inspect_str_liveness(cur, bin->override_str_rva, &x1_must, &x1_may, &any_may);
+            if (any_may && insn_stores_str_reg(insns[i], cur, bin->override_str_rva)) {
                 st->str_escaped = true;
             }
         }
+        (void)x1_must;
+        (void)x1_may;
 
         uint32_t insn = insns[i];
         if (is_arm64_ret(insn)) {
             continue;
         }
         if (is_arm64_indirect_br(insn)) {
-            if (st->reachable_from_add[i] && i > add_idx && (x1_str || cs_str)) {
+            if (st->reachable_from_add[i] && i > add_idx && any_may) {
                 st->str_escaped = true;
             }
             continue;
@@ -1842,14 +1980,32 @@ static void eval_callsite_window(
         int64_t tgt = 0;
         if (arm64_decode_branch_target(insn, i, &tgt, NULL)) {
             bool is_uncond_b = ((insn & 0xfc000000u) == 0x14000000u);
-            if (tgt > (int64_t)i && tgt <= (int64_t)win_n) {
+            if (is_uncond_b && st->reachable_from_add[i] && i > add_idx &&
+                tgt >= 0 && tgt < (int64_t)win_n) {
+                uint64_t b_tgt_rva = win_start + (uint64_t)tgt * 4ULL;
+                probe_ctor_target_with_reader(read_fn, read_ctx, base, bin, text_end,
+                                              b_tgt_rva, &st->inwin_b_probe[i]);
+                st->inwin_b_probed[i] = true;
+                if (st->inwin_b_probe[i].read_failed) {
+                    st->inwin_tail_read_failed = true;
+                    continue;
+                }
+                if (st->inwin_b_probe[i].field_off != 0) {
+                    /* Confirmed adjacent in-window tail-call to CVarBool::CVarBool:
+                     * terminate caller CFG here without entering the callee's body. */
+                    st->inwin_tail_ctor[i] = true;
+                    continue;
+                }
+            }
+            if (tgt > (int64_t)i && tgt < (int64_t)win_n) {
                 meet_callsite_state(&st->has_pred[(int)tgt], st->node_in[(int)tgt], cur);
                 if (st->reachable_from_add[i]) {
                     st->reachable_from_add[(int)tgt] = true;
                 }
-            } else if (st->reachable_from_add[i] && i > add_idx && any_str) {
-                /* Out-of-window conditional branch or intra-window backward branch with live string pointer:
-                 * out-of-window unconditional B (tgt < 0 or tgt >= win_n) is inspected separately as a tail call. */
+            } else if (st->reachable_from_add[i] && i > add_idx && any_may) {
+                /* Out-of-window conditional branch or intra-window backward non-ctor branch with
+                 * live string pointer; out-of-window unconditional B (tgt < 0 or tgt >= win_n) is
+                 * inspected separately as a potential tail call. */
                 bool is_intra_backward = (tgt >= 0 && tgt <= (int64_t)i);
                 if (!is_uncond_b || is_intra_backward) {
                     st->str_escaped = true;
@@ -1865,7 +2021,7 @@ static void eval_callsite_window(
         }
 
         if (is_arm64_call(insn) && (insn & 0xfc000000u) != 0x94000000u) {
-            if (st->reachable_from_add[i] && i > add_idx && (x1_str || cs_str)) {
+            if (st->reachable_from_add[i] && i > add_idx && any_may) {
                 st->str_escaped = true;
             }
         }
@@ -1878,9 +2034,9 @@ static void eval_callsite_window(
     }
 
     if (st->has_pred[win_n] && st->reachable_from_add[win_n]) {
-        bool end_any_str = false;
-        inspect_str_liveness(st->node_in[win_n], bin->override_str_rva, NULL, &end_any_str, NULL);
-        if (end_any_str) {
+        bool end_any_may = false;
+        inspect_str_liveness(st->node_in[win_n], bin->override_str_rva, NULL, NULL, &end_any_may);
+        if (end_any_may) {
             st->str_escaped = true;
         }
     }
@@ -1975,11 +2131,16 @@ bool cnwow_calibrate_scan_with_reader(
             continue;
         }
 
-        eval_callsite_window(insns, win_n, win_start, add_idx, bin, win_state);
+        eval_callsite_window(insns, win_n, win_start, add_idx,
+                             read_fn, read_ctx, base, bin, text_end, win_state);
+        if (win_state->inwin_tail_read_failed) {
+            incomplete = true;
+            unread_ref_cnt++;
+        }
 
-        /* Inspect EVERY reachable direct BL and out-of-window tail-call B after add_idx so a single
-         * hoisted string address shared across multiple calls (including -O1/-O2/-Os Clang multi-call
-         * and sibling tail-call B patterns) never stops after the first match. */
+        /* Inspect EVERY reachable direct BL, out-of-window tail-call B, and confirmed adjacent
+         * in-window ctor tail-call B after add_idx so multi-call, link-order-adjacent tail-calls,
+         * and conditional key selection (CSEL / branch-merge may_be_str) are all checked uniformly. */
         bool seen_call_after_add = false;
         bool ref_matched_any = false;
         uint64_t ref_last_ctor_rva = 0;
@@ -1991,18 +2152,22 @@ bool cnwow_calibrate_scan_with_reader(
             bool is_direct_bl = ((cinsn & 0xfc000000u) == 0x94000000u);
             bool is_tail_b    = false;
             if (!is_direct_bl && (cinsn & 0xfc000000u) == 0x14000000u) {
-                int64_t btgt = 0;
-                if (arm64_decode_branch_target(cinsn, call_idx, &btgt, NULL) &&
-                    (btgt < 0 || btgt >= (int64_t)win_n)) {
+                if (win_state->inwin_tail_ctor[call_idx]) {
                     is_tail_b = true;
+                } else {
+                    int64_t btgt = 0;
+                    if (arm64_decode_branch_target(cinsn, call_idx, &btgt, NULL) &&
+                        (btgt < 0 || btgt >= (int64_t)win_n)) {
+                        is_tail_b = true;
+                    }
                 }
             }
             if (!is_direct_bl && !is_tail_b) continue;
 
             const cs_reg_t *cs_regs = win_state->node_in[call_idx];
-            bool x1_is_str = false, has_str_any = false, has_str_callee_saved = false;
+            bool x1_must_str = false, x1_may_str = false, has_may_str_any = false;
             inspect_str_liveness(cs_regs, bin->override_str_rva,
-                                 &x1_is_str, &has_str_any, &has_str_callee_saved);
+                                 &x1_must_str, &x1_may_str, &has_may_str_any);
 
             int32_t call_imm26 = (int32_t)(cinsn & 0x03ffffffu);
             if (call_imm26 & 0x02000000) call_imm26 |= (int32_t)0xfc000000u;
@@ -2010,121 +2175,62 @@ bool cnwow_calibrate_scan_with_reader(
             uint64_t ctor_rva = call_pc + ((uint64_t)(int64_t)call_imm26 << 2);
             if (ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
                 seen_call_after_add = true;
-                if (is_tail_b && has_str_any) win_state->str_escaped = true;
+                if (is_tail_b && has_may_str_any) win_state->str_escaped = true;
                 continue;
             }
 
-            bool inspect_call = x1_is_str || has_str_any || (!seen_call_after_add && refs[r].reg == 1);
+            bool inspect_call = x1_must_str || x1_may_str || (!seen_call_after_add && refs[r].reg == 1);
             if (!inspect_call) {
                 seen_call_after_add = true;
-                continue;
-            }
-
-            /* Read up to CNWOW_CAL_MAX_CTOR_INSNS of ctor; if it makes a direct first BL with proven
-             * X0 == this, read up to CNWOW_CAL_MAX_CALLEE_INSNS of that callee (and up to
-             * CNWOW_CAL_MAX_COLD_INSNS of any stack-canary cold BL target) to independently verify
-             * object identity & noreturn termination. */
-            uint64_t ctor_avail = (text_end - ctor_rva) / 4ULL;
-            int ctor_n = (ctor_avail > (uint64_t)CNWOW_CAL_MAX_CTOR_INSNS) ? CNWOW_CAL_MAX_CTOR_INSNS : (int)ctor_avail;
-            uint32_t ctor_insns[CNWOW_CAL_MAX_CTOR_INSNS];
-            if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
-                !read_fn(read_ctx, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
-                incomplete = true;
-                unread_ref_cnt++;
-                seen_call_after_add = true;
-                continue;
-            }
-
-            int first_bl_idx = -1;
-            cal_reject_t ctor_rej = CAL_REJ_NONE;
-            cal_reject_t callee_rej = CAL_REJ_NONE;
-            uint64_t cur_callee_rva = 0;
-            int cur_callee_n = 0;
-            int cur_cold_n = 0;
-            bool cand_read_failed = false;
-
-            uint32_t field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, false, &first_bl_idx, &ctor_rej);
-            if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
-                uint32_t first_bl_insn = ctor_insns[first_bl_idx];
-                int32_t callee_imm26 = (int32_t)(first_bl_insn & 0x03ffffffu);
-                if (callee_imm26 & 0x02000000) callee_imm26 |= (int32_t)0xfc000000u;
-                uint64_t first_bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
-                uint64_t callee_rva = first_bl_pc + ((uint64_t)(int64_t)callee_imm26 << 2);
-                cur_callee_rva = callee_rva;
-                if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
-                    (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
-                    uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
-                    int callee_n = (callee_avail > (uint64_t)CNWOW_CAL_MAX_CALLEE_INSNS)
-                                       ? CNWOW_CAL_MAX_CALLEE_INSNS : (int)callee_avail;
-                    cur_callee_n = callee_n;
-                    uint32_t callee_insns[CNWOW_CAL_MAX_CALLEE_INSNS];
-                    if (callee_n <= 0 ||
-                        !read_fn(read_ctx, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
-                        cand_read_failed = true;
-                    } else {
-                        uint64_t cold_target_rva = 0;
-                        bool callee_ok = callee_returns_arg0_internal(
-                            callee_insns, callee_n, callee_rva, NULL, 0, &cold_target_rva, &callee_rej);
-                        if (!callee_ok &&
-                            cold_target_rva != 0 &&
-                            cold_target_rva >= bin->text_sect_rva &&
-                            cold_target_rva < text_end &&
-                            (cold_target_rva & 3ULL) == 0 &&
-                            UINT64_MAX - base >= cold_target_rva) {
-                            uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
-                            int cold_n = (cold_avail > (uint64_t)CNWOW_CAL_MAX_COLD_INSNS)
-                                             ? CNWOW_CAL_MAX_COLD_INSNS : (int)cold_avail;
-                            cur_cold_n = cold_n;
-                            uint32_t cold_insns[CNWOW_CAL_MAX_COLD_INSNS];
-                            if (cold_n <= 0 ||
-                                !read_fn(read_ctx, base + cold_target_rva, cold_insns,
-                                         (size_t)cold_n * sizeof(uint32_t))) {
-                                cand_read_failed = true;
-                            } else {
-                                callee_ok = callee_returns_arg0_internal(
-                                    callee_insns, callee_n, callee_rva, cold_insns, cold_n, NULL, &callee_rej);
-                            }
-                        }
-                        if (!cand_read_failed && callee_ok) {
-                            field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, true, NULL, &ctor_rej);
-                        }
-                    }
+                if (is_tail_b && !win_state->inwin_tail_ctor[call_idx] && has_may_str_any) {
+                    win_state->str_escaped = true;
                 }
+                continue;
+            }
+
+            /* Reuse cached probe result for already-checked in-window tail-call B targets, or
+             * probe ctor (+ optional 1-level callee and stack-canary cold block) now. */
+            ctor_probe_res_t probe;
+            if (win_state->inwin_b_probed[call_idx]) {
+                probe = win_state->inwin_b_probe[call_idx];
+            } else {
+                probe_ctor_target_with_reader(read_fn, read_ctx, base, bin, text_end, ctor_rva, &probe);
             }
             seen_call_after_add = true;
-            if (cand_read_failed) {
+            if (probe.read_failed) {
                 incomplete = true;
                 unread_ref_cnt++;
                 continue;
             }
+            uint32_t field_off = probe.field_off;
             if (field_off == 0) {
                 /* Out-of-window B to non-ctor continuation block while string is still live -> escape */
-                if (is_tail_b && has_str_any) {
+                if (is_tail_b && has_may_str_any) {
                     win_state->str_escaped = true;
                 }
                 last_fail_obj_rva = (cs_regs[0].kind == CS_REG_DATA_PTR) ? cs_regs[0].val : 0ULL;
                 last_fail_ctor_rva = ctor_rva;
-                last_fail_callee_rva = cur_callee_rva;
-                if (callee_rej != CAL_REJ_NONE) {
-                    last_reject = callee_rej;
-                    if (callee_rej == CAL_REJ_COLD_WINDOW_EXHAUSTED) {
-                        last_reject_read_n = cur_cold_n;
+                last_fail_callee_rva = probe.callee_rva;
+                if (probe.callee_rej != CAL_REJ_NONE) {
+                    last_reject = probe.callee_rej;
+                    if (probe.callee_rej == CAL_REJ_COLD_WINDOW_EXHAUSTED) {
+                        last_reject_read_n = probe.cold_n;
                         last_reject_max_n  = CNWOW_CAL_MAX_COLD_INSNS;
                     } else {
-                        last_reject_read_n = cur_callee_n;
+                        last_reject_read_n = probe.callee_n;
                         last_reject_max_n  = CNWOW_CAL_MAX_CALLEE_INSNS;
                     }
                 } else {
-                    last_reject = ctor_rej;
-                    last_reject_read_n = ctor_n;
+                    last_reject = probe.ctor_rej;
+                    last_reject_read_n = probe.ctor_n;
                     last_reject_max_n  = CNWOW_CAL_MAX_CTOR_INSNS;
                 }
                 continue;
             }
 
-            /* Verified CVarBool::CVarBool call site: BOTH X1 == overrideArchive AND X0 == proven __DATA
-             * pointer (with in-__DATA default field) MUST hold, otherwise fail closed for the entire scan. */
-            if (!x1_is_str || cs_regs[0].kind != CS_REG_DATA_PTR ||
+            /* Verified CVarBool::CVarBool call site: BOTH X1 == MUST overrideArchive AND X0 == proven
+             * __DATA pointer (with in-__DATA default field) MUST hold; conditional/maybe X1 fails closed. */
+            if (!x1_must_str || cs_regs[0].kind != CS_REG_DATA_PTR ||
                 UINT64_MAX - cs_regs[0].val < (uint64_t)field_off) {
                 unproven_callsite = true;
                 last_unproven_ref_rva = ref_rva;
@@ -2157,7 +2263,6 @@ bool cnwow_calibrate_scan_with_reader(
             } else {
                 cands_truncated = true;
             }
-            (void)has_str_callee_saved;
         }
 
         if (ref_matched_any && win_state->str_escaped) {

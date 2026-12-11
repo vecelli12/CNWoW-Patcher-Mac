@@ -13,16 +13,22 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.4.3 READY parses cleanly
+    // 1. Slim v2.4.4 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.3\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.4\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.4.3" && !st.isDaemonOutdated, "current v2.4.3 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.4.4" && !st.isDaemonOutdated, "current v2.4.4 metadata")
 
-    // 2. Connecting to an older v2.4.2, v2.4.1, v2.3.2, v2.3.1, v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    // 2. Connecting to an older v2.4.3, v2.4.2, v2.4.1, v2.3.2, v2.3.1, v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev243 = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.3\tenabled=1",
+        into: &stPrev243
+    )
+    check(stPrev243.phase == .ready && stPrev243.helperVersion == "2.4.3" && stPrev243.isDaemonOutdated, "old v2.4.3 daemon detected as outdated")
     var stPrev242 = HelperState()
     _ = HelperClient.parseProtocolLine(
         "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.2\tenabled=1",
@@ -2779,7 +2785,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.4.3\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.4.4\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -2793,7 +2799,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.4.3" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.4.4" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -2812,7 +2818,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.4.3")
+    check(sawReady, "fragmented READY parsed with ver=2.4.4")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
@@ -2847,7 +2853,7 @@ func testHelperClientSecurityAndEofFraming() {
         serverQueue.async {
             let cfd = accept(srv, nil, nil)
             if cfd >= 0 {
-                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.4.3\tenabled=1\nLOG\tSTALE_LOG\n"
+                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.4.4\tenabled=1\nLOG\tSTALE_LOG\n"
                 _ = msg.withCString { Darwin.send(cfd, $0, strlen($0), 0) }
                 usleep(30_000)
                 sentSem.signal()
@@ -2881,10 +2887,10 @@ func testHelperClientSecurityAndEofFraming() {
                 usleep(30_000)
                 oldClosed.signal()
             }
-            // Session 2: stay open with fresh READY (ver=2.4.3)
+            // Session 2: stay open with fresh READY (ver=2.4.4)
             let cfd2 = accept(srv, nil, nil)
             if cfd2 >= 0 {
-                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.4.3\tenabled=1\n"
+                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.4.4\tenabled=1\n"
                 _ = msg2.withCString { Darwin.send(cfd2, $0, strlen($0), 0) }
                 usleep(30_000)
                 newReadySent.signal()
@@ -2898,7 +2904,7 @@ func testHelperClientSecurityAndEofFraming() {
         let c5 = HelperClient()
         c5.onState = { st in
             if st.helperVersion == "2.0.0" { gotOldVer = true }
-            if st.phase == .ready && st.helperVersion == "2.4.3" { gotNewReady = true }
+            if st.phase == .ready && st.helperVersion == "2.4.4" { gotNewReady = true }
         }
         c5.onDisconnect = {
             if !gotNewReady { gotDisconnectBeforeNewReady = true }
@@ -3485,7 +3491,7 @@ func testHelperClientSecurityAndEofFraming() {
                   !hostMenu.menuEnableItem.isEnabled,
                   "R6 #9 busy(pending verify): trayMenu.update() MUST keep maintenance items disabled!")
 
-            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.4.3, connected outdated 2.3.2)
+            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.4.4, connected outdated 2.3.2)
             check(hostMenu.handleScheduledVerifyTimeout(expectedGen: planMenu.verifyGen), "R6 #9 timeout recovery")
             hostMenu.trayMenu.update()
             check(hostMenu.btnDaemon.isEnabled &&

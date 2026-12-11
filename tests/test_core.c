@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach-o/loader.h>
 
@@ -1383,10 +1384,11 @@ int main(int argc, char **argv) {
                             getpid(), &wrong_uuid_bin, def_rva, slot_rva,
                             400, 0, &running, NULL, NULL, &rep
                         );
-                        if (ok_mismatch || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1) {
-                            printf("  FAIL Test 5g UUID mismatch must not write (ok=%d writes=%llu byte=%u)!\n",
+                        if (ok_mismatch || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1 ||
+                            rep.identity_fail != CNWOW_ID_FAIL_MISMATCH) {
+                            printf("  FAIL Test 5g UUID mismatch must not write (ok=%d writes=%llu byte=%u id_fail=%d)!\n",
                                    ok_mismatch, (unsigned long long)rep.writes_ok,
-                                   (unsigned)atomic_load(&g_fake_default_byte));
+                                   (unsigned)atomic_load(&g_fake_default_byte), (int)rep.identity_fail);
                             fails++;
                         }
 
@@ -1396,7 +1398,9 @@ int main(int argc, char **argv) {
                         snprintf(wrong_full.uuid_str, sizeof(wrong_full.uuid_str),
                                  "00112233-4455-6677-8899-AABBCCDDEEFF");
                         cnwow_calibration_t cal_mm;
-                        if (cnwow_auto_calibrate(mach_task_self(), self_base, &wrong_full, &cal_mm) || cal_mm.found) {
+                        if (cnwow_auto_calibrate(mach_task_self(), self_base, &wrong_full, &cal_mm) ||
+                            cal_mm.found || !cal_mm.terminal_error ||
+                            cal_mm.identity_fail != CNWOW_ID_FAIL_MISMATCH) {
                             printf("  FAIL Test 5g auto_calibrate must reject mismatched running UUID!\n");
                             fails++;
                         }
@@ -1406,9 +1410,32 @@ int main(int argc, char **argv) {
                             getpid(), 1ULL, &self_bin, def_rva, slot_rva,
                             400, 0, &running, NULL, NULL, &rep
                         );
-                        if (ok_stale || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1) {
+                        if (ok_stale || rep.writes_ok != 0 || atomic_load(&g_fake_default_byte) != 1 ||
+                            rep.identity_fail != CNWOW_ID_FAIL_MISMATCH) {
                             printf("  FAIL Test 5g stale start_time_us must not write!\n");
                             fails++;
+                        }
+
+                        /* Finding 02b: task_for_pid failure on a LIVE same-instance process (PID 1 as non-root)
+                         * MUST classify as CNWOW_ID_FAIL_UNREADABLE (matching uncached path), whereas wrong
+                         * start_time_us classifies as CNWOW_ID_FAIL_MISMATCH. */
+                        struct proc_bsdinfo binfo1;
+                        uint64_t pid1_start = 0;
+                        if (geteuid() != 0 &&
+                            proc_pidinfo(1, PROC_PIDTBSDINFO, 0, &binfo1, (int)sizeof(binfo1)) == (int)sizeof(binfo1)) {
+                            pid1_start = (uint64_t)binfo1.pbi_start_tvsec * 1000000ULL + (uint64_t)binfo1.pbi_start_tvusec;
+                        }
+                        if (pid1_start != 0 && cnwow_verify_proc_start_us(1, pid1_start)) {
+                            cnwow_pin_report_t rep_p1;
+                            bool ok_p1 = cnwow_pin_uncensor_inst_ex(
+                                1, pid1_start, &self_bin, def_rva, slot_rva,
+                                400, 0, &running, NULL, NULL, &rep_p1
+                            );
+                            if (ok_p1 || rep_p1.identity_fail != CNWOW_ID_FAIL_UNREADABLE) {
+                                printf("  FAIL Test 5g 02b live task_for_pid fail must report UNREADABLE (ok=%d id_fail=%d)!\n",
+                                       ok_p1, (int)rep_p1.identity_fail);
+                                fails++;
+                            }
                         }
 
                         cnwow_retail_scan_t rstats_stale;
@@ -2021,6 +2048,8 @@ int main(int argc, char **argv) {
          *     exact 256 vs 257 refs boundary, independent cur_default_val read failure, and section-tail short ctor. */
         bool r6o_ok = true;
         uint32_t r6o_fail = 0;
+        bool r6p_ok = true;
+        uint32_t r6p_fail = 0;
         {
             const uint64_t TEXT_RVA  = 0x3540ULL; /* intentionally non-16KB aligned like real Mach-O __text */
             const uint64_t TEXT_SIZE = 0x10000ULL;
@@ -2631,17 +2660,280 @@ int main(int argc, char **argv) {
                         r6o_fail |= 1u << 31;
                     }
                 }
+
+                /* Test 6p (Findings 01b & 01c):
+                 *   01b: In-window adjacent tail-call B (forward-adjacent in +64 window, backward-adjacent in -24
+                 *        window, exact win_n boundary, and unreadable in-window B target) -> completely
+                 *        link-order-invariant (single A & A+A succeed even when ctor stores X1 into [X0,#8];
+                 *        A+B & B+A reject with terminal_error; unreadable target fails closed as incomplete).
+                 *   01c: Conditional key selection (CSEL X1, X19, X8, NE; branched CBZ diamond; ADD X1, X19, X8;
+                 *        combined 01b+01c; plus positive controls: fixed distinct key while X19 live, and
+                 *        CSEL X1, X19, X19, NE). */
+                {
+                    /* Helper: emit a ctor that ALSO stores X1 into [X0, #8] (STR X1, [X0, #8] = 0xf9000401)
+                     * so we prove eval_callsite_window NEVER penetrates across in-window tail-call B! */
+                    uint64_t s = 0x5200ULL;
+                    uint64_t other_str_rva = vm.bin.override_str_rva + 0x20ULL; /* distinct key "different" */
+
+                    /* (01b-1) Forward-adjacent ctor right after caller (inside +64 window) AND
+                     *         Backward-adjacent ctor right before caller (inside -24 window):
+                     *         modes: 0=single A tail-B, 1=A+A (BL+B), 2=A+B (BL+B), 3=B+A (BL+B) */
+                    for (int dir = 0; dir < 2; dir++) {
+                        uint64_t adj_ctor = (dir == 0) ? (s + 56ULL) : (s - 32ULL);
+                        for (int mode = 0; mode < 4; mode++) {
+                            memset(tmem, 0, TEXT_SIZE);
+                            mock_cal_put_insn(&vm, adj_ctor + 0,  0xf9000401u); /* STR X1, [X0, #8] */
+                            mock_cal_put_insn(&vm, adj_ctor + 4,  0x39032002u); /* STRB W2, [X0, #0xC8] */
+                            mock_cal_put_insn(&vm, adj_ctor + 8,  0xd65f03c0u); /* RET */
+
+                            if (mode == 0) {
+                                /* Single A, tail-call B only */
+                                mock_cal_put_insn(&vm, s + 0,  enc_adrp(1, s + 0, vm.bin.override_str_rva));
+                                mock_cal_put_insn(&vm, s + 4,  enc_add_imm(1, 1, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                                mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, GUARD_A));
+                                mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                                mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 8, 0x20u));
+                                mock_cal_put_insn(&vm, s + 20, enc_b(s + 20, adj_ctor));
+                            } else {
+                                uint64_t g1 = (mode == 3) ? GUARD_B : GUARD_A;
+                                uint64_t g2 = (mode == 2) ? GUARD_B : GUARD_A;
+                                mock_cal_put_insn(&vm, s + 0,  enc_adrp(19, s + 0, vm.bin.override_str_rva));
+                                mock_cal_put_insn(&vm, s + 4,  enc_add_imm(19, 19, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                                mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, g1));
+                                mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(g1 & 0xFFFULL)));
+                                mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 8, 0x20u));
+                                mock_cal_put_insn(&vm, s + 20, 0xaa1303e1u); /* MOV X1, X19 */
+                                mock_cal_put_insn(&vm, s + 24, enc_bl(s + 24, adj_ctor));
+                                mock_cal_put_insn(&vm, s + 28, enc_adrp(8, s + 28, g2));
+                                mock_cal_put_insn(&vm, s + 32, enc_add_imm(8, 8, (uint32_t)(g2 & 0xFFFULL)));
+                                mock_cal_put_insn(&vm, s + 36, enc_add_imm(0, 8, 0x20u));
+                                mock_cal_put_insn(&vm, s + 40, 0xaa1303e1u); /* MOV X1, X19 */
+                                mock_cal_put_insn(&vm, s + 44, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                                mock_cal_put_insn(&vm, s + 48, enc_b(s + 48, adj_ctor));
+                            }
+
+                            bool ok_b = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal);
+                            if (mode <= 1) {
+                                if (!ok_b || !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                                    r6p_fail |= 1u << (dir * 4 + mode);
+                                }
+                            } else {
+                                if (ok_b || cal.found || !cal.terminal_error) {
+                                    r6p_fail |= 1u << (dir * 4 + mode);
+                                }
+                            }
+                        }
+                    }
+
+                    /* (01b-2) Exact win_n boundary: ctor placed at s + AFTER*4 (tgt == win_n) -> Single A MUST succeed! */
+                    {
+                        uint64_t edge_ctor = s + (uint64_t)CNWOW_CAL_REF_AFTER_INSNS * 4ULL;
+                        memset(tmem, 0, TEXT_SIZE);
+                        mock_cal_put_insn(&vm, edge_ctor + 0, 0xf9000401u); /* STR X1, [X0, #8] */
+                        mock_cal_put_insn(&vm, edge_ctor + 4, 0x39032002u); /* STRB W2, [X0, #0xC8] */
+                        mock_cal_put_insn(&vm, edge_ctor + 8, 0xd65f03c0u); /* RET */
+                        mock_cal_put_insn(&vm, s + 0,  enc_adrp(1, s + 0, vm.bin.override_str_rva));
+                        mock_cal_put_insn(&vm, s + 4,  enc_add_imm(1, 1, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, GUARD_A));
+                        mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 8, 0x20u));
+                        mock_cal_put_insn(&vm, s + 20, enc_b(s + 20, edge_ctor));
+                        if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                            !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                            r6p_fail |= 1u << 8;
+                        }
+                    }
+
+                    /* (01b-3) Unreadable in-window B target -> MUST fail closed as incomplete (non-terminal)! */
+                    {
+                        uint64_t adj_ctor = s + 40ULL;
+                        memset(tmem, 0, TEXT_SIZE);
+                        mock_cal_emit_simple_ctor(&vm, adj_ctor);
+                        mock_cal_put_insn(&vm, s + 0,  enc_adrp(1, s + 0, vm.bin.override_str_rva));
+                        mock_cal_put_insn(&vm, s + 4,  enc_add_imm(1, 1, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, GUARD_A));
+                        mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 8, 0x20u));
+                        mock_cal_put_insn(&vm, s + 20, enc_b(s + 20, adj_ctor));
+                        vm.fail_addr_lo = vm.base + adj_ctor;
+                        vm.fail_addr_hi = vm.base + adj_ctor + 4ULL;
+                        vm.fail_exact_read = true;
+                        vm.fail_exact_len = (size_t)CNWOW_CAL_MAX_CTOR_INSNS * 4u;
+                        vm.fault_hits = 0;
+                        bool ok_ur = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal);
+                        vm.fail_addr_lo = vm.fail_addr_hi = 0;
+                        vm.fail_exact_read = false;
+                        vm.fail_exact_len = 0;
+                        if (ok_ur || cal.found || cal.terminal_error || vm.fault_hits != 1) {
+                            r6p_fail |= 1u << 9;
+                        }
+                    }
+
+                    /* (01c-1) Positive control: A("overrideArchive") + B("different") + A("overrideArchive")
+                     *         while X19 stays hoisted -> MUST succeed and save A! */
+                    {
+                        memset(tmem, 0, TEXT_SIZE);
+                        mock_cal_emit_simple_ctor(&vm, CTOR0);
+                        mock_cal_put_insn(&vm, s + 0,  enc_adrp(19, s + 0, vm.bin.override_str_rva));
+                        mock_cal_put_insn(&vm, s + 4,  enc_add_imm(19, 19, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, GUARD_A));
+                        mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 8, 0x20u));
+                        mock_cal_put_insn(&vm, s + 20, 0xaa1303e1u); /* MOV X1, X19 */
+                        mock_cal_put_insn(&vm, s + 24, enc_bl(s + 24, CTOR0));
+                        /* Call #2: B with provably distinct key other_str_rva while X19 still live! */
+                        mock_cal_put_insn(&vm, s + 28, enc_adrp(8, s + 28, GUARD_B));
+                        mock_cal_put_insn(&vm, s + 32, enc_add_imm(8, 8, (uint32_t)(GUARD_B & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 36, enc_add_imm(0, 8, 0x20u));
+                        mock_cal_put_insn(&vm, s + 40, enc_adrp(1, s + 40, other_str_rva));
+                        mock_cal_put_insn(&vm, s + 44, enc_add_imm(1, 1, (uint32_t)(other_str_rva & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 48, enc_bl(s + 48, CTOR0));
+                        /* Call #3: A with X19 again */
+                        mock_cal_put_insn(&vm, s + 52, enc_adrp(8, s + 52, GUARD_A));
+                        mock_cal_put_insn(&vm, s + 56, enc_add_imm(8, 8, (uint32_t)(GUARD_A & 0xFFFULL)));
+                        mock_cal_put_insn(&vm, s + 60, enc_add_imm(0, 8, 0x20u));
+                        mock_cal_put_insn(&vm, s + 64, 0xaa1303e1u); /* MOV X1, X19 */
+                        mock_cal_put_insn(&vm, s + 68, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                        mock_cal_put_insn(&vm, s + 72, enc_b(s + 72, CTOR0));
+                        if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                            !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                            r6p_fail |= 1u << 10;
+                        }
+                    }
+
+                    /* (01c-2) Conditional CSEL key: A(fixed)+B(CSEL), B(CSEL)+A(fixed),
+                     *         combined 01b+01c (in-window B + CSEL), ADD X1, X19, X8 -> ALL MUST REJECT!
+                     *         Plus identical-arm CSEL X1, X19, X19, NE (A+A) -> MUST SUCCEED! */
+                    for (int cmode = 0; cmode < 5; cmode++) {
+                        /* cmode 0: A(fixed) then B(CSEL X1, X19, X8, NE) -> out-of-window B CTOR0 (reject)
+                         * cmode 1: B(CSEL X1, X19, X8, NE) then A(fixed) -> out-of-window B CTOR0 (reject)
+                         * cmode 2: A(fixed) then B(CSEL X1, X19, X8, NE) -> IN-WINDOW adj_ctor (reject)
+                         * cmode 3: A(fixed) then B(ADD X1, X19, X8) -> out-of-window B CTOR0 (reject)
+                         * cmode 4: A(fixed) then A(CSEL X1, X19, X19, NE) -> out-of-window B CTOR0 (PASS) */
+                        uint64_t tgt_ctor = (cmode == 2) ? (s + 72ULL) : CTOR0;
+                        memset(tmem, 0, TEXT_SIZE);
+                        mock_cal_put_insn(&vm, tgt_ctor + 0, 0xf9000401u); /* STR X1, [X0, #8] */
+                        mock_cal_put_insn(&vm, tgt_ctor + 4, 0x39032002u); /* STRB W2, [X0, #0xC8] */
+                        mock_cal_put_insn(&vm, tgt_ctor + 8, 0xd65f03c0u); /* RET */
+
+                        mock_cal_put_insn(&vm, s + 0,  enc_adrp(19, s + 0, vm.bin.override_str_rva));
+                        mock_cal_put_insn(&vm, s + 4,  enc_add_imm(19, 19, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                        if (cmode == 1) {
+                            /* Call #1: B with CSEL X1, X19, X8, NE */
+                            mock_cal_put_insn(&vm, s + 8,  enc_adrp(8, s + 8, other_str_rva));
+                            mock_cal_put_insn(&vm, s + 12, enc_add_imm(8, 8, (uint32_t)(other_str_rva & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 16, 0x9a881261u); /* CSEL X1, X19, X8, NE */
+                            mock_cal_put_insn(&vm, s + 20, enc_adrp(9, s + 20, GUARD_B));
+                            mock_cal_put_insn(&vm, s + 24, enc_add_imm(9, 9, (uint32_t)(GUARD_B & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 28, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 32, enc_bl(s + 32, tgt_ctor));
+                            /* Call #2: A with fixed X19 */
+                            mock_cal_put_insn(&vm, s + 36, enc_adrp(9, s + 36, GUARD_A));
+                            mock_cal_put_insn(&vm, s + 40, enc_add_imm(9, 9, (uint32_t)(GUARD_A & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 44, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 48, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 52, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                            mock_cal_put_insn(&vm, s + 56, enc_b(s + 56, tgt_ctor));
+                        } else {
+                            /* Call #1: A with fixed X19 */
+                            mock_cal_put_insn(&vm, s + 8,  enc_adrp(9, s + 8, GUARD_A));
+                            mock_cal_put_insn(&vm, s + 12, enc_add_imm(9, 9, (uint32_t)(GUARD_A & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 20, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 24, enc_bl(s + 24, tgt_ctor));
+                            /* Call #2: B (or A for cmode 4) with CSEL / ADD reg */
+                            uint64_t g2 = (cmode == 4) ? GUARD_A : GUARD_B;
+                            mock_cal_put_insn(&vm, s + 28, enc_adrp(8, s + 28, other_str_rva));
+                            mock_cal_put_insn(&vm, s + 32, enc_add_imm(8, 8, (uint32_t)(other_str_rva & 0xFFFULL)));
+                            if (cmode == 3) {
+                                mock_cal_put_insn(&vm, s + 36, 0x8b080261u); /* ADD X1, X19, X8 */
+                            } else if (cmode == 4) {
+                                mock_cal_put_insn(&vm, s + 36, 0x9a931261u); /* CSEL X1, X19, X19, NE */
+                            } else {
+                                mock_cal_put_insn(&vm, s + 36, 0x9a881261u); /* CSEL X1, X19, X8, NE */
+                            }
+                            mock_cal_put_insn(&vm, s + 40, enc_adrp(9, s + 40, g2));
+                            mock_cal_put_insn(&vm, s + 44, enc_add_imm(9, 9, (uint32_t)(g2 & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 48, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 52, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                            mock_cal_put_insn(&vm, s + 56, enc_b(s + 56, tgt_ctor));
+                        }
+                        bool ok_c = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal);
+                        if (cmode == 4) {
+                            if (!ok_c || !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                                r6p_fail |= 1u << (11 + cmode);
+                            }
+                        } else {
+                            if (ok_c || cal.found || !cal.terminal_error) {
+                                r6p_fail |= 1u << (11 + cmode);
+                            }
+                        }
+                    }
+
+                    /* (01c-3) Branched CBZ diamond conditional key (A fixed + B diamond, and swapped B diamond + A fixed)
+                     *         -> BOTH MUST REJECT with terminal_error == true! */
+                    for (int swap = 0; swap < 2; swap++) {
+                        memset(tmem, 0, TEXT_SIZE);
+                        mock_cal_emit_simple_ctor(&vm, CTOR0);
+                        mock_cal_put_insn(&vm, s + 0,  enc_adrp(19, s + 0, vm.bin.override_str_rva));
+                        mock_cal_put_insn(&vm, s + 4,  enc_add_imm(19, 19, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                        if (swap == 0) {
+                            /* Call #1: A fixed */
+                            mock_cal_put_insn(&vm, s + 8,  enc_adrp(9, s + 8, GUARD_A));
+                            mock_cal_put_insn(&vm, s + 12, enc_add_imm(9, 9, (uint32_t)(GUARD_A & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 16, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 20, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 24, enc_bl(s + 24, CTOR0));
+                            /* Call #2: CBZ W5 -> diff (+12 -> s+40), else MOV X1, X19; B merge (+12 -> s+48) */
+                            mock_cal_put_insn(&vm, s + 28, 0x34000065u); /* CBZ W5, +12 -> s+40 */
+                            mock_cal_put_insn(&vm, s + 32, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 36, enc_b(s + 36, s + 48));
+                            mock_cal_put_insn(&vm, s + 40, enc_adrp(1, s + 40, other_str_rva));
+                            mock_cal_put_insn(&vm, s + 44, enc_add_imm(1, 1, (uint32_t)(other_str_rva & 0xFFFULL)));
+                            /* merge at s+48 */
+                            mock_cal_put_insn(&vm, s + 48, enc_adrp(9, s + 48, GUARD_B));
+                            mock_cal_put_insn(&vm, s + 52, enc_add_imm(9, 9, (uint32_t)(GUARD_B & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 56, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 60, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                            mock_cal_put_insn(&vm, s + 64, enc_b(s + 64, CTOR0));
+                        } else {
+                            /* Call #1: B diamond */
+                            mock_cal_put_insn(&vm, s + 8,  0x34000065u); /* CBZ W5, +12 -> s+20 */
+                            mock_cal_put_insn(&vm, s + 12, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 16, enc_b(s + 16, s + 28));
+                            mock_cal_put_insn(&vm, s + 20, enc_adrp(1, s + 20, other_str_rva));
+                            mock_cal_put_insn(&vm, s + 24, enc_add_imm(1, 1, (uint32_t)(other_str_rva & 0xFFFULL)));
+                            /* merge at s+28 */
+                            mock_cal_put_insn(&vm, s + 28, enc_adrp(9, s + 28, GUARD_B));
+                            mock_cal_put_insn(&vm, s + 32, enc_add_imm(9, 9, (uint32_t)(GUARD_B & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 36, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 40, enc_bl(s + 40, CTOR0));
+                            /* Call #2: A fixed */
+                            mock_cal_put_insn(&vm, s + 44, enc_adrp(9, s + 44, GUARD_A));
+                            mock_cal_put_insn(&vm, s + 48, enc_add_imm(9, 9, (uint32_t)(GUARD_A & 0xFFFULL)));
+                            mock_cal_put_insn(&vm, s + 52, enc_add_imm(0, 9, 0x20u));
+                            mock_cal_put_insn(&vm, s + 56, 0xaa1303e1u); /* MOV X1, X19 */
+                            mock_cal_put_insn(&vm, s + 60, 0xa8c24ff4u); /* LDP X20, X19, [SP], #32 */
+                            mock_cal_put_insn(&vm, s + 64, enc_b(s + 64, CTOR0));
+                        }
+                        if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                            cal.found || !cal.terminal_error) {
+                            r6p_fail |= 1u << (16 + swap);
+                        }
+                    }
+                }
             }
             free(tmem);
             free(dmem);
             r6o_ok = (r6o_fail == 0);
+            r6p_ok = (r6p_fail == 0);
         }
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X 6l=%d 6m=%d 6n=%d 6o=%d(fail=0x%X)\n",
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X 6l=%d 6m=%d 6n=%d 6o=%d(fail=0x%X) 6p=%d(fail=0x%X)\n",
                r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb,
                r6h_no_callee, r6h_retail, r6h_ret_callee, r6h_forever, r6h_for_callee,
                r6i_vtable_other_rej, r6i_cold_ret_rej, r6i_other_then_this, r6i_ambig_with_base,
-               r6j_pos, r6j_neg, r6k_reject, r6l_ok, r6m_ok, r6n_ok, r6o_ok, r6o_fail);
+               r6j_pos, r6j_neg, r6k_reject, r6l_ok, r6m_ok, r6n_ok, r6o_ok, r6o_fail, r6p_ok, r6p_fail);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
             r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
             r6h_no_callee != 0 || cold_rva_ret == 0 || cold_rva_for == 0 ||
@@ -2650,7 +2942,7 @@ int main(int argc, char **argv) {
             r6i_vtable_other_rej != 0 || r6i_cold_ret_rej != 0 ||
             r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
             !r6j_pos || r6j_neg || r6k_reject != 0 ||
-            !r6l_ok || !r6m_ok || !r6n_ok || !r6o_ok) {
+            !r6l_ok || !r6m_ok || !r6n_ok || !r6o_ok || !r6p_ok) {
             printf("  FAIL Test 6!\n");
             fails++;
         }

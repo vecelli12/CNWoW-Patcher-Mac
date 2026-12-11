@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.3"
+#define HELPER_VER        "2.4.4"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -892,6 +892,8 @@ static bool sync_and_persist_offsets_full(
     bool already_clean = false;
     recovery_conflict_t recovery_conflicts[MAX_OFFSETS];
     int recovery_conflict_cnt = 0;
+    int recovery_evicted_cnt = 0;
+    bool did_disk_reload_ok = false;
 
     pthread_mutex_lock(&g_lock);
     if (need_disk_reload && g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
@@ -903,6 +905,7 @@ static bool sync_and_persist_offsets_full(
         }
         g_offset_count = bn;
         if (rst == CACHE_LOAD_OK) {
+            did_disk_reload_ok = true;
             for (int i = 0; i < ndisk; i++) {
                 if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
                     (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
@@ -910,25 +913,67 @@ static bool sync_and_persist_offsets_full(
                 }
             }
         }
+        /* Two-phase recovery merge against immutable pre-eviction disk_staged[] (04b):
+         *  - Pass 1: judge ALL same-UUID conflicts & legacy 2-col complements against disk_staged[]
+         *    BEFORE any new session entry can evict the oldest disk entry at capacity (MAX_OFFSETS).
+         *  - Pass 2: insert genuinely new session UUIDs (not present in disk_staged[]) under normal
+         *    FIFO capacity eviction, logging capacity evictions separately from conflict rejections. */
+        bool sess_in_disk[MAX_OFFSETS];
+        memset(sess_in_disk, 0, sizeof(sess_in_disk));
         bool recovery_changed = false;
+
         for (int i = 0; i < nsession; i++) {
-            if (is_builtin_offset_uuid_locked(session_dyn[i].uuid)) continue;
-            uint64_t prev_rva = 0, prev_cptr = 0;
-            bool existed = lookup_offset_locked(session_dyn[i].uuid, &prev_rva, &prev_cptr);
-            if (!add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
-                                   session_dyn[i].cvar_ptr_rva, NULL)) {
+            if (is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
+                sess_in_disk[i] = true;
+                continue;
+            }
+            if (!did_disk_reload_ok) continue;
+            int disk_idx = -1;
+            for (int d = 0; d < ndisk; d++) {
+                if (strcmp(disk_staged[d].uuid, session_dyn[i].uuid) == 0) {
+                    disk_idx = d;
+                    break;
+                }
+            }
+            if (disk_idx < 0) continue;
+            sess_in_disk[i] = true;
+            const offset_entry_t *de = &disk_staged[disk_idx];
+            bool conflict = (de->uncensor_rva != session_dyn[i].uncensor_rva) ||
+                            (session_dyn[i].cvar_ptr_rva != 0 && de->cvar_ptr_rva != 0 &&
+                             de->cvar_ptr_rva != session_dyn[i].cvar_ptr_rva);
+            if (conflict) {
                 if (recovery_conflict_cnt < MAX_OFFSETS) {
                     recovery_conflict_t *rc = &recovery_conflicts[recovery_conflict_cnt++];
                     snprintf(rc->uuid, sizeof(rc->uuid), "%s", session_dyn[i].uuid);
-                    rc->disk_rva  = prev_rva;
-                    rc->disk_cptr = prev_cptr;
+                    rc->disk_rva  = de->uncensor_rva;
+                    rc->disk_cptr = de->cvar_ptr_rva;
                     rc->sess_rva  = session_dyn[i].uncensor_rva;
                     rc->sess_cptr = session_dyn[i].cvar_ptr_rva;
                 }
-            } else if (!existed || (prev_cptr == 0 && session_dyn[i].cvar_ptr_rva != 0)) {
-                recovery_changed = true;
+                continue;
+            }
+            /* Compatible with authoritative disk entry: update in-place only if still resident
+             * (zero evictions), marking recovery_changed when complementing a legacy 2-col row. */
+            uint64_t cur_rva = 0, cur_cptr = 0;
+            if (lookup_offset_locked(session_dyn[i].uuid, &cur_rva, &cur_cptr)) {
+                if (add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                      session_dyn[i].cvar_ptr_rva, NULL) &&
+                    cur_cptr == 0 && session_dyn[i].cvar_ptr_rva != 0) {
+                    recovery_changed = true;
+                }
             }
         }
+
+        for (int i = 0; i < nsession; i++) {
+            if (sess_in_disk[i] || is_builtin_offset_uuid_locked(session_dyn[i].uuid)) continue;
+            bool ev = false;
+            if (add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
+                                  session_dyn[i].cvar_ptr_rva, &ev)) {
+                recovery_changed = true;
+                if (ev) recovery_evicted_cnt++;
+            }
+        }
+
         g_cache_load_degraded = false;
         if (recovery_changed || rst == CACHE_LOAD_MISSING) {
             g_offset_epoch++;
@@ -944,12 +989,30 @@ static bool sync_and_persist_offsets_full(
     bool add_ok = true;
     bool conflict_rejected = false;
     if (add_entry) {
-        add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, out_evicted);
-        if (add_ok) {
-            g_offset_epoch++;
-            g_cache_dirty = true;
-        } else if (uuid && uuid[0] && uncensor_rva != 0) {
+        bool disk_snap_conflict = false;
+        if (did_disk_reload_ok && uuid && uuid[0] && uncensor_rva != 0) {
+            for (int d = 0; d < ndisk; d++) {
+                if (strcmp(disk_staged[d].uuid, uuid) == 0) {
+                    if (disk_staged[d].uncensor_rva != uncensor_rva ||
+                        (cvar_ptr_rva != 0 && disk_staged[d].cvar_ptr_rva != 0 &&
+                         disk_staged[d].cvar_ptr_rva != cvar_ptr_rva)) {
+                        disk_snap_conflict = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (disk_snap_conflict) {
+            add_ok = false;
             conflict_rejected = true;
+        } else {
+            add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, out_evicted);
+            if (add_ok) {
+                g_offset_epoch++;
+                g_cache_dirty = true;
+            } else if (uuid && uuid[0] && uncensor_rva != 0) {
+                conflict_rejected = true;
+            }
         }
     }
 
@@ -976,6 +1039,10 @@ static bool sync_and_persist_offsets_full(
                      (unsigned long long)recovery_conflicts[i].sess_rva,
                      (unsigned long long)recovery_conflicts[i].sess_cptr);
         }
+    }
+    if (recovery_evicted_cnt > 0) {
+        emit_log("提示: 缓存恢复合并新记录时已达容量上限 (%d 条)，按容量策略淘汰 %d 条最旧记录",
+                 MAX_OFFSETS, recovery_evicted_cnt);
     }
     if (conflict_rejected) {
         emit_log("警告: 拒绝写入冲突的同 UUID 偏移记录 (UUID %.8s…, 新 RVA=0x%llX/0x%llX)，已保留原记录",
