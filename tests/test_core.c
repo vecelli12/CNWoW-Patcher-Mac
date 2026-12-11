@@ -1654,11 +1654,143 @@ int main(int argc, char **argv) {
             cnwow_ctor_find_default_field_with_callee_ex(
                 t6k_bl2_after_base, 9, k_retail_base, n_ret_base, 0xB6874ULL, k_wow_noreturn_trap, n_trap);
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X\n",
+        /* 6l: Direct SP/X29 byte-range overlap rejections vs disjoint/indirect controls (Item 02 first half) */
+        const uint32_t sp_overlap_ops[] = {
+            0x3900a7e1u, /* STRB W1, [SP, #0x29]   -> [0x29, 0x2A) overlaps [0x28, 0x30) */
+            0xb9002fe1u, /* STR  W1, [SP, #0x2C]   -> [0x2C, 0x30) overlaps [0x28, 0x30) */
+            0xa9020be1u, /* STP  X1, X2, [SP, #0x20] -> [0x20, 0x30) overlaps [0x28, 0x30) */
+            0x3d800be0u, /* STR  Q0, [SP, #0x20]   -> [0x20, 0x30) overlaps [0x28, 0x30) */
+            0xf8226be1u, /* STR  X1, [SP, X2]      -> dynamic SP register-offset store */
+        };
+        const uint32_t sp_disjoint_ops[] = {
+            0xb90027e1u, /* STR  W1, [SP, #0x24]   -> [0x24, 0x28) adjacent below */
+            0x3900c3e1u, /* STRB W1, [SP, #0x30]   -> [0x30, 0x31) adjacent above */
+            0xa9018be1u, /* STP  X1, X2, [SP, #0x18] -> [0x18, 0x28) adjacent below */
+            0x3d8007e0u, /* STR  Q0, [SP, #0x10]   -> [0x10, 0x20) disjoint */
+            0xf9001422u, /* STR  X2, [X1, #0x28]   -> indirect non-stack store (intentionally allowed) */
+        };
+        bool r6l_ok = true;
+        for (size_t oi = 0; oi < sizeof(sp_overlap_ops) / sizeof(sp_overlap_ops[0]); oi++) {
+            uint32_t mut[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+            memcpy(mut, cal_sched_sp, sizeof(cal_sched_sp));
+            mut[9] = sp_overlap_ops[oi];
+            if (cnwow_callee_returns_arg0(mut, n_sched_sp, 0x10000ULL)) r6l_ok = false;
+        }
+        for (size_t di = 0; di < sizeof(sp_disjoint_ops) / sizeof(sp_disjoint_ops[0]); di++) {
+            uint32_t mut[sizeof(cal_sched_sp) / sizeof(cal_sched_sp[0])];
+            memcpy(mut, cal_sched_sp, sizeof(cal_sched_sp));
+            mut[9] = sp_disjoint_ops[di];
+            if (!cnwow_callee_returns_arg0(mut, n_sched_sp, 0x10000ULL)) r6l_ok = false;
+        }
+        {
+            uint32_t fp_ov[sizeof(cal_sched_fp) / sizeof(cal_sched_fp[0])];
+            memcpy(fp_ov, cal_sched_fp, sizeof(cal_sched_fp));
+            fp_ov[9] = 0xb81ec3a1u; /* STUR W1, [X29, #-0x14] overlaps [-0x18, -0x10) */
+            if (cnwow_callee_returns_arg0(fp_ov, n_sched_fp, 0x10000ULL)) r6l_ok = false;
+
+            uint32_t fp_ok[sizeof(cal_sched_fp) / sizeof(cal_sched_fp[0])];
+            memcpy(fp_ok, cal_sched_fp, sizeof(cal_sched_fp));
+            fp_ok[9] = 0xb81e43a1u; /* STUR W1, [X29, #-0x1C] adjacent [-0x1C, -0x18) */
+            if (!cnwow_callee_returns_arg0(fp_ok, n_sched_fp, 0x10000ULL)) r6l_ok = false;
+        }
+
+        /* 6m: Centralized window boundaries (at limit passes, limit + 1 fails) */
+        bool r6m_ok = true;
+        {
+            /* ctor window = 64 */
+            uint32_t ctor_lim[CNWOW_CAL_MAX_CTOR_INSNS + 1];
+            ctor_lim[0] = 0x39032002u; /* STRB W2, [X0, #0xC8] */
+            for (int k = 1; k < CNWOW_CAL_MAX_CTOR_INSNS; k++) ctor_lim[k] = 0xd503201fu;
+            ctor_lim[CNWOW_CAL_MAX_CTOR_INSNS - 1] = 0xd65f03c0u; /* RET at idx 63 */
+            if (cnwow_ctor_find_default_field(ctor_lim, CNWOW_CAL_MAX_CTOR_INSNS) != 0xC8) r6m_ok = false;
+            ctor_lim[CNWOW_CAL_MAX_CTOR_INSNS - 1] = 0xd503201fu;
+            ctor_lim[CNWOW_CAL_MAX_CTOR_INSNS] = 0xd65f03c0u; /* RET pushed to idx 64 */
+            if (cnwow_ctor_find_default_field(ctor_lim, CNWOW_CAL_MAX_CTOR_INSNS) != 0) r6m_ok = false;
+
+            /* callee window = 512 */
+            uint32_t callee_lim[CNWOW_CAL_MAX_CALLEE_INSNS + 1];
+            for (int k = 0; k < CNWOW_CAL_MAX_CALLEE_INSNS; k++) callee_lim[k] = 0xd503201fu;
+            callee_lim[CNWOW_CAL_MAX_CALLEE_INSNS - 1] = 0xd65f03c0u; /* RET at idx 511 */
+            if (!cnwow_callee_returns_arg0(callee_lim, CNWOW_CAL_MAX_CALLEE_INSNS, 0x10000ULL)) r6m_ok = false;
+            callee_lim[CNWOW_CAL_MAX_CALLEE_INSNS - 1] = 0xd503201fu;
+            callee_lim[CNWOW_CAL_MAX_CALLEE_INSNS] = 0xd65f03c0u; /* RET pushed to idx 512 */
+            if (cnwow_callee_returns_arg0(callee_lim, CNWOW_CAL_MAX_CALLEE_INSNS, 0x10000ULL)) r6m_ok = false;
+
+            /* cold trap window = 32 */
+            uint32_t cold_lim[CNWOW_CAL_MAX_COLD_INSNS + 1];
+            for (int k = 0; k < CNWOW_CAL_MAX_COLD_INSNS; k++) cold_lim[k] = 0xd503201fu;
+            cold_lim[CNWOW_CAL_MAX_COLD_INSNS - 1] = 0xd4200020u; /* BRK #1 at idx 31 */
+            if (!cnwow_insn_block_is_noreturn_trap(cold_lim, CNWOW_CAL_MAX_COLD_INSNS)) r6m_ok = false;
+            cold_lim[CNWOW_CAL_MAX_COLD_INSNS - 1] = 0xd503201fu;
+            cold_lim[CNWOW_CAL_MAX_COLD_INSNS] = 0xd4200020u; /* BRK pushed to idx 32 */
+            if (cnwow_insn_block_is_noreturn_trap(cold_lim, CNWOW_CAL_MAX_COLD_INSNS)) r6m_ok = false;
+
+            /* epilogue backtrack window = 24 (slot load at idx 10, CMP at idx 10+24=34 vs 10+25=35) */
+            for (int over = 0; over <= 1; over++) {
+                int pad = (CNWOW_CAL_MAX_EPI_BACK_INSNS - 6) + over; /* 18 (dist=24) vs 19 (dist=25) */
+                uint32_t epi_buf[64];
+                int w = 0;
+                for (int k = 0; k < 16; k++) epi_buf[w++] = cal_sched_sp[k];
+                for (int k = 0; k < pad; k++) epi_buf[w++] = 0xd503201fu;
+                for (int k = 16; k < n_sched_sp; k++) epi_buf[w++] = cal_sched_sp[k];
+                bool ok_epi = cnwow_callee_returns_arg0(epi_buf, w, 0x10000ULL);
+                if (over == 0 && !ok_epi) r6m_ok = false;
+                if (over == 1 && ok_epi)  r6m_ok = false;
+            }
+
+            /* B.NE -> MOV distance = 8 (pad 7 -> dist 8 passes; pad 8 -> dist 9 fails) */
+            for (int over = 0; over <= 1; over++) {
+                int pad = (CNWOW_CAL_MAX_BNE_TO_MOV - 1) + over; /* 7 vs 8 */
+                uint32_t bne_buf[48];
+                int w = 0;
+                for (int k = 0; k < 17; k++) bne_buf[w++] = cal_sched_sp[k];
+                bne_buf[w++] = 0x54000001u | (((uint32_t)(4 + pad)) << 5); /* B.NE -> ret_idx + 1 */
+                for (int k = 0; k < pad; k++) bne_buf[w++] = 0xd503201fu;
+                for (int k = 18; k < n_sched_sp; k++) bne_buf[w++] = cal_sched_sp[k];
+                bool ok_bne = cnwow_callee_returns_arg0(bne_buf, w, 0x10000ULL);
+                if (over == 0 && !ok_bne) r6m_ok = false;
+                if (over == 1 && ok_bne)  r6m_ok = false;
+            }
+        }
+
+        /* 6n: Multi-candidate selection (unique, equivalent merge in both orders, conflict in both orders, truncated) */
+        bool r6n_ok = true;
+        {
+            cnwow_cal_candidate_t cA = { 0x1000ULL, 0x63715D0ULL, 0x63715F0ULL, 0xBBAB0ULL, 0xC8u, 0x63716B8ULL, 0x6371600ULL };
+            cnwow_cal_candidate_t cA_dup = { 0x2000ULL, 0x63715D0ULL, 0x63715F0ULL, 0xBBAB0ULL, 0xC8u, 0x63716B8ULL, 0x6371600ULL };
+            cnwow_cal_candidate_t cB_diff_rva = { 0x3000ULL, 0x63725D0ULL, 0x63725F0ULL, 0xBBAB0ULL, 0xC8u, 0x63726B8ULL, 0x6372600ULL };
+            cnwow_cal_candidate_t cB_diff_obj = { 0x4000ULL, 0x63715E0ULL, 0x6371600ULL, 0xBBAB0ULL, 0xB8u, 0x63716B8ULL, 0x6371610ULL };
+            int idx = -1;
+            char cerr[256] = {0};
+
+            /* Empty & non-truncated */
+            if (cnwow_cal_select_unique_candidate(NULL, 0, false, &idx, cerr, sizeof(cerr)) != 0 || idx != -1) r6n_ok = false;
+            /* Single unique */
+            if (cnwow_cal_select_unique_candidate(&cA, 1, false, &idx, cerr, sizeof(cerr)) != 1 || idx != 0) r6n_ok = false;
+            /* Equivalent merge: both [cA, cA_dup] and [cA_dup, cA] select canonical lowest str_ref_rva */
+            cnwow_cal_candidate_t eq_ab[2] = { cA, cA_dup };
+            cnwow_cal_candidate_t eq_ba[2] = { cA_dup, cA };
+            if (cnwow_cal_select_unique_candidate(eq_ab, 2, false, &idx, cerr, sizeof(cerr)) != 1 || idx != 0) r6n_ok = false;
+            if (cnwow_cal_select_unique_candidate(eq_ba, 2, false, &idx, cerr, sizeof(cerr)) != 1 || idx != 1) r6n_ok = false;
+            /* Conflict (different uncensor_rva): MUST reject in BOTH orders */
+            cnwow_cal_candidate_t cf_ab[2] = { cA, cB_diff_rva };
+            cnwow_cal_candidate_t cf_ba[2] = { cB_diff_rva, cA };
+            if (cnwow_cal_select_unique_candidate(cf_ab, 2, false, &idx, cerr, sizeof(cerr)) != -1 || !cerr[0]) r6n_ok = false;
+            if (cnwow_cal_select_unique_candidate(cf_ba, 2, false, &idx, cerr, sizeof(cerr)) != -1 || !cerr[0]) r6n_ok = false;
+            /* Conflict (same uncensor_rva but different obj_rva): MUST reject in BOTH orders */
+            cnwow_cal_candidate_t co_ab[2] = { cA, cB_diff_obj };
+            cnwow_cal_candidate_t co_ba[2] = { cB_diff_obj, cA };
+            if (cnwow_cal_select_unique_candidate(co_ab, 2, false, &idx, cerr, sizeof(cerr)) != -1) r6n_ok = false;
+            if (cnwow_cal_select_unique_candidate(co_ba, 2, false, &idx, cerr, sizeof(cerr)) != -1) r6n_ok = false;
+            /* Truncated overflow: MUST fail closed even with 1 valid candidate */
+            if (cnwow_cal_select_unique_candidate(&cA, 1, true, &idx, cerr, sizeof(cerr)) != -1 || !cerr[0]) r6n_ok = false;
+        }
+
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X 6l=%d 6m=%d 6n=%d\n",
                r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb,
                r6h_no_callee, r6h_retail, r6h_ret_callee, r6h_forever, r6h_for_callee,
                r6i_vtable_other_rej, r6i_cold_ret_rej, r6i_other_then_this, r6i_ambig_with_base,
-               r6j_pos, r6j_neg, r6k_reject);
+               r6j_pos, r6j_neg, r6k_reject, r6l_ok, r6m_ok, r6n_ok);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
             r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
             r6h_no_callee != 0 || cold_rva_ret == 0 || cold_rva_for == 0 ||
@@ -1666,7 +1798,8 @@ int main(int argc, char **argv) {
             r6h_retail != 0xC8 || r6h_forever != 0xC8 ||
             r6i_vtable_other_rej != 0 || r6i_cold_ret_rej != 0 ||
             r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
-            !r6j_pos || r6j_neg || r6k_reject != 0) {
+            !r6j_pos || r6j_neg || r6k_reject != 0 ||
+            !r6l_ok || !r6m_ok || !r6n_ok) {
             printf("  FAIL Test 6!\n");
             fails++;
         }

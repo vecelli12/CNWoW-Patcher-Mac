@@ -71,6 +71,15 @@ static int cmd_status(void) {
     return 0;
 }
 
+static void format_default_byte_str(const cnwow_calibration_t *cal, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (!cal || !cal->cur_default_readable) {
+        snprintf(buf, cap, "不可读");
+    } else {
+        snprintf(buf, cap, "%u", (unsigned)cal->cur_default_val);
+    }
+}
+
 static int cmd_calibrate(void) {
     printf("=== 闸门 1 & 闸门 2：附加验证 + 自动定位 overrideArchive ===\n");
     if (geteuid() != 0) {
@@ -141,7 +150,9 @@ static int cmd_calibrate(void) {
                (unsigned long long)cal.ctor_rva, cal.field_offset);
         printf("  >>> 反和谐目标 RVA: 0x%llX <<<\n", (unsigned long long)cal.uncensor_rva);
         printf("  CVar* 指针 RVA:     0x%llX\n", (unsigned long long)cal.cvar_ptr_rva);
-        printf("  当前默认值字节:     %u\n", (unsigned)cal.cur_default_val);
+        char def_byte_str[32] = {0};
+        format_default_byte_str(&cal, def_byte_str, sizeof(def_byte_str));
+        printf("  当前默认值字节:     %s\n", def_byte_str);
         printf("  当前 CVar 运行值:   %d\n", cal.cur_cvar_val);
         mach_port_deallocate(mach_task_self(), task);
         return 0;

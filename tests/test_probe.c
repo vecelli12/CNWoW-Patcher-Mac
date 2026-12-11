@@ -43,5 +43,25 @@ int main(void) {
     }
 
     printf("[OK] cnwow_probe pin_tracker handles (pid, start_time_us) reuse, error preservation & >32 pruning\n");
+
+    /* 5. Default-byte diagnostic formatting MUST distinguish 0, non-zero, and unreadable */
+    cnwow_calibration_t cal;
+    char def_buf[32];
+    memset(&cal, 0, sizeof(cal));
+    cal.cur_default_readable = true;
+    cal.cur_default_val = 0;
+    format_default_byte_str(&cal, def_buf, sizeof(def_buf));
+    assert(strcmp(def_buf, "0") == 0);
+
+    cal.cur_default_readable = true;
+    cal.cur_default_val = 1;
+    format_default_byte_str(&cal, def_buf, sizeof(def_buf));
+    assert(strcmp(def_buf, "1") == 0);
+
+    cal.cur_default_readable = false;
+    cal.cur_default_val = 0;
+    format_default_byte_str(&cal, def_buf, sizeof(def_buf));
+    assert(strcmp(def_buf, "不可读") == 0);
+    printf("[OK] cnwow_probe default-byte formatting distinguishes 0, 1, and 不可读\n");
     return 0;
 }

@@ -168,6 +168,40 @@ int cnwow_analyze_ref_window(
     uint64_t *out_window_start_rva
 );
 
+/* Centralized ARM64 auto-calibration scan window limits */
+#define CNWOW_CAL_MAX_REFS           256
+#define CNWOW_CAL_REF_BEFORE_INSNS   24
+#define CNWOW_CAL_REF_AFTER_INSNS    24
+#define CNWOW_CAL_MAX_CTOR_INSNS     64
+#define CNWOW_CAL_MAX_CALLEE_INSNS   512
+#define CNWOW_CAL_MAX_COLD_INSNS     32
+#define CNWOW_CAL_MAX_EPI_BACK_INSNS 24
+#define CNWOW_CAL_MAX_BNE_TO_MOV     8
+
+/* Single qualified overrideArchive calibration candidate extracted from one code reference */
+typedef struct {
+    uint64_t str_ref_rva;
+    uint64_t guard_rva;
+    uint64_t obj_rva;
+    uint64_t ctor_rva;
+    uint32_t field_offset;
+    uint64_t uncensor_rva;
+    uint64_t cvar_ptr_rva;
+} cnwow_cal_candidate_t;
+
+/* Reduce all qualified calibration candidates into a single order-independent result:
+ *  returns  1 and sets *out_idx if unique (or all candidates agree on obj_rva/uncensor_rva/cvar_ptr_rva),
+ *  returns  0 if count == 0 and !truncated,
+ *  returns -1 (fail-closed) if truncated or if any two qualified candidates disagree. */
+int cnwow_cal_select_unique_candidate(
+    const cnwow_cal_candidate_t *cands,
+    int count,
+    bool truncated,
+    int *out_idx,
+    char *errbuf,
+    size_t errcap
+);
+
 /* Automatically resolve overrideArchive default-byte RVA from decrypted __TEXT,__text */
 typedef struct {
     bool found;
@@ -178,7 +212,8 @@ typedef struct {
     uint32_t field_offset;      /* Byte offset inside CVarBool (e.g. 0xC8) */
     uint64_t uncensor_rva;      /* Final RVA to pin to 0 (obj_rva + field_offset) */
     uint64_t cvar_ptr_rva;      /* RVA of CVar* pointer (obj_rva + 0x10) for verification */
-    uint8_t cur_default_val;    /* Live byte at base + uncensor_rva */
+    uint8_t cur_default_val;    /* Live byte at base + uncensor_rva (valid only if cur_default_readable) */
+    bool cur_default_readable;  /* true iff cnwow_vm_read succeeded for cur_default_val */
     int32_t cur_cvar_val;       /* Live CVar int value at [cvar_ptr + 0x14], or -1 if unreadable */
     uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
     char error[256];
