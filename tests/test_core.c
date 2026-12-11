@@ -128,6 +128,12 @@ typedef struct {
     uint64_t fail_addr_hi;
     size_t fail_min_len;
     size_t fail_max_len;
+    bool fail_exact_read;
+    size_t fail_exact_len;
+    int fault_hits;
+    uint64_t ok_watch_addr;
+    size_t ok_watch_len;
+    int ok_watch_hits;
 } mock_cal_vm_t;
 
 static void mock_cal_put_insn(mock_cal_vm_t *vm, uint64_t rva, uint32_t insn) {
@@ -205,15 +211,26 @@ static bool mock_cal_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
     if (!vm || !buf || len == 0 || UINT64_MAX - addr < len) return false;
     uint64_t end = addr + len;
 
-    if (vm->fail_min_len > 0 && len >= vm->fail_min_len &&
-        (vm->fail_addr_hi == 0 || (addr < vm->fail_addr_hi && end > vm->fail_addr_lo))) {
-        return false;
-    }
-    if (vm->fail_addr_hi > vm->fail_addr_lo &&
-        addr < vm->fail_addr_hi && end > vm->fail_addr_lo) {
-        bool len_match = (vm->fail_min_len == 0 || len >= vm->fail_min_len) &&
-                         (vm->fail_max_len == 0 || len <= vm->fail_max_len);
-        if (len_match) return false;
+    if (vm->fail_exact_read) {
+        if (addr == vm->fail_addr_lo && len == vm->fail_exact_len) {
+            vm->fault_hits++;
+            return false;
+        }
+    } else {
+        if (vm->fail_min_len > 0 && len >= vm->fail_min_len &&
+            (vm->fail_addr_hi == 0 || (addr < vm->fail_addr_hi && end > vm->fail_addr_lo))) {
+            vm->fault_hits++;
+            return false;
+        }
+        if (vm->fail_addr_hi > vm->fail_addr_lo &&
+            addr < vm->fail_addr_hi && end > vm->fail_addr_lo) {
+            bool len_match = (vm->fail_min_len == 0 || len >= vm->fail_min_len) &&
+                             (vm->fail_max_len == 0 || len <= vm->fail_max_len);
+            if (len_match) {
+                vm->fault_hits++;
+                return false;
+            }
+        }
     }
 
     if (vm->require_aligned_fallback && len <= 0x4000 && len > 0x400) {
@@ -227,12 +244,18 @@ static bool mock_cal_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
     uint64_t text_hi = text_lo + vm->bin.text_sect_size;
     if (addr >= text_lo && end <= text_hi) {
         memcpy(buf, vm->text_mem + (addr - text_lo), len);
+        if (vm->ok_watch_len > 0 && addr == vm->ok_watch_addr && len == vm->ok_watch_len) {
+            vm->ok_watch_hits++;
+        }
         return true;
     }
     uint64_t data_lo = vm->base + vm->bin.data_rva_start;
     uint64_t data_hi = vm->base + vm->bin.data_rva_end;
     if (addr >= data_lo && end <= data_hi) {
         memcpy(buf, vm->data_mem + (addr - data_lo), len);
+        if (vm->ok_watch_len > 0 && addr == vm->ok_watch_addr && len == vm->ok_watch_len) {
+            vm->ok_watch_hits++;
+        }
         return true;
     }
     return false;
@@ -1983,8 +2006,8 @@ int main(int argc, char **argv) {
                 const uint64_t SITE1 = 0x5100ULL;
                 const uint64_t CTOR0 = 0x4800ULL;
                 const uint64_t CTOR1 = 0x5800ULL;
-                const uint64_t CALLEE1 = 0x5A00ULL;
-                const uint64_t COLD1 = 0x5C00ULL;
+                const uint64_t CALLEE1 = 0x5A00ULL; /* reads [0x5A00 .. 0x6200) (512 insns) */
+                const uint64_t COLD1 = 0x7000ULL;   /* strictly disjoint from CALLEE1 read window */
                 const uint64_t GUARD_A = 0x90100ULL; /* obj_A = 0x90120, uncensor_A = 0x901E8, cvar_A = 0x90130 */
                 const uint64_t GUARD_B = 0x90400ULL; /* obj_B = 0x90420, uncensor_B = 0x904E8, cvar_B = 0x90430 */
                 cnwow_calibration_t cal;
@@ -2026,25 +2049,47 @@ int main(int argc, char **argv) {
                 }
 
                 /* 6o-4: Unreadable second candidate (a) ref window, (b) ctor, (c) callee, (d) cold ->
-                 *       ALL MUST fail closed with terminal_error == false (retryable)! */
+                 *       ALL MUST prove the immediately preceding stage read succeeded (ok_watch_hits == 1),
+                 *       the exact targeted stage read faulted once (fault_hits == 1), and calibration
+                 *       failed closed with terminal_error == false (retryable)! */
                 memset(tmem, 0, TEXT_SIZE);
                 mock_cal_emit_simple_ctor(&vm, CTOR0);
                 mock_cal_emit_base_ctor_chain(&vm, CTOR1, CALLEE1, COLD1);
                 mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
                 mock_cal_emit_site(&vm, SITE1, GUARD_A, 0x20u, CTOR1);
-                uint64_t fault_rvas[4] = { SITE1 + 12ULL, CTOR1, CALLEE1, COLD1 };
+                const uint64_t site1_win_rva = (SITE1 + 12ULL) - (uint64_t)CNWOW_CAL_REF_BEFORE_INSNS * 4ULL;
+                const size_t   site1_win_len = (size_t)(CNWOW_CAL_REF_BEFORE_INSNS + CNWOW_CAL_REF_AFTER_INSNS) * sizeof(uint32_t);
+                const size_t   ctor_read_len = (size_t)CNWOW_CAL_MAX_CTOR_INSNS * sizeof(uint32_t);
+                const size_t   callee_read_len = (size_t)CNWOW_CAL_MAX_CALLEE_INSNS * sizeof(uint32_t);
+                const size_t   cold_read_len = (size_t)CNWOW_CAL_MAX_COLD_INSNS * sizeof(uint32_t);
+                const uint64_t stage_rvas[4]  = { site1_win_rva, CTOR1, CALLEE1, COLD1 };
+                const size_t   stage_lens[4]  = { site1_win_len, ctor_read_len, callee_read_len, cold_read_len };
+                const uint64_t prev_rvas[4]   = { CTOR0, site1_win_rva, CTOR1, CALLEE1 };
+                const size_t   prev_lens[4]   = { ctor_read_len, site1_win_len, ctor_read_len, callee_read_len };
                 for (int fi = 0; fi < 4; fi++) {
-                    vm.fail_addr_lo = vm.base + fault_rvas[fi];
-                    vm.fail_addr_hi = vm.base + fault_rvas[fi] + 4ULL;
-                    vm.fail_min_len = 0;
-                    vm.fail_max_len = (size_t)CNWOW_CAL_MAX_CALLEE_INSNS * sizeof(uint32_t); /* fails Phase 2 reads, not Phase 1 __text scan */
+                    vm.fail_exact_read = true;
+                    vm.fail_addr_lo = vm.base + stage_rvas[fi];
+                    vm.fail_addr_hi = 0;
+                    vm.fail_exact_len = stage_lens[fi];
+                    vm.fault_hits = 0;
+                    vm.ok_watch_addr = vm.base + prev_rvas[fi];
+                    vm.ok_watch_len = prev_lens[fi];
+                    vm.ok_watch_hits = 0;
                     if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
-                        cal.found || cal.terminal_error || !strstr(cal.error, "不完整")) {
+                        cal.found || cal.terminal_error ||
+                        vm.ok_watch_hits != 1 || vm.fault_hits != 1 ||
+                        !strstr(cal.error, "不完整") ||
+                        !strstr(cal.error, "未读候选=1") ||
+                        !strstr(cal.error, "已命中=1")) {
                         r6o_fail |= 1u << (4 + fi);
                     }
                 }
+                vm.fail_exact_read = false;
+                vm.fail_exact_len = 0;
                 vm.fail_addr_lo = vm.fail_addr_hi = 0;
                 vm.fail_min_len = vm.fail_max_len = 0;
+                vm.ok_watch_addr = 0;
+                vm.ok_watch_len = 0;
 
                 /* 6o-5: 4MB chunk read fails -> 16KB page-aligned fallback on unaligned __text (0x3540):
                  *       (a) all 16KB pages succeed -> passes with unread_text_pages == 0 & zero boundary straddles
