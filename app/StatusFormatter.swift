@@ -1,8 +1,8 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.4.0-rc1"
-let kExpectedHelperVer    = "2.4.0-rc1"
+let kAppVersion           = "v2.4.1"
+let kExpectedHelperVer    = "2.4.1"
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
