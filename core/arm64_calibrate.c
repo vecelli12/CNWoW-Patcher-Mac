@@ -642,8 +642,8 @@ static const char *cal_reject_reason_str(cal_reject_t rej) {
  *
  * Explicit proof boundary:
  *  - Covers all direct [base_reg, ...] stores: STP/STNP (GP & SIMD), STR/STUR/STTR (B/H/W/X/S/D/Q),
- *    register-offset stores [base_reg, Xm] (fail-closed), atomics (LDADD/SWP/etc.), exclusive/CAS
- *    stores, and SIMD ST1..ST4 structures.
+ *    STLUR* (ARMv8.4-RCPC2), register-offset stores [base_reg, Xm] (fail-closed), atomics
+ *    (LDADD/SWP/etc.), exclusive/CAS stores, and SIMD ST1..ST4 structures.
  *  - Indirect stores via non-stack pointers (e.g. [X0/X19] writing `this` fields) and calls (BL/BLR)
  *    are intentionally NOT rejected: real C++ base constructors always write `this` and call helpers,
  *    and the soundness of "every returning path returns X0" rests on the independent noreturn trap
@@ -747,6 +747,18 @@ static bool arm64_stack_store_may_overlap_slot(uint32_t insn, int base_reg, int3
         return (0 < slot_hi && slot_lo < 64);
     }
 
+    /* 5. ARMv8.4-RCPC2 unscaled store-release: STLURB/STLURH/STLUR (opc == 0) */
+    if ((insn & 0x3b200c00u) == 0x19000000u) {
+        uint32_t opc = (insn >> 22) & 3u;
+        if (opc != 0u) return false; /* LDAPUR* (pure load) */
+        uint32_t size = (insn >> 30) & 3u;
+        int64_t bytes = (int64_t)(1u << size);
+        int32_t simm9 = (int32_t)((insn >> 12) & 0x1ffu);
+        if (simm9 & 0x100) simm9 |= (int32_t)0xfffffe00u;
+        int64_t off = (int64_t)simm9;
+        return (off < slot_hi && slot_lo < off + bytes);
+    }
+
     return false;
 }
 
@@ -848,7 +860,11 @@ static bool is_stack_canary_epilogue_guard(
         }
         epi_start = prev;
     }
-    bool hit_epi_budget = (epi_start == min_epi && min_epi > 0);
+    int64_t prev_tgt = 0;
+    bool hit_epi_budget = (epi_start == min_epi && min_epi > 0 &&
+                           !arm64_decode_branch_target(insns[min_epi - 1], min_epi - 1, &prev_tgt, NULL) &&
+                           !is_arm64_call(insns[min_epi - 1]) &&
+                           !is_arm64_indirect_br(insns[min_epi - 1]));
     for (int j = 0; j < ret_idx; j++) {
         int64_t tgt = 0;
         if (arm64_decode_branch_target(insns[j], j, &tgt, NULL)) {
@@ -1615,7 +1631,8 @@ bool cnwow_auto_calibrate(
         out->field_offset = c->field_offset;
         out->uncensor_rva = c->uncensor_rva;
         out->cvar_ptr_rva = c->cvar_ptr_rva;
-        out->cur_default_readable = cnwow_vm_read(task, base + c->uncensor_rva, &out->cur_default_val, 1);
+        out->cur_default_readable = (UINT64_MAX - base >= c->uncensor_rva) &&
+                                    cnwow_vm_read(task, base + c->uncensor_rva, &out->cur_default_val, 1);
         uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, c->cvar_ptr_rva);
         out->cur_cvar_val = cnwow_int_read_cvar_int_value_at_slot(task, cvar_slot_addr);
         return true;

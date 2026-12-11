@@ -1661,6 +1661,8 @@ int main(int argc, char **argv) {
             0xa9020be1u, /* STP  X1, X2, [SP, #0x20] -> [0x20, 0x30) overlaps [0x28, 0x30) */
             0x3d800be0u, /* STR  Q0, [SP, #0x20]   -> [0x20, 0x30) overlaps [0x28, 0x30) */
             0xf8226be1u, /* STR  X1, [SP, X2]      -> dynamic SP register-offset store */
+            0x190293e1u, /* STLURB W1, [SP, #0x29] -> [0x29, 0x2A) overlaps [0x28, 0x30) */
+            0xd90283e1u, /* STLUR  X1, [SP, #0x28] -> [0x28, 0x30) overlaps [0x28, 0x30) */
         };
         const uint32_t sp_disjoint_ops[] = {
             0xb90027e1u, /* STR  W1, [SP, #0x24]   -> [0x24, 0x28) adjacent below */
@@ -1668,6 +1670,7 @@ int main(int argc, char **argv) {
             0xa9018be1u, /* STP  X1, X2, [SP, #0x18] -> [0x18, 0x28) adjacent below */
             0x3d8007e0u, /* STR  Q0, [SP, #0x10]   -> [0x10, 0x20) disjoint */
             0xf9001422u, /* STR  X2, [X1, #0x28]   -> indirect non-stack store (intentionally allowed) */
+            0xd94283e1u, /* LDAPUR X1, [SP, #0x28] -> pure load-acquire (must not reject) */
         };
         bool r6l_ok = true;
         for (size_t oi = 0; oi < sizeof(sp_overlap_ops) / sizeof(sp_overlap_ops[0]); oi++) {
