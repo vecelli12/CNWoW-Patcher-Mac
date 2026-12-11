@@ -190,9 +190,21 @@ typedef struct {
 } cnwow_cal_candidate_t;
 
 /* Reduce all qualified calibration candidates into a single order-independent result:
- *  returns  1 and sets *out_idx if unique (or all candidates agree on obj_rva/uncensor_rva/cvar_ptr_rva),
- *  returns  0 if count == 0 and !truncated,
- *  returns -1 (fail-closed) if truncated or if any two qualified candidates disagree. */
+ *  returns  1 and sets *out_idx if unique (or all candidates agree on obj_rva/uncensor_rva/cvar_ptr_rva)
+ *             and neither truncated nor incomplete,
+ *  returns  0 if count == 0 and !truncated and !incomplete,
+ *  returns -1 (fail-closed) on candidate conflict (terminal), capacity truncation (terminal),
+ *             or incomplete read of required text/candidate input (retryable). */
+int cnwow_cal_select_unique_candidate_ex(
+    const cnwow_cal_candidate_t *cands,
+    int count,
+    bool truncated,
+    bool incomplete,
+    int *out_idx,
+    bool *out_terminal,
+    char *errbuf,
+    size_t errcap
+);
 int cnwow_cal_select_unique_candidate(
     const cnwow_cal_candidate_t *cands,
     int count,
@@ -216,8 +228,22 @@ typedef struct {
     bool cur_default_readable;  /* true iff cnwow_vm_read succeeded for cur_default_val */
     int32_t cur_cvar_val;       /* Live CVar int value at [cvar_ptr + 0x14], or -1 if unreadable */
     uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
+    uint32_t unread_text_pages; /* Unreadable 16KB pages encountered in __text fallback scan (0 on success) */
+    bool terminal_error;        /* true ONLY for deterministic structural rejections (conflict / >256 refs) */
     char error[256];
 } cnwow_calibration_t;
+
+/* Pure read callback used by cnwow_calibrate_scan_with_reader() (called by cnwow_auto_calibrate()
+ * after running-image identity verification, and directly testable with controlled memory fixtures). */
+typedef bool (*cnwow_vm_read_fn_t)(void *ctx, uint64_t addr, void *buf, size_t len);
+
+bool cnwow_calibrate_scan_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+);
 
 bool cnwow_auto_calibrate(
     mach_port_t task,

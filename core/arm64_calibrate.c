@@ -17,18 +17,30 @@ static bool decode_adrp(uint32_t insn, uint64_t pc_rva, int *out_rd, uint64_t *o
     return true;
 }
 
-static int find_override_archive_refs_internal(
-    mach_port_t task,
+static bool task_vm_read_adapter(void *ctx, uint64_t addr, void *buf, size_t len) {
+    if (!ctx) return false;
+    return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
+}
+
+static int find_override_archive_refs_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
     uint64_t base,
     const cnwow_binary_info_t *bin,
     cnwow_str_ref_t *out_refs,
     int max_refs,
     uint32_t *out_ret_count,
-    bool *out_truncated
+    bool *out_truncated,
+    uint32_t *out_failed_pages
 ) {
     if (out_ret_count) *out_ret_count = 0;
     if (out_truncated) *out_truncated = false;
-    if (!bin->valid || !bin->has_override_str) return 0;
+    if (out_failed_pages) *out_failed_pages = 0;
+    if (!read_fn || !bin || !bin->valid || !bin->has_override_str) return 0;
+    if (UINT64_MAX - bin->text_sect_rva < bin->text_sect_size) {
+        if (out_failed_pages) *out_failed_pages = 1;
+        return 0;
+    }
 
     uint64_t target_rva = bin->override_str_rva;
     uint64_t target_page = target_rva & ~0xFFFULL;
@@ -37,21 +49,38 @@ static int find_override_archive_refs_internal(
     const size_t CHUNK_BYTES = 4 * 1024 * 1024;
     const size_t OVERLAP_BYTES = 64; /* 16 instructions overlap across chunks */
     uint8_t *buf = (uint8_t *)malloc(CHUNK_BYTES + OVERLAP_BYTES);
-    if (!buf) return 0;
+    if (!buf) {
+        if (out_failed_pages) *out_failed_pages = 1;
+        return 0;
+    }
 
     int found = 0;
     uint32_t ret_cnt = 0;
+    uint32_t failed_pages = 0;
 
     for (uint64_t off = 0; off < bin->text_sect_size; off += CHUNK_BYTES) {
         size_t chunk = (size_t)((bin->text_sect_size - off < CHUNK_BYTES) ? (bin->text_sect_size - off) : CHUNK_BYTES);
         size_t read_len = (size_t)((bin->text_sect_size - off < CHUNK_BYTES + OVERLAP_BYTES) ? (bin->text_sect_size - off) : (CHUNK_BYTES + OVERLAP_BYTES));
 
-        /* Read page-by-page fallback if a full chunk read fails due to guard pages */
-        if (!cnwow_vm_read(task, base + bin->text_sect_rva + off, buf, read_len)) {
+        uint64_t chunk_rva = bin->text_sect_rva + off;
+        bool chunk_ok = (UINT64_MAX - base >= chunk_rva) &&
+                        read_fn(read_ctx, base + chunk_rva, buf, read_len);
+        /* Read 16KB page-aligned fallback if a full chunk read fails due to VM sub-region boundaries */
+        if (!chunk_ok) {
             memset(buf, 0, read_len);
-            for (size_t p = 0; p < read_len; p += 0x4000) {
-                size_t plen = (read_len - p < 0x4000) ? (read_len - p) : 0x4000;
-                cnwow_vm_read(task, base + bin->text_sect_rva + off + p, buf + p, plen);
+            size_t p = 0;
+            while (p < read_len) {
+                uint64_t page_rva = chunk_rva + (uint64_t)p;
+                if (UINT64_MAX - base < page_rva) {
+                    failed_pages++;
+                    break;
+                }
+                size_t to_boundary = (size_t)(0x4000ULL - ((base + page_rva) & 0x3FFFULL));
+                size_t plen = (read_len - p < to_boundary) ? (read_len - p) : to_boundary;
+                if (!read_fn(read_ctx, base + page_rva, buf + p, plen)) {
+                    failed_pages++;
+                }
+                p += plen;
             }
         }
 
@@ -95,6 +124,7 @@ static int find_override_archive_refs_internal(
 
     free(buf);
     if (out_ret_count) *out_ret_count = ret_cnt;
+    if (out_failed_pages) *out_failed_pages = failed_pages;
     return found;
 }
 
@@ -106,7 +136,8 @@ int cnwow_find_override_archive_refs(
     int max_refs,
     uint32_t *out_ret_count
 ) {
-    return find_override_archive_refs_internal(task, base, bin, out_refs, max_refs, out_ret_count, NULL);
+    return find_override_archive_refs_with_reader(
+        task_vm_read_adapter, &task, base, bin, out_refs, max_refs, out_ret_count, NULL, NULL);
 }
 
 int cnwow_analyze_ref_window(
@@ -613,26 +644,55 @@ typedef enum {
     CAL_REJ_COLD_NOT_NORETURN,
 } cal_reject_t;
 
-static const char *cal_reject_reason_str(cal_reject_t rej) {
+static bool format_cal_reject_reason(cal_reject_t rej, int read_n, int max_n, char *buf, size_t cap) {
+    if (!buf || cap == 0) return false;
+    buf[0] = '\0';
     switch (rej) {
     case CAL_REJ_CTOR_WINDOW_EXHAUSTED:
-        return "构造函数超出 64 条指令窗口未见终止";
+        if (read_n > 0 && read_n < max_n) {
+            snprintf(buf, cap, "构造函数段尾仅剩 %d/%d 条指令未见终止", read_n, max_n);
+        } else {
+            snprintf(buf, cap, "构造函数超出 %d/%d 条指令窗口未见终止",
+                     (read_n > 0) ? read_n : CNWOW_CAL_MAX_CTOR_INSNS,
+                     (max_n > 0) ? max_n : CNWOW_CAL_MAX_CTOR_INSNS);
+        }
+        return true;
     case CAL_REJ_CTOR_UNPROVEN_OR_AMBIG:
-        return "构造函数存在分支/歧义或未证实默认字段归属";
+        snprintf(buf, cap, "构造函数存在分支/歧义或未证实默认字段归属");
+        return true;
     case CAL_REJ_CALLEE_WINDOW_EXHAUSTED:
-        return "基类构造函数超出 512 条指令窗口未见完整 RET/冷路径";
+        if (read_n > 0 && read_n < max_n) {
+            snprintf(buf, cap, "基类构造函数段尾仅剩 %d/%d 条指令未见完整 RET/冷路径", read_n, max_n);
+        } else {
+            snprintf(buf, cap, "基类构造函数超出 %d/%d 条指令窗口未见完整 RET/冷路径",
+                     (read_n > 0) ? read_n : CNWOW_CAL_MAX_CALLEE_INSNS,
+                     (max_n > 0) ? max_n : CNWOW_CAL_MAX_CALLEE_INSNS);
+        }
+        return true;
     case CAL_REJ_CALLEE_EPI_WINDOW:
-        return "栈保护尾声检查超出窗口上限（回溯 >24 条或 B.NE 距 MOV >8 条）";
+        snprintf(buf, cap, "栈保护尾声检查超出窗口上限（回溯 >%d 条或 B.NE 距 MOV >%d 条）",
+                 CNWOW_CAL_MAX_EPI_BACK_INSNS, CNWOW_CAL_MAX_BNE_TO_MOV);
+        return true;
     case CAL_REJ_CALLEE_SLOT_CLOBBERED:
-        return "栈保护槽位存在直接栈写重叠或栈基址变更";
+        snprintf(buf, cap, "栈保护槽位存在直接栈写重叠或栈基址变更");
+        return true;
     case CAL_REJ_CALLEE_UNPROVEN:
-        return "基类构造函数未能证明保留并返回 this";
+        snprintf(buf, cap, "基类构造函数未能证明保留并返回 this");
+        return true;
     case CAL_REJ_COLD_WINDOW_EXHAUSTED:
-        return "栈保护冷路径超出 32 条指令窗口未见硬件陷阱";
+        if (read_n > 0 && read_n < max_n) {
+            snprintf(buf, cap, "栈保护冷路径段尾仅剩 %d/%d 条指令未见硬件陷阱", read_n, max_n);
+        } else {
+            snprintf(buf, cap, "栈保护冷路径超出 %d/%d 条指令窗口未见硬件陷阱",
+                     (read_n > 0) ? read_n : CNWOW_CAL_MAX_COLD_INSNS,
+                     (max_n > 0) ? max_n : CNWOW_CAL_MAX_COLD_INSNS);
+        }
+        return true;
     case CAL_REJ_COLD_NOT_NORETURN:
-        return "栈保护冷路径未能证明为不可返回陷阱";
+        snprintf(buf, cap, "栈保护冷路径未能证明为不可返回陷阱");
+        return true;
     default:
-        return NULL;
+        return false;
     }
 }
 
@@ -1371,6 +1431,71 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n) {
     return cnwow_ctor_find_default_field_ex(insns, n, false, NULL);
 }
 
+int cnwow_cal_select_unique_candidate_ex(
+    const cnwow_cal_candidate_t *cands,
+    int count,
+    bool truncated,
+    bool incomplete,
+    int *out_idx,
+    bool *out_terminal,
+    char *errbuf,
+    size_t errcap
+) {
+    if (out_idx) *out_idx = -1;
+    if (out_terminal) *out_terminal = false;
+
+    /* 1. Explicit conflict among parsed candidates is always deterministic and terminal */
+    int best_idx = 0;
+    if (cands && count > 1) {
+        for (int i = 1; i < count; i++) {
+            if (cands[i].obj_rva != cands[0].obj_rva ||
+                cands[i].uncensor_rva != cands[0].uncensor_rva ||
+                cands[i].cvar_ptr_rva != cands[0].cvar_ptr_rva) {
+                if (out_terminal) *out_terminal = true;
+                if (errbuf && errcap > 0) {
+                    snprintf(errbuf, errcap,
+                             "发现多个冲突的 overrideArchive 候选 "
+                             "(obj=0x%llX/rva=0x%llX/cvar=0x%llX vs obj=0x%llX/rva=0x%llX/cvar=0x%llX)，已拒绝校准",
+                             (unsigned long long)cands[0].obj_rva,
+                             (unsigned long long)cands[0].uncensor_rva,
+                             (unsigned long long)cands[0].cvar_ptr_rva,
+                             (unsigned long long)cands[i].obj_rva,
+                             (unsigned long long)cands[i].uncensor_rva,
+                             (unsigned long long)cands[i].cvar_ptr_rva);
+                }
+                return -1;
+            }
+            if (cands[i].str_ref_rva < cands[best_idx].str_ref_rva) {
+                best_idx = i;
+            }
+        }
+    }
+
+    /* 2. Reference capacity overflow (>256 refs) is deterministic and terminal */
+    if (truncated) {
+        if (out_terminal) *out_terminal = true;
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap,
+                     "overrideArchive 引用数量超出扫描上限 (%d)，无法确认结果唯一，已拒绝校准",
+                     CNWOW_CAL_MAX_REFS);
+        }
+        return -1;
+    }
+
+    /* 3. Unread __text page(s) or unread candidate input: fail closed (retryable, non-terminal) */
+    if (incomplete) {
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap,
+                     "部分代码页或候选引用内存读取不完整，无法确认结果唯一，已拒绝校准");
+        }
+        return -1;
+    }
+
+    if (!cands || count <= 0) return 0;
+    if (out_idx) *out_idx = best_idx;
+    return 1;
+}
+
 int cnwow_cal_select_unique_candidate(
     const cnwow_cal_candidate_t *cands,
     int count,
@@ -1379,85 +1504,63 @@ int cnwow_cal_select_unique_candidate(
     char *errbuf,
     size_t errcap
 ) {
-    if (out_idx) *out_idx = -1;
-    if (truncated) {
-        if (errbuf && errcap > 0) {
-            snprintf(errbuf, errcap,
-                     "overrideArchive 引用数量超出扫描上限 (%d)，无法确认结果唯一，已拒绝校准",
-                     CNWOW_CAL_MAX_REFS);
-        }
-        return -1;
-    }
-    if (!cands || count <= 0) return 0;
-
-    int best_idx = 0;
-    for (int i = 1; i < count; i++) {
-        if (cands[i].obj_rva != cands[0].obj_rva ||
-            cands[i].uncensor_rva != cands[0].uncensor_rva ||
-            cands[i].cvar_ptr_rva != cands[0].cvar_ptr_rva) {
-            if (errbuf && errcap > 0) {
-                snprintf(errbuf, errcap,
-                         "发现多个冲突的 overrideArchive 候选 (obj=0x%llX/rva=0x%llX vs obj=0x%llX/rva=0x%llX)，已拒绝校准",
-                         (unsigned long long)cands[0].obj_rva,
-                         (unsigned long long)cands[0].uncensor_rva,
-                         (unsigned long long)cands[i].obj_rva,
-                         (unsigned long long)cands[i].uncensor_rva);
-            }
-            return -1;
-        }
-        if (cands[i].str_ref_rva < cands[best_idx].str_ref_rva) {
-            best_idx = i;
-        }
-    }
-    if (out_idx) *out_idx = best_idx;
-    return 1;
+    return cnwow_cal_select_unique_candidate_ex(
+        cands, count, truncated, false, out_idx, NULL, errbuf, errcap);
 }
 
-bool cnwow_auto_calibrate(
-    mach_port_t task,
+bool cnwow_calibrate_scan_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
     uint64_t base,
     const cnwow_binary_info_t *bin,
     cnwow_calibration_t *out
 ) {
+    if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->cur_cvar_val = -1;
 
-    if (!bin || !bin->valid || !bin->has_override_str || !bin->uuid_str[0]) {
+    if (!read_fn || !bin || !bin->valid || !bin->has_override_str || !bin->uuid_str[0]) {
         snprintf(out->error, sizeof(out->error), "二进制信息无效或未找到 overrideArchive 字符串");
         return false;
-    }
-    {
-        cnwow_binary_info_t live_bin;
-        char id_err[192] = {0};
-        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
-            !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
-            snprintf(out->error, sizeof(out->error), "%s",
-                     id_err[0] ? id_err : "无法确认运行中客户端镜像身份，已拒绝校准");
-            return false;
-        }
     }
 
     cnwow_str_ref_t refs[CNWOW_CAL_MAX_REFS];
     bool refs_truncated = false;
-    int nrefs = find_override_archive_refs_internal(
-        task, base, bin, refs, CNWOW_CAL_MAX_REFS, &out->ret_count, &refs_truncated);
+    uint32_t failed_pages = 0;
+    int nrefs = find_override_archive_refs_with_reader(
+        read_fn, read_ctx, base, bin, refs, CNWOW_CAL_MAX_REFS,
+        &out->ret_count, &refs_truncated, &failed_pages);
+    out->unread_text_pages = failed_pages;
+
     if (refs_truncated) {
-        (void)cnwow_cal_select_unique_candidate(NULL, 0, true, NULL, out->error, sizeof(out->error));
+        (void)cnwow_cal_select_unique_candidate_ex(
+            NULL, 0, true, false, NULL, &out->terminal_error, out->error, sizeof(out->error));
         return false;
     }
     if (nrefs <= 0) {
-        snprintf(out->error, sizeof(out->error),
-                 "未找到 overrideArchive 的 ARM64 指令引用 (RET 计数=%u, 可能代码尚未解密)", out->ret_count);
+        if (failed_pages > 0) {
+            snprintf(out->error, sizeof(out->error),
+                     "扫描代码段时有 %u 页读取失败且未找到有效引用 (RET 计数=%u)，无法确认校准结果",
+                     failed_pages, out->ret_count);
+        } else {
+            snprintf(out->error, sizeof(out->error),
+                     "未找到 overrideArchive 的 ARM64 指令引用 (RET 计数=%u, 可能代码尚未解密)", out->ret_count);
+        }
         return false;
     }
 
     uint64_t data_page_lo = bin->data_rva_start & ~0xFFFULL;
     uint64_t data_page_hi = (bin->data_rva_end + 0xFFFULL) & ~0xFFFULL;
     uint64_t text_end     = bin->text_sect_rva + bin->text_sect_size;
-    uint64_t last_obj_rva = 0;
-    uint64_t last_ctor_rva = 0;
-    uint64_t last_callee_rva = 0;
+    uint64_t last_fail_obj_rva = 0;
+    uint64_t last_fail_ctor_rva = 0;
+    uint64_t last_fail_callee_rva = 0;
     cal_reject_t last_reject = CAL_REJ_NONE;
+    int last_reject_read_n = 0;
+    int last_reject_max_n  = 0;
+
+    bool incomplete = (failed_pages > 0);
+    int unread_ref_cnt = 0;
 
     cnwow_cal_candidate_t matched[CNWOW_CAL_MAX_REFS];
     int matched_cnt = 0;
@@ -1469,9 +1572,21 @@ bool cnwow_auto_calibrate(
         uint32_t insns[CNWOW_CAL_REF_BEFORE_INSNS + CNWOW_CAL_REF_AFTER_INSNS];
         uint64_t win_start = (ref_rva > (uint64_t)BEFORE * 4) ? (ref_rva - (uint64_t)BEFORE * 4) : bin->text_sect_rva;
         if (win_start < bin->text_sect_rva) win_start = bin->text_sect_rva;
-        if (!cnwow_vm_read(task, base + win_start, insns, sizeof(insns))) continue;
+        uint64_t win_avail = (text_end > win_start) ? ((text_end - win_start) / 4ULL) : 0ULL;
+        int win_n = (win_avail > (uint64_t)(BEFORE + AFTER)) ? (BEFORE + AFTER) : (int)win_avail;
+        if (win_n <= 0 || UINT64_MAX - base < win_start ||
+            !read_fn(read_ctx, base + win_start, insns, (size_t)win_n * sizeof(uint32_t))) {
+            incomplete = true;
+            unread_ref_cnt++;
+            continue;
+        }
 
         int center = (int)((ref_rva - win_start) / 4);
+        if (center < 0 || center >= win_n) {
+            incomplete = true;
+            unread_ref_cnt++;
+            continue;
+        }
 
         /* 1. Walk backwards from ref_rva to find ADRP+ADD into __DATA (guard/object base) */
         uint64_t guard_rva = 0;
@@ -1503,7 +1618,7 @@ bool cnwow_auto_calibrate(
 
         /* 2. Check for ADD xObj, xGuard, #obj_off between guard_add_idx and center+8 */
         uint64_t obj_rva = guard_rva;
-        int obj_search_end = (center + 8 < BEFORE + AFTER) ? (center + 8) : (BEFORE + AFTER);
+        int obj_search_end = (center + 8 < win_n) ? (center + 8) : win_n;
         for (int i = guard_add_idx + 1; i < obj_search_end; i++) {
             uint32_t insn = insns[i];
             if ((insn & 0xffc00000u) == 0x91000000u) {
@@ -1518,7 +1633,7 @@ bool cnwow_auto_calibrate(
 
         /* 3. Walk forwards from ref_rva to find BL <CVarBool::CVarBool> */
         uint64_t ctor_rva = 0;
-        int bl_end = (center + 16 < BEFORE + AFTER) ? (center + 16) : (BEFORE + AFTER);
+        int bl_end = (center + 16 < win_n) ? (center + 16) : win_n;
         for (int i = center + 1; i < bl_end; i++) {
             uint32_t insn = insns[i];
             if ((insn & 0xfc000000u) == 0x94000000u) {
@@ -1532,9 +1647,6 @@ bool cnwow_auto_calibrate(
         if (ctor_rva == 0 || ctor_rva < bin->text_sect_rva || ctor_rva >= text_end || (ctor_rva & 3ULL) != 0) {
             continue;
         }
-        last_obj_rva = obj_rva;
-        last_ctor_rva = ctor_rva;
-        last_callee_rva = 0;
 
         /* 4. Read up to CNWOW_CAL_MAX_CTOR_INSNS of ctor; if it makes a direct first BL with proven
          *    X0 == this, read up to CNWOW_CAL_MAX_CALLEE_INSNS of that callee (and up to
@@ -1544,13 +1656,20 @@ bool cnwow_auto_calibrate(
         int ctor_n = (ctor_avail > (uint64_t)CNWOW_CAL_MAX_CTOR_INSNS) ? CNWOW_CAL_MAX_CTOR_INSNS : (int)ctor_avail;
         uint32_t ctor_insns[CNWOW_CAL_MAX_CTOR_INSNS];
         if (ctor_n <= 0 || UINT64_MAX - base < ctor_rva ||
-            !cnwow_vm_read(task, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
+            !read_fn(read_ctx, base + ctor_rva, ctor_insns, (size_t)ctor_n * sizeof(uint32_t))) {
+            incomplete = true;
+            unread_ref_cnt++;
             continue;
         }
 
         int first_bl_idx = -1;
         cal_reject_t ctor_rej = CAL_REJ_NONE;
         cal_reject_t callee_rej = CAL_REJ_NONE;
+        uint64_t cur_callee_rva = 0;
+        int cur_callee_n = 0;
+        int cur_cold_n = 0;
+        bool cand_read_failed = false;
+
         uint32_t field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, false, &first_bl_idx, &ctor_rej);
         if (first_bl_idx >= 0 && first_bl_idx < ctor_n) {
             uint32_t bl_insn = ctor_insns[first_bl_idx];
@@ -1558,15 +1677,18 @@ bool cnwow_auto_calibrate(
             if (imm26 & 0x02000000) imm26 |= (int32_t)0xfc000000u;
             uint64_t bl_pc = ctor_rva + (uint64_t)first_bl_idx * 4ULL;
             uint64_t callee_rva = bl_pc + ((uint64_t)(int64_t)imm26 << 2);
-            last_callee_rva = callee_rva;
+            cur_callee_rva = callee_rva;
             if (callee_rva >= bin->text_sect_rva && callee_rva < text_end &&
                 (callee_rva & 3ULL) == 0 && UINT64_MAX - base >= callee_rva) {
                 uint64_t callee_avail = (text_end - callee_rva) / 4ULL;
                 int callee_n = (callee_avail > (uint64_t)CNWOW_CAL_MAX_CALLEE_INSNS)
                                    ? CNWOW_CAL_MAX_CALLEE_INSNS : (int)callee_avail;
+                cur_callee_n = callee_n;
                 uint32_t callee_insns[CNWOW_CAL_MAX_CALLEE_INSNS];
-                if (callee_n > 0 &&
-                    cnwow_vm_read(task, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
+                if (callee_n <= 0 ||
+                    !read_fn(read_ctx, base + callee_rva, callee_insns, (size_t)callee_n * sizeof(uint32_t))) {
+                    cand_read_failed = true;
+                } else {
                     uint64_t cold_target_rva = 0;
                     bool callee_ok = callee_returns_arg0_internal(
                         callee_insns, callee_n, callee_rva, NULL, 0, &cold_target_rva, &callee_rej);
@@ -1579,22 +1701,46 @@ bool cnwow_auto_calibrate(
                         uint64_t cold_avail = (text_end - cold_target_rva) / 4ULL;
                         int cold_n = (cold_avail > (uint64_t)CNWOW_CAL_MAX_COLD_INSNS)
                                          ? CNWOW_CAL_MAX_COLD_INSNS : (int)cold_avail;
+                        cur_cold_n = cold_n;
                         uint32_t cold_insns[CNWOW_CAL_MAX_COLD_INSNS];
-                        if (cold_n > 0 &&
-                            cnwow_vm_read(task, base + cold_target_rva, cold_insns,
-                                          (size_t)cold_n * sizeof(uint32_t))) {
+                        if (cold_n <= 0 ||
+                            !read_fn(read_ctx, base + cold_target_rva, cold_insns,
+                                     (size_t)cold_n * sizeof(uint32_t))) {
+                            cand_read_failed = true;
+                        } else {
                             callee_ok = callee_returns_arg0_internal(
                                 callee_insns, callee_n, callee_rva, cold_insns, cold_n, NULL, &callee_rej);
                         }
                     }
-                    if (callee_ok) {
+                    if (!cand_read_failed && callee_ok) {
                         field_off = ctor_find_default_field_internal(ctor_insns, ctor_n, true, NULL, &ctor_rej);
                     }
                 }
             }
         }
+        if (cand_read_failed) {
+            incomplete = true;
+            unread_ref_cnt++;
+            continue;
+        }
         if (field_off == 0) {
-            last_reject = (callee_rej != CAL_REJ_NONE) ? callee_rej : ctor_rej;
+            last_fail_obj_rva = obj_rva;
+            last_fail_ctor_rva = ctor_rva;
+            last_fail_callee_rva = cur_callee_rva;
+            if (callee_rej != CAL_REJ_NONE) {
+                last_reject = callee_rej;
+                if (callee_rej == CAL_REJ_COLD_WINDOW_EXHAUSTED) {
+                    last_reject_read_n = cur_cold_n;
+                    last_reject_max_n  = CNWOW_CAL_MAX_COLD_INSNS;
+                } else {
+                    last_reject_read_n = cur_callee_n;
+                    last_reject_max_n  = CNWOW_CAL_MAX_CALLEE_INSNS;
+                }
+            } else {
+                last_reject = ctor_rej;
+                last_reject_read_n = ctor_n;
+                last_reject_max_n  = CNWOW_CAL_MAX_CTOR_INSNS;
+            }
             continue;
         }
 
@@ -1616,10 +1762,16 @@ bool cnwow_auto_calibrate(
     }
 
     int chosen_idx = -1;
-    int sel = cnwow_cal_select_unique_candidate(
-        matched, matched_cnt, refs_truncated, &chosen_idx, out->error, sizeof(out->error));
+    int sel = cnwow_cal_select_unique_candidate_ex(
+        matched, matched_cnt, refs_truncated, incomplete,
+        &chosen_idx, &out->terminal_error, out->error, sizeof(out->error));
     if (sel < 0) {
-        return false; /* Conflict or truncation error already written to out->error */
+        if (incomplete && !out->terminal_error) {
+            snprintf(out->error, sizeof(out->error),
+                     "部分代码页或候选引用读取不完整 (未读页=%u, 未读候选=%d, 已命中=%d)，无法确认结果唯一，已拒绝校准",
+                     failed_pages, unread_ref_cnt, matched_cnt);
+        }
+        return false;
     }
     if (sel > 0 && chosen_idx >= 0) {
         const cnwow_cal_candidate_t *c = &matched[chosen_idx];
@@ -1632,28 +1784,60 @@ bool cnwow_auto_calibrate(
         out->uncensor_rva = c->uncensor_rva;
         out->cvar_ptr_rva = c->cvar_ptr_rva;
         out->cur_default_readable = (UINT64_MAX - base >= c->uncensor_rva) &&
-                                    cnwow_vm_read(task, base + c->uncensor_rva, &out->cur_default_val, 1);
-        uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, c->cvar_ptr_rva);
-        out->cur_cvar_val = cnwow_int_read_cvar_int_value_at_slot(task, cvar_slot_addr);
+                                    read_fn(read_ctx, base + c->uncensor_rva, &out->cur_default_val, 1);
         return true;
     }
 
-    if (last_ctor_rva != 0) {
-        const char *reason = cal_reject_reason_str(last_reject);
-        if (reason) {
+    if (last_fail_ctor_rva != 0) {
+        char reason_buf[128] = {0};
+        if (format_cal_reject_reason(last_reject, last_reject_read_n, last_reject_max_n,
+                                     reason_buf, sizeof(reason_buf))) {
             snprintf(out->error, sizeof(out->error),
                      "找到 %d 处引用 (候选 obj=0x%llX, ctor=0x%llX, callee=0x%llX)，%s",
-                     nrefs, (unsigned long long)last_obj_rva,
-                     (unsigned long long)last_ctor_rva, (unsigned long long)last_callee_rva,
-                     reason);
+                     nrefs, (unsigned long long)last_fail_obj_rva,
+                     (unsigned long long)last_fail_ctor_rva, (unsigned long long)last_fail_callee_rva,
+                     reason_buf);
         } else {
             snprintf(out->error, sizeof(out->error),
                      "找到 %d 处引用 (候选 obj=0x%llX, ctor=0x%llX, callee=0x%llX)，但未能证实构造函数默认字段的对象来源",
-                     nrefs, (unsigned long long)last_obj_rva,
-                     (unsigned long long)last_ctor_rva, (unsigned long long)last_callee_rva);
+                     nrefs, (unsigned long long)last_fail_obj_rva,
+                     (unsigned long long)last_fail_ctor_rva, (unsigned long long)last_fail_callee_rva);
         }
     } else {
         snprintf(out->error, sizeof(out->error), "找到 %d 处引用，但未能匹配预期的 CVarBool 构造模式", nrefs);
     }
     return false;
+}
+
+bool cnwow_auto_calibrate(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+
+    if (!bin || !bin->valid || !bin->has_override_str || !bin->uuid_str[0]) {
+        snprintf(out->error, sizeof(out->error), "二进制信息无效或未找到 overrideArchive 字符串");
+        return false;
+    }
+    {
+        cnwow_binary_info_t live_bin;
+        char id_err[192] = {0};
+        if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+            !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "无法确认运行中客户端镜像身份，已拒绝校准");
+            return false;
+        }
+    }
+
+    if (!cnwow_calibrate_scan_with_reader(task_vm_read_adapter, &task, base, bin, out)) {
+        return false;
+    }
+    uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, out->cvar_ptr_rva);
+    out->cur_cvar_val = cnwow_int_read_cvar_int_value_at_slot(task, cvar_slot_addr);
+    return true;
 }

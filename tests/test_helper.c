@@ -2568,6 +2568,331 @@ static void test_watcher_transient_pidpath_and_lifecycle(void) {
     printf("  [OK] watcher single-PID proc_pidpath transient failure (boot & steady-state), exit & PID reuse lifecycle\n");
 }
 
+/* ---- Cross-layer calibration completeness, retry short-circuit & cache preservation ---- */
+static uint32_t h_enc_adrp(int rd, uint64_t pc_rva, uint64_t target_rva) {
+    int64_t delta_pages = ((int64_t)(target_rva & ~0xFFFULL) - (int64_t)(pc_rva & ~0xFFFULL)) >> 12;
+    uint32_t imm = (uint32_t)delta_pages & 0x1fffffu;
+    return 0x90000000u | ((imm & 0x3u) << 29) | (((imm >> 2) & 0x7ffffu) << 5) | ((uint32_t)rd & 0x1fu);
+}
+
+static uint32_t h_enc_add_imm(int rd, int rn, uint32_t imm12) {
+    return 0x91000000u | ((imm12 & 0xfffu) << 10) | (((uint32_t)rn & 0x1fu) << 5) | ((uint32_t)rd & 0x1fu);
+}
+
+static uint32_t h_enc_bl(uint64_t pc_rva, uint64_t target_rva) {
+    int64_t rel_insns = ((int64_t)target_rva - (int64_t)pc_rva) >> 2;
+    return 0x94000000u | ((uint32_t)rel_insns & 0x03ffffffu);
+}
+
+static struct {
+    pid_t live_pid;
+    uint64_t live_start_us;
+    char fix_path[512];
+    uint64_t base;
+    uint64_t text_rva;
+    uint64_t text_size;
+    uint64_t str_rva;
+    uint64_t data_lo;
+    uint64_t data_size;
+    uint8_t text_mem[0x4000];
+    uint8_t data_mem[0x10000];
+    uint64_t fail_addr_lo;
+    uint64_t fail_addr_hi;
+    size_t fail_max_len;
+    int fail_until_attempt; /* 0 = always fail matching reads; >0 = fail only while cur_attempt < fail_until_attempt */
+    int cur_attempt;
+    int last_attempts;
+    bool last_cur_default_readable;
+    int pin_calls;
+} g_e2e_cal;
+
+static void e2e_put_insn(uint64_t rva, uint32_t insn) {
+    assert(rva >= g_e2e_cal.text_rva && rva + 4 <= g_e2e_cal.text_rva + g_e2e_cal.text_size);
+    put_u32_le(g_e2e_cal.text_mem + (rva - g_e2e_cal.text_rva), insn);
+}
+
+static void e2e_emit_site(uint64_t site_rva, uint64_t guard_rva, uint32_t obj_delta, uint64_t ctor_rva) {
+    e2e_put_insn(site_rva + 0,  h_enc_adrp(8, site_rva + 0, guard_rva));
+    e2e_put_insn(site_rva + 4,  h_enc_add_imm(8, 8, (uint32_t)(guard_rva & 0xFFFULL)));
+    e2e_put_insn(site_rva + 8,  h_enc_add_imm(0, 8, obj_delta));
+    e2e_put_insn(site_rva + 12, h_enc_adrp(1, site_rva + 12, g_e2e_cal.str_rva));
+    e2e_put_insn(site_rva + 16, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+    e2e_put_insn(site_rva + 20, h_enc_bl(site_rva + 20, ctor_rva));
+}
+
+static void e2e_emit_simple_ctor(uint64_t ctor_rva) {
+    e2e_put_insn(ctor_rva + 0, 0x39032002u); /* STRB W2, [X0, #0xC8] */
+    e2e_put_insn(ctor_rva + 4, 0xd65f03c0u); /* RET */
+}
+
+static bool e2e_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    (void)ctx;
+    if (!buf || len == 0 || UINT64_MAX - addr < len) return false;
+    uint64_t end = addr + len;
+    bool fault_active = (g_e2e_cal.fail_until_attempt == 0) ||
+                        (g_e2e_cal.cur_attempt < g_e2e_cal.fail_until_attempt);
+    if (fault_active && g_e2e_cal.fail_addr_hi > g_e2e_cal.fail_addr_lo &&
+        addr < g_e2e_cal.fail_addr_hi && end > g_e2e_cal.fail_addr_lo &&
+        (g_e2e_cal.fail_max_len == 0 || len <= g_e2e_cal.fail_max_len)) {
+        return false;
+    }
+    uint64_t t_lo = g_e2e_cal.base + g_e2e_cal.text_rva;
+    uint64_t t_hi = t_lo + g_e2e_cal.text_size;
+    if (addr >= t_lo && end <= t_hi) {
+        memcpy(buf, g_e2e_cal.text_mem + (addr - t_lo), len);
+        return true;
+    }
+    uint64_t d_lo = g_e2e_cal.base + g_e2e_cal.data_lo;
+    uint64_t d_hi = d_lo + g_e2e_cal.data_size;
+    if (addr >= d_lo && end <= d_hi) {
+        memcpy(buf, g_e2e_cal.data_mem + (addr - d_lo), len);
+        return true;
+    }
+    return false;
+}
+
+static bool e2e_verify_instance(pid_t pid, uint64_t expected_start_us) {
+    return pid == g_e2e_cal.live_pid && expected_start_us == g_e2e_cal.live_start_us;
+}
+
+static bool e2e_inspect_disk(const char *path, bool scan_strings, cnwow_binary_info_t *out, char *err, size_t errcap) {
+    if (!cnwow_inspect_binary_ex(path, scan_strings, out, err, errcap)) return false;
+    out->text_sect_rva = g_e2e_cal.text_rva;
+    out->text_sect_size = g_e2e_cal.text_size;
+    out->override_str_rva = g_e2e_cal.str_rva;
+    out->has_override_str = true;
+    return true;
+}
+
+static bool e2e_inspect_running(
+    pid_t pid, uint64_t expected_start_us, const char *path, bool scan_strings,
+    cnwow_binary_info_t *out, char *err, size_t errcap
+) {
+    (void)pid; (void)expected_start_us; (void)path;
+    return e2e_inspect_disk(g_e2e_cal.fix_path, scan_strings, out, err, errcap);
+}
+
+static cal_step_result_t e2e_cal_attempt(void *vctx, cnwow_calibration_t *out) {
+    const cnwow_binary_info_t *bin = (const cnwow_binary_info_t *)vctx;
+    g_e2e_cal.cur_attempt++;
+    if (cnwow_calibrate_scan_with_reader(e2e_vm_read, NULL, g_e2e_cal.base, bin, out)) {
+        return CAL_STEP_OK;
+    }
+    return out->terminal_error ? CAL_STEP_TERMINAL : CAL_STEP_RETRY;
+}
+
+static bool e2e_calibrate_running(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin, cnwow_calibration_t *out
+) {
+    (void)pid; (void)expected_start_us;
+    g_e2e_cal.cur_attempt = 0;
+    g_e2e_cal.last_attempts = 0;
+    bool ok = run_calibrate_retry_loop(e2e_cal_attempt, (void *)bin, 5, 0, out, &g_e2e_cal.last_attempts);
+    g_e2e_cal.last_cur_default_readable = out->cur_default_readable;
+    return ok;
+}
+
+static bool e2e_pin_target(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+    uint64_t rva, uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1, void *cb_ctx, cnwow_pin_report_t *rep
+) {
+    (void)pid; (void)expected_start_us; (void)bin; (void)rva; (void)cvar_ptr_rva;
+    g_e2e_cal.pin_calls++;
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = true;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static void test_calibration_e2e_retry_and_cache(const char *tmpdir) {
+    char cdir[512], cfile[560], fix1[512], fix2[512], cmd[1024];
+    snprintf(cdir, sizeof(cdir), "%s/e2e_cal_cache", tmpdir);
+    snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", cdir);
+    snprintf(fix1, sizeof(fix1), "%s/e2e_cal_1.macho", tmpdir);
+    snprintf(fix2, sizeof(fix2), "%s/e2e_cal_2.macho", tmpdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix1, fix2);
+    assert(system(cmd) == 0);
+
+    uid_t my_uid = default_cache_required_uid();
+    const uint8_t uuid1[16] = { 0xA1,0xA2,0xA3,0xA4, 0xB1,0xB2, 0x4C,0xC2, 0x8D,0xD2, 0xE1,0xE2,0xE3,0xE4,0xE5,0xE6 };
+    const uint8_t uuid2[16] = { 0xB1,0xB2,0xB3,0xB4, 0xC1,0xC2, 0x4D,0xD2, 0x8E,0xE2, 0xF1,0xF2,0xF3,0xF4,0xF5,0xF6 };
+    write_arm64_macho_fixture(fix1, uuid1, 0x90000ULL, 0x10000ULL);
+    write_arm64_macho_fixture(fix2, uuid2, 0x90000ULL, 0x10000ULL);
+
+    memset(&g_e2e_cal, 0, sizeof(g_e2e_cal));
+    g_e2e_cal.base = 0x100000000ULL;
+    g_e2e_cal.text_rva = 0x4000ULL;
+    g_e2e_cal.text_size = 0x4000ULL;
+    g_e2e_cal.str_rva = 0x80123ULL;
+    g_e2e_cal.data_lo = 0x90000ULL;
+    g_e2e_cal.data_size = 0x10000ULL;
+
+    cnwow_binary_info_t info1, info2;
+    char err[128] = {0};
+    assert(e2e_inspect_disk(fix1, true, &info1, err, sizeof(err)) && info1.valid);
+    assert(e2e_inspect_disk(fix2, true, &info2, err, sizeof(err)) && info2.valid);
+
+    /* Seed pre-existing cache entry and capture exact disk bytes */
+    const char *pre_uuid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+    bool save_ok = false;
+    assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+    assert(sync_and_persist_offsets_ex(cdir, cfile, my_uid, NULL, NULL,
+                                       true, pre_uuid, 0x6123456ULL, 0x6123400ULL, NULL, NULL));
+
+    char before_tsv[4096], after_tsv[4096];
+    size_t before_len = 0, after_len = 0;
+    assert(read_file_bytes(cfile, before_tsv, sizeof(before_tsv), &before_len));
+    assert(strstr(before_tsv, pre_uuid) != NULL);
+
+    const uncensor_target_ops_t ops = {
+        .verify_instance   = e2e_verify_instance,
+        .inspect_disk      = e2e_inspect_disk,
+        .inspect_running   = e2e_inspect_running,
+        .calibrate_running = e2e_calibrate_running,
+        .pin_target        = e2e_pin_target,
+        .cache_read        = NULL,
+        .cache_write       = NULL,
+    };
+
+    const uint64_t SITE0 = 0x4100ULL;
+    const uint64_t SITE1 = 0x4300ULL;
+    const uint64_t CTOR0 = 0x4600ULL;
+    const uint64_t GUARD_A = 0x90100ULL; /* obj=0x90120, uncensor=0x901E8, cvar=0x90130 */
+    const uint64_t GUARD_B = 0x90400ULL;
+    uint64_t rva = 0, cptr = 0;
+
+    snprintf(g_e2e_cal.fix_path, sizeof(g_e2e_cal.fix_path), "%s", fix1);
+    g_e2e_cal.live_pid = 8100;
+    g_e2e_cal.live_start_us = 101010ULL;
+
+    /* 9a: Persistent incomplete read -> retries all 5 attempts, fails, preserves pre-existing disk cache */
+    memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+    e2e_emit_simple_ctor(CTOR0);
+    e2e_emit_site(SITE0, GUARD_A, 0x20u, CTOR0);
+    e2e_emit_site(SITE1, GUARD_A, 0x20u, CTOR0);
+    g_e2e_cal.fail_addr_lo = g_e2e_cal.base + SITE1 + 12ULL;
+    g_e2e_cal.fail_addr_hi = g_e2e_cal.base + SITE1 + 16ULL;
+    g_e2e_cal.fail_max_len = 0x400u;
+    g_e2e_cal.fail_until_attempt = 0; /* fail on every attempt */
+    pthread_mutex_lock(&g_lock);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 8100; g_procs[0].start_time_us = 101010ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    pthread_mutex_unlock(&g_lock);
+
+    run_uncensor_target_with_ops(8100, 101010ULL, CNWOW_FLAVOR_RETAIL, fix1, &ops, cdir, cfile, my_uid);
+    assert(g_e2e_cal.last_attempts == 5);
+    assert(g_e2e_cal.pin_calls == 0);
+    assert(!lookup_offset_locked(info1.uuid_str, &rva, &cptr));
+    assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
+    assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+    assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+    assert_states("failed", "idle", "failed", "0", "9a persistent incomplete retries all 5 & preserves cache");
+
+    /* 9b: Deterministic conflict -> short-circuits on attempt 1 (NOT 5), preserves pre-existing disk cache */
+    memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+    e2e_emit_simple_ctor(CTOR0);
+    e2e_emit_site(SITE0, GUARD_A, 0x20u, CTOR0);
+    e2e_emit_site(SITE1, GUARD_B, 0x20u, CTOR0);
+    g_e2e_cal.fail_addr_lo = g_e2e_cal.fail_addr_hi = 0;
+    g_e2e_cal.fail_max_len = 0;
+    pthread_mutex_lock(&g_lock);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 8100; g_procs[0].start_time_us = 101010ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    pthread_mutex_unlock(&g_lock);
+
+    run_uncensor_target_with_ops(8100, 101010ULL, CNWOW_FLAVOR_RETAIL, fix1, &ops, cdir, cfile, my_uid);
+    assert(g_e2e_cal.last_attempts == 1);
+    assert(!lookup_offset_locked(info1.uuid_str, &rva, &cptr));
+    assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+    assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+    assert_states("failed", "idle", "failed", "0", "9b deterministic conflict stops at attempt 1 & preserves cache");
+
+    /* 9c: Deterministic 257-ref truncation -> short-circuits on attempt 1, preserves pre-existing disk cache */
+    memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+    e2e_emit_simple_ctor(CTOR0);
+    e2e_emit_site(SITE0, GUARD_A, 0x20u, CTOR0);
+    for (int d = 0; d < 256; d++) {
+        uint64_t drva = 0x5000ULL + (uint64_t)d * 12ULL;
+        e2e_put_insn(drva + 0, h_enc_adrp(1, drva + 0, g_e2e_cal.str_rva));
+        e2e_put_insn(drva + 4, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+    }
+    pthread_mutex_lock(&g_lock);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 8100; g_procs[0].start_time_us = 101010ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    pthread_mutex_unlock(&g_lock);
+
+    run_uncensor_target_with_ops(8100, 101010ULL, CNWOW_FLAVOR_RETAIL, fix1, &ops, cdir, cfile, my_uid);
+    assert(g_e2e_cal.last_attempts == 1);
+    assert(!lookup_offset_locked(info1.uuid_str, &rva, &cptr));
+    assert(read_file_bytes(cfile, after_tsv, sizeof(after_tsv), &after_len));
+    assert(after_len == before_len && memcmp(after_tsv, before_tsv, before_len) == 0);
+    assert_states("failed", "idle", "failed", "0", "9c deterministic 257-ref overflow stops at attempt 1");
+
+    /* 9d: Transient incomplete recovering on attempt 3 -> retries & succeeds on attempt 3, saves & preserves pre-existing */
+    memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+    e2e_emit_simple_ctor(CTOR0);
+    e2e_emit_site(SITE0, GUARD_A, 0x20u, CTOR0);
+    e2e_emit_site(SITE1, GUARD_A, 0x20u, CTOR0);
+    g_e2e_cal.fail_addr_lo = g_e2e_cal.base + SITE1 + 12ULL;
+    g_e2e_cal.fail_addr_hi = g_e2e_cal.base + SITE1 + 16ULL;
+    g_e2e_cal.fail_max_len = 0x400u;
+    g_e2e_cal.fail_until_attempt = 3; /* fails attempts 1 & 2, succeeds on attempt 3 */
+    pthread_mutex_lock(&g_lock);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 8100; g_procs[0].start_time_us = 101010ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    pthread_mutex_unlock(&g_lock);
+
+    run_uncensor_target_with_ops(8100, 101010ULL, CNWOW_FLAVOR_RETAIL, fix1, &ops, cdir, cfile, my_uid);
+    assert(g_e2e_cal.last_attempts == 3);
+    assert(lookup_offset_locked(info1.uuid_str, &rva, &cptr) && rva == GUARD_A + 0xE8ULL && cptr == GUARD_A + 0x30ULL);
+    assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
+    assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+    assert(lookup_offset_locked(info1.uuid_str, &rva, &cptr) && rva == GUARD_A + 0xE8ULL);
+    assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
+    assert_states("need_restart", "idle", "need_restart", "0", "9d transient incomplete recovers on attempt 3");
+
+    /* 9e: Exact 256-ref boundary + unreadable cur_default_val -> succeeds on attempt 1 & persists cache */
+    snprintf(g_e2e_cal.fix_path, sizeof(g_e2e_cal.fix_path), "%s", fix2);
+    g_e2e_cal.live_pid = 8101;
+    g_e2e_cal.live_start_us = 202020ULL;
+    memset(g_e2e_cal.text_mem, 0, sizeof(g_e2e_cal.text_mem));
+    e2e_emit_simple_ctor(CTOR0);
+    e2e_emit_site(SITE0, GUARD_A, 0x20u, CTOR0);
+    for (int d = 0; d < 255; d++) {
+        uint64_t drva = 0x5000ULL + (uint64_t)d * 12ULL;
+        e2e_put_insn(drva + 0, h_enc_adrp(1, drva + 0, g_e2e_cal.str_rva));
+        e2e_put_insn(drva + 4, h_enc_add_imm(1, 1, (uint32_t)(g_e2e_cal.str_rva & 0xFFFULL)));
+    }
+    g_e2e_cal.fail_addr_lo = g_e2e_cal.base + GUARD_A + 0xE8ULL;
+    g_e2e_cal.fail_addr_hi = g_e2e_cal.base + GUARD_A + 0xE9ULL;
+    g_e2e_cal.fail_max_len = 1u;
+    g_e2e_cal.fail_until_attempt = 0;
+    pthread_mutex_lock(&g_lock);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 1;
+    g_procs[0].pid = 8101; g_procs[0].start_time_us = 202020ULL; g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    pthread_mutex_unlock(&g_lock);
+
+    run_uncensor_target_with_ops(8101, 202020ULL, CNWOW_FLAVOR_RETAIL, fix2, &ops, cdir, cfile, my_uid);
+    assert(g_e2e_cal.last_attempts == 1);
+    assert(!g_e2e_cal.last_cur_default_readable);
+    assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+    assert(lookup_offset_locked(info2.uuid_str, &rva, &cptr) && rva == GUARD_A + 0xE8ULL);
+    assert(lookup_offset_locked(info1.uuid_str, &rva, &cptr) && rva == GUARD_A + 0xE8ULL);
+    assert(lookup_offset_locked(pre_uuid, &rva, &cptr) && rva == 0x6123456ULL);
+    assert_states("need_restart", "idle", "need_restart", "0", "9e 256-ref + unreadable cur_default_val succeeds & persists");
+
+    g_proc_count = 0;
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s' '%s'", cdir, fix1, fix2);
+    assert(system(cmd) == 0);
+    printf("  [OK] cross-layer calibration read completeness, terminal retry short-circuit (1 vs 5) & cache preservation\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -2597,6 +2922,7 @@ int main(int argc, char **argv) {
     test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
+    test_calibration_e2e_retry_and_cache(argv[1]);
     test_concurrent_calibration_and_recovery_flush(argv[1]);
     test_watcher_boot_snapshot_retry();
     test_watcher_transient_pidpath_and_lifecycle();

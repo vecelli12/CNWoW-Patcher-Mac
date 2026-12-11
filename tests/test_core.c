@@ -99,6 +99,145 @@ static __attribute__((noinline)) void setup_b3_table(uint8_t *p) {
     write_u32(p + 40, 5); write_u32(p + 44, 4);
 }
 
+/* ---- Synthetic ARM64 calibration fixture helpers (for controlled end-to-end tests) ---- */
+static uint32_t enc_adrp(int rd, uint64_t pc_rva, uint64_t target_rva) {
+    int64_t delta_pages = ((int64_t)(target_rva & ~0xFFFULL) - (int64_t)(pc_rva & ~0xFFFULL)) >> 12;
+    uint32_t imm = (uint32_t)delta_pages & 0x1fffffu;
+    uint32_t immlo = imm & 0x3u;
+    uint32_t immhi = (imm >> 2) & 0x7ffffu;
+    return 0x90000000u | (immlo << 29) | (immhi << 5) | ((uint32_t)rd & 0x1fu);
+}
+
+static uint32_t enc_add_imm(int rd, int rn, uint32_t imm12) {
+    return 0x91000000u | ((imm12 & 0xfffu) << 10) | (((uint32_t)rn & 0x1fu) << 5) | ((uint32_t)rd & 0x1fu);
+}
+
+static uint32_t enc_bl(uint64_t pc_rva, uint64_t target_rva) {
+    int64_t rel_insns = ((int64_t)target_rva - (int64_t)pc_rva) >> 2;
+    return 0x94000000u | ((uint32_t)rel_insns & 0x03ffffffu);
+}
+
+typedef struct {
+    uint64_t base;
+    cnwow_binary_info_t bin;
+    uint8_t *text_mem;
+    uint8_t *data_mem;
+    bool require_aligned_fallback;
+    bool alignment_violated;
+    uint64_t fail_addr_lo;
+    uint64_t fail_addr_hi;
+    size_t fail_min_len;
+    size_t fail_max_len;
+} mock_cal_vm_t;
+
+static void mock_cal_put_insn(mock_cal_vm_t *vm, uint64_t rva, uint32_t insn) {
+    if (rva < vm->bin.text_sect_rva || rva + 4 > vm->bin.text_sect_rva + vm->bin.text_sect_size) return;
+    write_u32(vm->text_mem + (rva - vm->bin.text_sect_rva), insn);
+}
+
+static void mock_cal_emit_site(
+    mock_cal_vm_t *vm,
+    uint64_t site_rva,
+    uint64_t guard_rva,
+    uint32_t obj_delta,
+    uint64_t ctor_rva
+) {
+    /* [0..1]: ADRP X8, guard_page; ADD X8, X8, #guard_poff
+     * [2]:    ADD X0, X8, #obj_delta (optional if obj_delta > 0)
+     * [3..4]: ADRP X1, override_str_page; ADD X1, X1, #override_str_poff (ref_rva = site_rva + 12)
+     * [5]:    BL ctor_rva */
+    mock_cal_put_insn(vm, site_rva + 0,  enc_adrp(8, site_rva + 0, guard_rva));
+    mock_cal_put_insn(vm, site_rva + 4,  enc_add_imm(8, 8, (uint32_t)(guard_rva & 0xFFFULL)));
+    if (obj_delta > 0) {
+        mock_cal_put_insn(vm, site_rva + 8, enc_add_imm(0, 8, obj_delta));
+    } else {
+        mock_cal_put_insn(vm, site_rva + 8, 0xd503201fu); /* NOP */
+    }
+    mock_cal_put_insn(vm, site_rva + 12, enc_adrp(1, site_rva + 12, vm->bin.override_str_rva));
+    mock_cal_put_insn(vm, site_rva + 16, enc_add_imm(1, 1, (uint32_t)(vm->bin.override_str_rva & 0xFFFULL)));
+    mock_cal_put_insn(vm, site_rva + 20, enc_bl(site_rva + 20, ctor_rva));
+}
+
+static void mock_cal_emit_simple_ctor(mock_cal_vm_t *vm, uint64_t ctor_rva) {
+    mock_cal_put_insn(vm, ctor_rva + 0, 0x39032002u); /* STRB W2, [X0, #0xC8] */
+    mock_cal_put_insn(vm, ctor_rva + 4, 0xd65f03c0u); /* RET */
+}
+
+static void mock_cal_emit_base_ctor_chain(
+    mock_cal_vm_t *vm,
+    uint64_t ctor_rva,
+    uint64_t callee_rva,
+    uint64_t cold_rva
+) {
+    /* ctor: MOV X19, X2; MOV X20, X0; BL callee; STRB W19, [X0, #0xC8]; RET */
+    mock_cal_put_insn(vm, ctor_rva + 0,  0xaa0203f3u);
+    mock_cal_put_insn(vm, ctor_rva + 4,  0xaa0003f4u);
+    mock_cal_put_insn(vm, ctor_rva + 8,  enc_bl(ctor_rva + 8, callee_rva));
+    mock_cal_put_insn(vm, ctor_rva + 12, 0x39032013u);
+    mock_cal_put_insn(vm, ctor_rva + 16, 0xd65f03c0u);
+
+    /* callee: real Apple Clang -fstack-protector epilogue guard -> B.NE -> BL cold_rva */
+    const uint64_t GUARD_GOT = 0x98010ULL; /* page=0x98000, got_off=0x10 (imm12=2) */
+    mock_cal_put_insn(vm, callee_rva + 0,  0xd10083ffu); /* SUB SP, SP, #32 */
+    mock_cal_put_insn(vm, callee_rva + 4,  0xaa0003f4u); /* MOV X20, X0 */
+    mock_cal_put_insn(vm, callee_rva + 8,  enc_adrp(8, callee_rva + 8, GUARD_GOT));
+    mock_cal_put_insn(vm, callee_rva + 12, 0xf9400908u); /* LDR X8, [X8, #0x10] */
+    mock_cal_put_insn(vm, callee_rva + 16, 0xf9400108u); /* LDR X8, [X8, #0] */
+    mock_cal_put_insn(vm, callee_rva + 20, 0xf90007e8u); /* STR X8, [SP, #8] */
+    mock_cal_put_insn(vm, callee_rva + 24, 0xd2800000u); /* MOV X0, #0 (forces Case B) */
+    mock_cal_put_insn(vm, callee_rva + 28, enc_adrp(9, callee_rva + 28, GUARD_GOT));
+    mock_cal_put_insn(vm, callee_rva + 32, 0xf9400929u); /* LDR X9, [X9, #0x10] */
+    mock_cal_put_insn(vm, callee_rva + 36, 0xf9400129u); /* LDR X9, [X9, #0] */
+    mock_cal_put_insn(vm, callee_rva + 40, 0xf94007e8u); /* LDR X8, [SP, #8] */
+    mock_cal_put_insn(vm, callee_rva + 44, 0xeb08013fu); /* CMP X9, X8 */
+    mock_cal_put_insn(vm, callee_rva + 48, 0x54000081u); /* B.NE +4 (idx 12 -> idx 16 = ret_idx + 1) */
+    mock_cal_put_insn(vm, callee_rva + 52, 0xaa1403e0u); /* MOV X0, X20 */
+    mock_cal_put_insn(vm, callee_rva + 56, 0x910083ffu); /* ADD SP, SP, #32 */
+    mock_cal_put_insn(vm, callee_rva + 60, 0xd65f03c0u); /* RET (ret_idx = 15) */
+    mock_cal_put_insn(vm, callee_rva + 64, enc_bl(callee_rva + 64, cold_rva)); /* BL cold */
+
+    /* cold noreturn trap */
+    mock_cal_put_insn(vm, cold_rva + 0, 0xd4200020u); /* BRK #1 */
+}
+
+static bool mock_cal_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    mock_cal_vm_t *vm = (mock_cal_vm_t *)ctx;
+    if (!vm || !buf || len == 0 || UINT64_MAX - addr < len) return false;
+    uint64_t end = addr + len;
+
+    if (vm->fail_min_len > 0 && len >= vm->fail_min_len &&
+        (vm->fail_addr_hi == 0 || (addr < vm->fail_addr_hi && end > vm->fail_addr_lo))) {
+        return false;
+    }
+    if (vm->fail_addr_hi > vm->fail_addr_lo &&
+        addr < vm->fail_addr_hi && end > vm->fail_addr_lo) {
+        bool len_match = (vm->fail_min_len == 0 || len >= vm->fail_min_len) &&
+                         (vm->fail_max_len == 0 || len <= vm->fail_max_len);
+        if (len_match) return false;
+    }
+
+    if (vm->require_aligned_fallback && len <= 0x4000 && len > 0x400) {
+        if ((addr & ~0x3FFFULL) != ((end - 1) & ~0x3FFFULL)) {
+            vm->alignment_violated = true;
+            return false;
+        }
+    }
+
+    uint64_t text_lo = vm->base + vm->bin.text_sect_rva;
+    uint64_t text_hi = text_lo + vm->bin.text_sect_size;
+    if (addr >= text_lo && end <= text_hi) {
+        memcpy(buf, vm->text_mem + (addr - text_lo), len);
+        return true;
+    }
+    uint64_t data_lo = vm->base + vm->bin.data_rva_start;
+    uint64_t data_hi = vm->base + vm->bin.data_rva_end;
+    if (addr >= data_lo && end <= data_hi) {
+        memcpy(buf, vm->data_mem + (addr - data_lo), len);
+        return true;
+    }
+    return false;
+}
+
 static __attribute__((noinline)) void setup_desc_array(
     uint8_t *d, uint64_t p0, uint64_t p1, uint64_t p2, uint32_t pad0
 ) {
@@ -1785,15 +1924,224 @@ int main(int argc, char **argv) {
             cnwow_cal_candidate_t co_ba[2] = { cB_diff_obj, cA };
             if (cnwow_cal_select_unique_candidate(co_ab, 2, false, &idx, cerr, sizeof(cerr)) != -1) r6n_ok = false;
             if (cnwow_cal_select_unique_candidate(co_ba, 2, false, &idx, cerr, sizeof(cerr)) != -1) r6n_ok = false;
-            /* Truncated overflow: MUST fail closed even with 1 valid candidate */
-            if (cnwow_cal_select_unique_candidate(&cA, 1, true, &idx, cerr, sizeof(cerr)) != -1 || !cerr[0]) r6n_ok = false;
+            /* Conflict (identical obj & uncensor_rva, differing ONLY in cvar_ptr_rva): MUST reject + print cvar= + terminal=true */
+            cnwow_cal_candidate_t cB_diff_cvar = cA;
+            cB_diff_cvar.str_ref_rva = 0x5000ULL;
+            cB_diff_cvar.cvar_ptr_rva = 0x6371999ULL;
+            cnwow_cal_candidate_t cc_ab[2] = { cA, cB_diff_cvar };
+            bool is_term = false;
+            if (cnwow_cal_select_unique_candidate_ex(cc_ab, 2, false, false, &idx, &is_term, cerr, sizeof(cerr)) != -1 ||
+                !is_term || !strstr(cerr, "obj=") || !strstr(cerr, "rva=") || !strstr(cerr, "cvar=")) r6n_ok = false;
+            /* Truncated overflow: MUST fail closed & terminal=true even with 1 valid candidate */
+            is_term = false;
+            if (cnwow_cal_select_unique_candidate_ex(&cA, 1, true, false, &idx, &is_term, cerr, sizeof(cerr)) != -1 ||
+                !is_term || !cerr[0]) r6n_ok = false;
+            /* Incomplete read with 1 valid candidate: MUST fail closed & terminal=false (retryable!) */
+            is_term = true;
+            if (cnwow_cal_select_unique_candidate_ex(&cA, 1, false, true, &idx, &is_term, cerr, sizeof(cerr)) != -1 ||
+                is_term || !cerr[0]) r6n_ok = false;
+            /* Precedence: conflict + incomplete -> terminal=true (conflict wins); truncated + incomplete -> terminal=true */
+            is_term = false;
+            if (cnwow_cal_select_unique_candidate_ex(cf_ab, 2, false, true, &idx, &is_term, cerr, sizeof(cerr)) != -1 ||
+                !is_term) r6n_ok = false;
+            is_term = false;
+            if (cnwow_cal_select_unique_candidate_ex(&cA, 1, true, true, &idx, &is_term, cerr, sizeof(cerr)) != -1 ||
+                !is_term) r6n_ok = false;
         }
 
-        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X 6l=%d 6m=%d 6n=%d\n",
+        /* 6o: Controlled end-to-end calibration scan via cnwow_calibrate_scan_with_reader()
+         *     Covers: unique (ctor->callee->cold), equivalent merge, conflict (both orders),
+         *     unreadable ref window/ctor/callee/cold, 4MB->16KB page-aligned fallback (0 failed vs >=1 failed),
+         *     exact 256 vs 257 refs boundary, independent cur_default_val read failure, and section-tail short ctor. */
+        bool r6o_ok = true;
+        uint32_t r6o_fail = 0;
+        {
+            const uint64_t TEXT_RVA  = 0x3540ULL; /* intentionally non-16KB aligned like real Mach-O __text */
+            const uint64_t TEXT_SIZE = 0x10000ULL;
+            const uint64_t DATA_LO   = 0x90000ULL;
+            const uint64_t DATA_SIZE = 0x10000ULL;
+            uint8_t *tmem = (uint8_t *)calloc(1, TEXT_SIZE);
+            uint8_t *dmem = (uint8_t *)calloc(1, DATA_SIZE);
+            if (!tmem || !dmem) {
+                r6o_fail |= 1u << 0;
+            } else {
+                mock_cal_vm_t vm;
+                memset(&vm, 0, sizeof(vm));
+                vm.base = 0x100000000ULL;
+                vm.bin.valid = true;
+                vm.bin.has_override_str = true;
+                snprintf(vm.bin.uuid_str, sizeof(vm.bin.uuid_str), "11111111-2222-4333-8444-555555555555");
+                vm.bin.text_sect_rva = TEXT_RVA;
+                vm.bin.text_sect_size = TEXT_SIZE;
+                vm.bin.override_str_rva = 0x80123ULL;
+                vm.bin.data_rva_start = DATA_LO;
+                vm.bin.data_rva_end = DATA_LO + DATA_SIZE;
+                vm.text_mem = tmem;
+                vm.data_mem = dmem;
+
+                const uint64_t SITE0 = 0x4100ULL;
+                const uint64_t SITE1 = 0x5100ULL;
+                const uint64_t CTOR0 = 0x4800ULL;
+                const uint64_t CTOR1 = 0x5800ULL;
+                const uint64_t CALLEE1 = 0x5A00ULL;
+                const uint64_t COLD1 = 0x5C00ULL;
+                const uint64_t GUARD_A = 0x90100ULL; /* obj_A = 0x90120, uncensor_A = 0x901E8, cvar_A = 0x90130 */
+                const uint64_t GUARD_B = 0x90400ULL; /* obj_B = 0x90420, uncensor_B = 0x904E8, cvar_B = 0x90430 */
+                cnwow_calibration_t cal;
+
+                /* 6o-1: Unique site with full ctor -> callee -> cold chain */
+                memset(tmem, 0, TEXT_SIZE);
+                memset(dmem, 0, DATA_SIZE);
+                dmem[(GUARD_A + 0x20ULL + 0xC8ULL) - DATA_LO] = 1;
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR1);
+                mock_cal_emit_base_ctor_chain(&vm, CTOR1, CALLEE1, COLD1);
+                if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    !cal.found || cal.obj_rva != GUARD_A + 0x20ULL ||
+                    cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.cvar_ptr_rva != GUARD_A + 0x30ULL ||
+                    !cal.cur_default_readable || cal.cur_default_val != 1 ||
+                    cal.unread_text_pages != 0 || cal.terminal_error) {
+                    r6o_fail |= 1u << 1;
+                }
+
+                /* 6o-2: Equivalent merge (2 sites targeting identical obj/uncensor/cvar) picks lowest str_ref_rva */
+                mock_cal_emit_site(&vm, SITE1, GUARD_A, 0x20u, CTOR0);
+                mock_cal_emit_simple_ctor(&vm, CTOR0);
+                if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    !cal.found || cal.str_ref_rva != SITE0 + 12ULL ||
+                    cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                    r6o_fail |= 1u << 2;
+                }
+
+                /* 6o-3: Conflict in BOTH orders [A, B] and [B, A] -> fail closed, terminal=true, prints obj/rva/cvar */
+                for (int swap = 0; swap <= 1; swap++) {
+                    memset(tmem, 0, TEXT_SIZE);
+                    mock_cal_emit_simple_ctor(&vm, CTOR0);
+                    mock_cal_emit_site(&vm, SITE0, swap ? GUARD_B : GUARD_A, 0x20u, CTOR0);
+                    mock_cal_emit_site(&vm, SITE1, swap ? GUARD_A : GUARD_B, 0x20u, CTOR0);
+                    if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                        cal.found || !cal.terminal_error ||
+                        !strstr(cal.error, "obj=") || !strstr(cal.error, "rva=") || !strstr(cal.error, "cvar=")) {
+                        r6o_fail |= 1u << 3;
+                    }
+                }
+
+                /* 6o-4: Unreadable second candidate (a) ref window, (b) ctor, (c) callee, (d) cold ->
+                 *       ALL MUST fail closed with terminal_error == false (retryable)! */
+                memset(tmem, 0, TEXT_SIZE);
+                mock_cal_emit_simple_ctor(&vm, CTOR0);
+                mock_cal_emit_base_ctor_chain(&vm, CTOR1, CALLEE1, COLD1);
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
+                mock_cal_emit_site(&vm, SITE1, GUARD_A, 0x20u, CTOR1);
+                uint64_t fault_rvas[4] = { SITE1 + 12ULL, CTOR1, CALLEE1, COLD1 };
+                for (int fi = 0; fi < 4; fi++) {
+                    vm.fail_addr_lo = vm.base + fault_rvas[fi];
+                    vm.fail_addr_hi = vm.base + fault_rvas[fi] + 4ULL;
+                    vm.fail_min_len = 0;
+                    vm.fail_max_len = (size_t)CNWOW_CAL_MAX_CALLEE_INSNS * sizeof(uint32_t); /* fails Phase 2 reads, not Phase 1 __text scan */
+                    if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                        cal.found || cal.terminal_error || !strstr(cal.error, "不完整")) {
+                        r6o_fail |= 1u << (4 + fi);
+                    }
+                }
+                vm.fail_addr_lo = vm.fail_addr_hi = 0;
+                vm.fail_min_len = vm.fail_max_len = 0;
+
+                /* 6o-5: 4MB chunk read fails -> 16KB page-aligned fallback on unaligned __text (0x3540):
+                 *       (a) all 16KB pages succeed -> passes with unread_text_pages == 0 & zero boundary straddles
+                 *       (b) one unrelated 16KB page [0xC000..0x10000) fails -> fail closed, unread_text_pages >= 1, retryable */
+                memset(tmem, 0, TEXT_SIZE);
+                mock_cal_emit_simple_ctor(&vm, CTOR0);
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
+                vm.fail_min_len = 0x4001u; /* force 4MB chunk read to fail, allowing <=16KB fallback reads */
+                vm.require_aligned_fallback = true;
+                vm.alignment_violated = false;
+                if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    !cal.found || cal.unread_text_pages != 0 || vm.alignment_violated || cal.terminal_error) {
+                    r6o_fail |= 1u << 8;
+                }
+                vm.fail_min_len = 0;
+                vm.require_aligned_fallback = false;
+                vm.fail_addr_lo = vm.base + 0xC000ULL;
+                vm.fail_addr_hi = vm.base + 0x10000ULL;
+                if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    cal.found || cal.unread_text_pages == 0 || cal.terminal_error) {
+                    r6o_fail |= 1u << 9;
+                }
+                vm.fail_addr_lo = vm.fail_addr_hi = 0;
+
+                /* 6o-6: Exact 256 vs 257 refs capacity boundary:
+                 *       1 valid site + 255 dummy ADRP+ADD (= 256) -> succeeds;
+                 *       +1 more dummy ADRP+ADD (= 257) -> fails closed with terminal_error == true */
+                memset(tmem, 0, TEXT_SIZE);
+                mock_cal_emit_simple_ctor(&vm, CTOR0);
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
+                for (int d = 0; d < 255; d++) {
+                    uint64_t drva = 0x6000ULL + (uint64_t)d * 12ULL;
+                    mock_cal_put_insn(&vm, drva + 0, enc_adrp(1, drva + 0, vm.bin.override_str_rva));
+                    mock_cal_put_insn(&vm, drva + 4, enc_add_imm(1, 1, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                }
+                if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL || cal.terminal_error) {
+                    r6o_fail |= 1u << 10;
+                }
+                /* Add 256th dummy ref -> total 257 refs -> MUST reject with terminal_error == true */
+                {
+                    uint64_t drva = 0x6000ULL + 255ULL * 12ULL;
+                    mock_cal_put_insn(&vm, drva + 0, enc_adrp(1, drva + 0, vm.bin.override_str_rva));
+                    mock_cal_put_insn(&vm, drva + 4, enc_add_imm(1, 1, (uint32_t)(vm.bin.override_str_rva & 0xFFFULL)));
+                }
+                if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    cal.found || !cal.terminal_error) {
+                    r6o_fail |= 1u << 11;
+                }
+
+                /* 6o-7: Independent diagnostic cur_default_val unreadable MUST NOT fail address calibration */
+                memset(tmem, 0, TEXT_SIZE);
+                mock_cal_emit_simple_ctor(&vm, CTOR0);
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
+                vm.fail_addr_lo = vm.base + GUARD_A + 0xE8ULL;
+                vm.fail_addr_hi = vm.base + GUARD_A + 0xE9ULL;
+                vm.fail_max_len = 1u;
+                if (!cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    !cal.found || cal.uncensor_rva != GUARD_A + 0xE8ULL ||
+                    cal.cur_default_readable || cal.terminal_error) {
+                    r6o_fail |= 1u << 12;
+                }
+                vm.fail_addr_lo = vm.fail_addr_hi = 0;
+                vm.fail_max_len = 0;
+
+                /* 6o-8: Section-tail short ctor (only 6 insns before text_end, no RET) reports exact "6/64" */
+                memset(tmem, 0, TEXT_SIZE);
+                uint64_t tail_ctor = TEXT_RVA + TEXT_SIZE - 24ULL; /* exactly 6 instructions left in __text */
+                for (int k = 0; k < 6; k++) mock_cal_put_insn(&vm, tail_ctor + (uint64_t)k * 4ULL, 0xd503201fu);
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, tail_ctor);
+                if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    cal.found || cal.terminal_error ||
+                    !strstr(cal.error, "段尾仅剩 6/64")) {
+                    r6o_fail |= 1u << 13;
+                }
+                /* Full 64-insn non-terminating ctor reports "超出 64/64" (not "段尾仅剩") */
+                memset(tmem, 0, TEXT_SIZE);
+                for (int k = 0; k < CNWOW_CAL_MAX_CTOR_INSNS; k++) {
+                    mock_cal_put_insn(&vm, CTOR0 + (uint64_t)k * 4ULL, 0xd503201fu);
+                }
+                mock_cal_emit_site(&vm, SITE0, GUARD_A, 0x20u, CTOR0);
+                if (cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal) ||
+                    cal.found || cal.terminal_error ||
+                    !strstr(cal.error, "超出 64/64")) {
+                    r6o_fail |= 1u << 14;
+                }
+            }
+            free(tmem);
+            free(dmem);
+            r6o_ok = (r6o_fail == 0);
+        }
+
+        printf("[Test 6 Ctor ARM64] 6a=0x%X 6b=0x%X 6c=0x%X 6d=0x%X 6e=0x%X 6f=0x%X 6g=0x%X/0x%X | 6h(no=%u ret=0x%X/%d for=0x%X/%d) | 6i(rej=0x%X cold=0x%X this=0x%X amb=0x%X) | 6j(pos=%d neg=%d) 6k=0x%X 6l=%d 6m=%d 6n=%d 6o=%d(fail=0x%X)\n",
                r6a, r6b, r6c, r6d, r6e, r6f_bad, r6g_and, r6g_uxtb,
                r6h_no_callee, r6h_retail, r6h_ret_callee, r6h_forever, r6h_for_callee,
                r6i_vtable_other_rej, r6i_cold_ret_rej, r6i_other_then_this, r6i_ambig_with_base,
-               r6j_pos, r6j_neg, r6k_reject, r6l_ok, r6m_ok, r6n_ok);
+               r6j_pos, r6j_neg, r6k_reject, r6l_ok, r6m_ok, r6n_ok, r6o_ok, r6o_fail);
         if (r6a != 0xC8 || r6b != 0xC8 || r6c != 0xC8 || r6d != 0 || r6e != 0 ||
             r6f_bad != 0 || r6g_and != 0xC8 || r6g_uxtb != 0xC8 ||
             r6h_no_callee != 0 || cold_rva_ret == 0 || cold_rva_for == 0 ||
@@ -1802,7 +2150,7 @@ int main(int argc, char **argv) {
             r6i_vtable_other_rej != 0 || r6i_cold_ret_rej != 0 ||
             r6i_other_then_this != 0xC8 || r6i_ambig_with_base != 0 ||
             !r6j_pos || r6j_neg || r6k_reject != 0 ||
-            !r6l_ok || !r6m_ok || !r6n_ok) {
+            !r6l_ok || !r6m_ok || !r6n_ok || !r6o_ok) {
             printf("  FAIL Test 6!\n");
             fails++;
         }

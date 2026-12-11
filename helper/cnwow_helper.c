@@ -1075,47 +1075,89 @@ static bool real_inspect_running_binary(
     return ok;
 }
 
+typedef enum {
+    CAL_STEP_RETRY    = 0, /* transient / incomplete / decrypting -> continue startup retries */
+    CAL_STEP_OK       = 1, /* calibrated successfully */
+    CAL_STEP_TERMINAL = 2, /* deterministic rejection (exit/identity/conflict/truncated) -> stop immediately */
+} cal_step_result_t;
+
+typedef cal_step_result_t (*cal_attempt_fn_t)(void *ctx, cnwow_calibration_t *out);
+
+static bool run_calibrate_retry_loop(
+    cal_attempt_fn_t attempt_fn,
+    void *ctx,
+    int max_attempts,
+    useconds_t sleep_us,
+    cnwow_calibration_t *out,
+    int *out_attempts
+) {
+    if (out_attempts) *out_attempts = 0;
+    if (!attempt_fn || !out || max_attempts <= 0) return false;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+    for (int attempt = 0; attempt < max_attempts && helper_is_running(); attempt++) {
+        if (sleep_us > 0) usleep(sleep_us);
+        if (out_attempts) (*out_attempts)++;
+        cal_step_result_t step = attempt_fn(ctx, out);
+        if (step == CAL_STEP_OK) return true;
+        if (step == CAL_STEP_TERMINAL) return false;
+    }
+    return false;
+}
+
+typedef struct {
+    pid_t pid;
+    uint64_t expected_start_us;
+    const cnwow_binary_info_t *bin;
+} real_cal_ctx_t;
+
+static cal_step_result_t real_calibrate_attempt(void *vctx, cnwow_calibration_t *out) {
+    const real_cal_ctx_t *ctx = (const real_cal_ctx_t *)vctx;
+    if ((kill(ctx->pid, 0) != 0 && errno == ESRCH) ||
+        (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us))) {
+        snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+        return CAL_STEP_TERMINAL;
+    }
+    mach_port_t task = MACH_PORT_NULL;
+    if (cnwow_attach_task(ctx->pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        return CAL_STEP_RETRY;
+    }
+    if (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+        return CAL_STEP_TERMINAL;
+    }
+    uint64_t base = 0;
+    char m[32] = {0};
+    cal_step_result_t res = CAL_STEP_RETRY;
+    if (cnwow_get_main_base(task, &base, m, sizeof(m))) {
+        cnwow_binary_info_t live_bin;
+        char id_err[192] = {0};
+        if (!cnwow_inspect_binary_from_task(task, base, ctx->bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+            !cnwow_verify_running_binary_identity(ctx->bin, &live_bin, id_err, sizeof(id_err))) {
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
+            mach_port_deallocate(mach_task_self(), task);
+            return CAL_STEP_TERMINAL;
+        }
+        if (cnwow_auto_calibrate(task, base, ctx->bin, out)) {
+            res = CAL_STEP_OK;
+        } else if (out->terminal_error) {
+            res = CAL_STEP_TERMINAL;
+        }
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return res;
+}
+
 static bool real_calibrate_running_binary(
     pid_t pid,
     uint64_t expected_start_us,
     const cnwow_binary_info_t *bin,
     cnwow_calibration_t *out
 ) {
-    memset(out, 0, sizeof(*out));
-    for (int attempt = 0; attempt < 60 && helper_is_running(); attempt++) {
-        usleep(500000);
-        if ((kill(pid, 0) != 0 && errno == ESRCH) ||
-            (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))) {
-            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
-            return false;
-        }
-        mach_port_t task = MACH_PORT_NULL;
-        if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) continue;
-        if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
-            mach_port_deallocate(mach_task_self(), task);
-            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
-            return false;
-        }
-        uint64_t base = 0;
-        char m[32] = {0};
-        if (cnwow_get_main_base(task, &base, m, sizeof(m))) {
-            cnwow_binary_info_t live_bin;
-            char id_err[192] = {0};
-            if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
-                !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
-                snprintf(out->error, sizeof(out->error), "%s",
-                         id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
-                mach_port_deallocate(mach_task_self(), task);
-                return false;
-            }
-            if (cnwow_auto_calibrate(task, base, bin, out)) {
-                mach_port_deallocate(mach_task_self(), task);
-                return true;
-            }
-        }
-        mach_port_deallocate(mach_task_self(), task);
-    }
-    return false;
+    real_cal_ctx_t ctx = { pid, expected_start_us, bin };
+    return run_calibrate_retry_loop(real_calibrate_attempt, &ctx, 60, 500000, out, NULL);
 }
 
 static bool real_pin_target_binary(
