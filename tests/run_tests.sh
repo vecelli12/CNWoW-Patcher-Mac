@@ -114,8 +114,8 @@ awk '
 test -s "$PKG_SH"
 
 for CASE_SPEC in \
-    "candidate/v2.4.5:CN-WoW-Patcher-Mac-candidate-v2.4.5-arm64.zip" \
-    "v2.4.5:CN-WoW-Patcher-Mac-v2.4.5-arm64.zip"
+    "candidate/v2.4.6:CN-WoW-Patcher-Mac-candidate-v2.4.6-arm64.zip" \
+    "v2.4.6:CN-WoW-Patcher-Mac-v2.4.6-arm64.zip"
 do
     REF_IN="${CASE_SPEC%%:*}"
     EXP_ZIP="${CASE_SPEC#*:}"
@@ -136,7 +136,7 @@ if [ "$(grep -cF '${{ steps.pkg.outputs.zip_path }}' "$REL_YML")" -lt 2 ]; then
     echo "FAIL: release.yml upload/release steps do not reference steps.pkg.outputs.zip_path!" >&2
     exit 1
 fi
-echo "  [OK] release.yml packaging: candidate/v2.4.5 & v2.4.5 emit single-segment zip_path"
+echo "  [OK] release.yml packaging: candidate/v2.4.6 & v2.4.6 emit single-segment zip_path"
 
 # Core 4-module boundary & symbol-level DAG gate (enforces core/core_internal.h contract)
 MOD_OBJ="$TMP/mod_obj"

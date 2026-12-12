@@ -25,6 +25,14 @@ private extension NSColor {
         case .gray:   return .dotGray
         }
     }
+
+    static func forHintTone(_ tone: HintTone) -> NSColor {
+        switch tone {
+        case .orange: return .dotOrange
+        case .gold:   return .hintGold
+        case .muted:  return .textMuted
+        }
+    }
 }
 
 // MARK: - Custom Views
@@ -621,19 +629,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnDiskPerm.isHidden = !showPermGuide
         statusMenuDiskPermItem?.isHidden = !showPermGuide
         lblHint.frame = NSRect(x: 26, y: 58, width: showPermGuide ? (contentW - 156) : (contentW - 52), height: 20)
-        if showPermGuide {
-            lblHint.stringValue = "请勾选 \(kLaunchDaemonLabel) 放行外置盘，再重启游戏"
-            lblHint.textColor = .dotOrange
-        } else if !st.enabled {
-            lblHint.stringValue = "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效"
-            lblHint.textColor = .textMuted
-        } else if st.bnetRunning {
-            lblHint.stringValue = "从战网正常进入游戏即可自动生效 · 支持多开/重开独立处理"
-            lblHint.textColor = .hintGold
-        } else {
-            lblHint.stringValue = "战网未运行，后台已进入低功耗省电待机（点上方按钮可打开战网）"
-            lblHint.textColor = .textMuted
-        }
+        let hint = StatusFormatter.bottomHint(st)
+        lblHint.stringValue = hint.text
+        lblHint.textColor = .forHintTone(hint.tone)
 
         let disp = StatusFormatter.format(st)
         lblStatus.stringValue = disp.text

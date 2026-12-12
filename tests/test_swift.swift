@@ -13,16 +13,22 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Slim v2.4.5 READY parses cleanly
+    // 1. Slim v2.4.6 READY parses cleanly
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.5\tenabled=1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.6\tenabled=1",
         into: &st
     )
     check(ev != nil, "READY should parse")
     check(st.phase == .ready, "phase must become .ready")
-    check(st.sipOK && st.daemonMode && st.helperVersion == "2.4.5" && !st.isDaemonOutdated, "current v2.4.5 metadata")
+    check(st.sipOK && st.daemonMode && st.helperVersion == "2.4.6" && !st.isDaemonOutdated, "current v2.4.6 metadata")
 
-    // 2. Connecting to an older v2.4.4, v2.4.3, v2.4.2, v2.4.1, v2.3.2, v2.3.1, v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    // 2. Connecting to an older v2.4.5, v2.4.4, v2.4.3, v2.4.2, v2.4.1, v2.3.2, v2.3.1, v2.3.0, v2.2.5, v2.1.3 or v2.0.0 daemon must mark isDaemonOutdated=true for 1-click upgrade
+    var stPrev245 = HelperState()
+    _ = HelperClient.parseProtocolLine(
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.5\tenabled=1",
+        into: &stPrev245
+    )
+    check(stPrev245.phase == .ready && stPrev245.helperVersion == "2.4.5" && stPrev245.isDaemonOutdated, "old v2.4.5 daemon detected as outdated")
     var stPrev244 = HelperState()
     _ = HelperClient.parseProtocolLine(
         "READY\tpid=1234\tsip=1\tdaemon=1\tver=2.4.4\tenabled=1",
@@ -287,18 +293,53 @@ func testStatusFormatterMatrix() {
     check(dMixVer.trayMode == .active && dMixVer.text.contains("已生效(12.0)") && !dMixVer.text.contains("复核中"),
           "mixed dual-box rpatch=6: \(dMixVer.text)")
 
-    // Top-right daemon lifecycle label: 省电 / 待命 / 运行中 / 已暂停
+    // Top-right daemon lifecycle label & bottom hint consistency (Finding 05 full truth table)
     var stLbl = HelperState()
     stLbl.phase = .ready; stLbl.daemonMode = true; stLbl.helperVersion = kExpectedHelperVer; stLbl.enabled = true
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 省电", "idle daemon label")
+    let hIdle = StatusFormatter.bottomHint(stLbl)
+    check(hIdle.tone == .muted && hIdle.text.contains("低功耗省电待机"), "idle bottom hint: \(hIdle.text)")
+
+    // Finding 05: early WAKE burst before Battle.net appears (fastGear=true, bnetRunning=false, gameRunning=false)
     stLbl.fastGear = true
-    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 待命", "bnet-ready daemon label")
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 待命", "early-wake daemon label")
+    let hWake = StatusFormatter.bottomHint(stLbl)
+    check(hWake.tone == .gold && hWake.text == "后台已待命，正在等待战网启动" && !hWake.text.contains("省电"),
+          "early-wake bottom hint must align with 待命: \(hWake.text)")
+
+    // Battle.net running (with or without game)
+    stLbl.bnetRunning = true
+    let hBnet = StatusFormatter.bottomHint(stLbl)
+    check(hBnet.tone == .gold && hBnet.text.contains("从战网正常进入游戏"), "bnet running bottom hint: \(hBnet.text)")
+
+    // Game running with Battle.net open
     stLbl.gameRunning = true
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 运行中", "in-game daemon label (bnet open)")
+    let hGameBnet = StatusFormatter.bottomHint(stLbl)
+    check(hGameBnet.tone == .gold && hGameBnet.text.contains("从战网正常进入游戏"), "in-game + bnet hint")
+
+    // Game running after Battle.net exits (both fastGear=true during wake window and fastGear=false after)
+    stLbl.bnetRunning = false
+    check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 运行中", "in-game daemon label (bnet closed, wake)")
+    let hGameNoBnetWake = StatusFormatter.bottomHint(stLbl)
+    check(hGameNoBnetWake.tone == .muted && hGameNoBnetWake.text.contains("游戏运行中") && !hGameNoBnetWake.text.contains("省电待机"),
+          "in-game without bnet (wake) must not claim standby: \(hGameNoBnetWake.text)")
     stLbl.fastGear = false
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 运行中", "in-game daemon label (bnet closed)")
-    stLbl.enabled = false
+    let hGameNoBnet = StatusFormatter.bottomHint(stLbl)
+    check(hGameNoBnet.tone == .muted && hGameNoBnet.text.contains("游戏运行中") && !hGameNoBnet.text.contains("省电待机"),
+          "in-game without bnet must not claim standby: \(hGameNoBnet.text)")
+
+    // Paused overrides bnet/game/fastGear
+    stLbl.enabled = false; stLbl.bnetRunning = true; stLbl.fastGear = true
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 已暂停", "paused daemon label")
+    let hPaused = StatusFormatter.bottomHint(stLbl)
+    check(hPaused.tone == .muted && hPaused.text.contains("已暂停反和谐"), "paused hint overrides bnet/fastGear")
+
+    // External-drive permission guidance retains highest priority even when paused / wake / bnet
+    stLbl.anyPermDenied = true
+    let hPerm = StatusFormatter.bottomHint(stLbl)
+    check(hPerm.tone == .orange && hPerm.text.contains(kLaunchDaemonLabel), "perm_denied hint has highest priority")
 
     // Same-flavor dual-box: need_restart outranks perm_denied in uncensor/rstate, but perm=1 keeps hasPermDenied=true (#12)
     var stPermFlag = HelperState()
@@ -2791,7 +2832,7 @@ func testHelperClientSecurityAndEofFraming() {
         let cfd = accept(srv, nil, nil)
         if cfd >= 0 {
             let chunks = [
-                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.4.5\t",
+                "READY\tpid=99\tsip=1\tdaemon=1\tver=2.4.6\t",
                 "enabled=1\nSTATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0\n",
                 "LOG\tFINAL_LINE_NO_NEWLINE"
             ]
@@ -2805,7 +2846,7 @@ func testHelperClientSecurityAndEofFraming() {
 
     let c2 = HelperClient()
     c2.onState = { st in
-        if st.phase == .ready && st.helperVersion == "2.4.5" && st.enabled { sawReady = true }
+        if st.phase == .ready && st.helperVersion == "2.4.6" && st.enabled { sawReady = true }
         if st.bnetRunning && st.fastGear { sawState = true }
     }
     c2.onLog = { msg, _ in
@@ -2824,7 +2865,7 @@ func testHelperClientSecurityAndEofFraming() {
     }
     _ = gotLogs.wait(timeout: .now())
 
-    check(sawReady, "fragmented READY parsed with ver=2.4.5")
+    check(sawReady, "fragmented READY parsed with ver=2.4.6")
     check(sawState, "STATE parsed")
     check(sawTrailingLog, "EOF trailing LOG delivered before disconnect")
     check(sawDisconnect, "disconnect callback fired")
@@ -2859,7 +2900,7 @@ func testHelperClientSecurityAndEofFraming() {
         serverQueue.async {
             let cfd = accept(srv, nil, nil)
             if cfd >= 0 {
-                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.4.5\tenabled=1\nLOG\tSTALE_LOG\n"
+                let msg = "READY\tpid=77\tsip=1\tdaemon=1\tver=2.4.6\tenabled=1\nLOG\tSTALE_LOG\n"
                 _ = msg.withCString { Darwin.send(cfd, $0, strlen($0), 0) }
                 usleep(30_000)
                 sentSem.signal()
@@ -2893,10 +2934,10 @@ func testHelperClientSecurityAndEofFraming() {
                 usleep(30_000)
                 oldClosed.signal()
             }
-            // Session 2: stay open with fresh READY (ver=2.4.5)
+            // Session 2: stay open with fresh READY (ver=2.4.6)
             let cfd2 = accept(srv, nil, nil)
             if cfd2 >= 0 {
-                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.4.5\tenabled=1\n"
+                let msg2 = "READY\tpid=22\tsip=1\tdaemon=1\tver=2.4.6\tenabled=1\n"
                 _ = msg2.withCString { Darwin.send(cfd2, $0, strlen($0), 0) }
                 usleep(30_000)
                 newReadySent.signal()
@@ -2910,7 +2951,7 @@ func testHelperClientSecurityAndEofFraming() {
         let c5 = HelperClient()
         c5.onState = { st in
             if st.helperVersion == "2.0.0" { gotOldVer = true }
-            if st.phase == .ready && st.helperVersion == "2.4.5" { gotNewReady = true }
+            if st.phase == .ready && st.helperVersion == "2.4.6" { gotNewReady = true }
         }
         c5.onDisconnect = {
             if !gotNewReady { gotDisconnectBeforeNewReady = true }
@@ -3497,7 +3538,7 @@ func testHelperClientSecurityAndEofFraming() {
                   !hostMenu.menuEnableItem.isEnabled,
                   "R6 #9 busy(pending verify): trayMenu.update() MUST keep maintenance items disabled!")
 
-            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.4.5, connected outdated 2.3.2)
+            // 3. Recovery & Connected states (post-timeout recovery, connected current 2.4.6, connected outdated 2.3.2)
             check(hostMenu.handleScheduledVerifyTimeout(expectedGen: planMenu.verifyGen), "R6 #9 timeout recovery")
             hostMenu.trayMenu.update()
             check(hostMenu.btnDaemon.isEnabled &&

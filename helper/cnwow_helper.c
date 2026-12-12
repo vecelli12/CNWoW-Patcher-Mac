@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.5"
+#define HELPER_VER        "2.4.6"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -758,7 +758,7 @@ static cache_load_status_t read_offsets_stage_from_dir(
     char rbuf[512] = {0};
     char lbuf[256] = {0};
     size_t lpos = 0;
-    bool line_overflow = false;
+    bool line_invalid = false;
     bool read_err = false;
 
     while (true) {
@@ -773,18 +773,21 @@ static cache_load_status_t read_offsets_stage_from_dir(
         for (ssize_t i = 0; i < nr; i++) {
             char ch = rbuf[i];
             if (ch == '\n') {
-                if (!line_overflow && lpos > 0) {
+                if (!line_invalid && lpos > 0) {
                     if (lbuf[lpos - 1] == '\r') lpos--;
                     lbuf[lpos] = '\0';
                     parse_offset_line_into_stage(lbuf, out_staged, out_count);
                 }
                 lpos = 0;
-                line_overflow = false;
-            } else if (!line_overflow) {
-                if (lpos + 1 < sizeof(lbuf)) {
+                line_invalid = false;
+            } else if (!line_invalid) {
+                if (ch == '\0') {
+                    /* Embedded NUL in physical text row: discard entire row until '\n' (or EOF) */
+                    line_invalid = true;
+                } else if (lpos + 1 < sizeof(lbuf)) {
                     lbuf[lpos++] = ch;
                 } else {
-                    line_overflow = true;
+                    line_invalid = true;
                 }
             }
         }
@@ -797,7 +800,7 @@ static cache_load_status_t read_offsets_stage_from_dir(
         *out_count = 0;
         return CACHE_LOAD_FAILED;
     }
-    if (!line_overflow && lpos > 0) {
+    if (!line_invalid && lpos > 0) {
         if (lbuf[lpos - 1] == '\r') lpos--;
         lbuf[lpos] = '\0';
         parse_offset_line_into_stage(lbuf, out_staged, out_count);

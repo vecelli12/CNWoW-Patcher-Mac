@@ -2048,7 +2048,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
 
         /* (i) Finding 02b: Deterministic 4-case offline attach-fail matrix (cached/uncached x same live
          *     instance -> BIN_ID_PENDING vs changed instance -> BIN_ID_REJECTED, 0 Retail callbacks &
-         *     rpatch=0), PLUS real cnwow_pin_uncensor_inst_ex live PID 1 check with explicit ran/skipped status! */
+         *     rpatch=0), PLUS real cnwow_pin_uncensor_inst_ex forked Apple-signed child check with explicit ran/skipped status! */
         {
             uncensor_target_ops_t att_ops = mock_ops;
             att_ops.calibrate_running = mock_02b_attach_fail_cal;
@@ -4067,6 +4067,141 @@ static void test_04c_submit_rejection_vs_write_error(const char *tmpdir) {
     printf("  [OK] 04c caller submission matrix: conflict rejection vs in-memory write-error vs persisted (5/5)\n");
 }
 
+static ssize_t read_1byte_chunks(int fd, void *buf, size_t len) {
+    if (len == 0) return 0;
+    return read(fd, buf, 1);
+}
+
+static int g_07_eio_calls = 0;
+static ssize_t read_then_eio(int fd, void *buf, size_t len) {
+    g_07_eio_calls++;
+    if (g_07_eio_calls == 1) {
+        return read(fd, buf, len > 16 ? 16 : len);
+    }
+    errno = EIO;
+    return -1;
+}
+
+static void write_raw_file(const char *path, const void *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    assert(fd >= 0);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t nw = write(fd, (const char *)data + off, len - off);
+        assert(nw > 0);
+        off += (size_t)nw;
+    }
+    close(fd);
+}
+
+static void test_07_nul_corrupted_cache_lines(const char *tmpdir) {
+    uid_t my_uid = geteuid();
+    char cdir[512], cfile[560], cmd[700];
+    snprintf(cdir, sizeof(cdir), "%s/cache_07_nul", tmpdir);
+    snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", cdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    assert(mkdir(cdir, 0755) == 0);
+
+    const char *keys[2] = { "B", "BBBBBBBB-1111-2222-3333-444444444444" };
+    for (int ki = 0; ki < 2; ki++) {
+        const char *k = keys[ki];
+        char raw[512];
+        size_t len = 0;
+        uint64_t rva = 0, cptr = 0;
+        bool save_ok = false;
+
+        /* 1. Normal 2-column row -> accepted (0x12, 0) */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12\n", k);
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(lookup_offset_locked(k, &rva, &cptr) && rva == 0x12ULL && cptr == 0ULL);
+
+        /* 2. Normal 3-column row -> accepted (0x12, 0x34) */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12\t0x34\n", k);
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(lookup_offset_locked(k, &rva, &cptr) && rva == 0x12ULL && cptr == 0x34ULL);
+
+        /* 3. Trailing text garbage -> rejected */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12?\n", k);
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(!lookup_offset_locked(k, &rva, &cptr));
+
+        /* 4. Embedded NUL in column 2 (B\t0x12[NUL]34\t0x56\n) -> whole physical row rejected */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "34\t0x56\n");
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(!lookup_offset_locked(k, &rva, &cptr));
+
+        /* 5. Embedded NUL in column 3 (B\t0x12\t0x34[NUL]56\n) -> whole physical row rejected */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12\t0x34", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "56\n");
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(!lookup_offset_locked(k, &rva, &cptr));
+
+        /* 6. Embedded NUL in column 2 at EOF without trailing '\n' -> rejected */
+        len = (size_t)snprintf(raw, sizeof(raw), "%s\t0x12", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "34");
+        write_raw_file(cfile, raw, len);
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(!lookup_offset_locked(k, &rva, &cptr));
+
+        /* 7. Corrupted NUL row for B BEFORE valid B\t0x56\t0x78 (+ adjacent valid rows PREV/NEXT)
+         *    -> corrupted row MUST NOT enter staged[] or block subsequent valid B; PREV & NEXT preserved! */
+        len = (size_t)snprintf(raw, sizeof(raw), "PREV-VALID\t0xAA\t0xBB\n%s\t0x12", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "34\t0x56\n");
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "%s\t0x99\t0x88\n", k); /* leading NUL */
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "%s\t0x13\t0x14", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "\r\n");               /* NUL before CRLF */
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "%s\t0x15\t0x16\r", k);
+        raw[len++] = '\0';
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "\n");                 /* NUL between CR and LF */
+        len += (size_t)snprintf(raw + len, sizeof(raw) - len, "%s\t0x56\t0x78\nNEXT-VALID\t0xCC\t0xDD\n", k);
+        write_raw_file(cfile, raw, len);
+
+        /* Both normal read() and 1-byte chunked read_fn across NUL boundaries MUST yield identical results */
+        for (int chunked = 0; chunked <= 1; chunked++) {
+            offset_entry_t staged[MAX_OFFSETS];
+            int scnt = 0;
+            assert(read_offsets_stage_from_dir(cdir, cfile, my_uid,
+                                               chunked ? read_1byte_chunks : NULL,
+                                               staged, &scnt) == CACHE_LOAD_OK);
+            assert(scnt == 3);
+            assert(strcmp(staged[0].uuid, "PREV-VALID") == 0 && staged[0].uncensor_rva == 0xAAULL && staged[0].cvar_ptr_rva == 0xBBULL);
+            assert(strcmp(staged[1].uuid, k) == 0 && staged[1].uncensor_rva == 0x56ULL && staged[1].cvar_ptr_rva == 0x78ULL);
+            assert(strcmp(staged[2].uuid, "NEXT-VALID") == 0 && staged[2].uncensor_rva == 0xCCULL && staged[2].cvar_ptr_rva == 0xDDULL);
+        }
+
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(lookup_offset_locked("PREV-VALID", &rva, &cptr) && rva == 0xAAULL && cptr == 0xBBULL);
+        assert(lookup_offset_locked(k, &rva, &cptr) && rva == 0x56ULL && cptr == 0x78ULL);
+        assert(lookup_offset_locked("NEXT-VALID", &rva, &cptr) && rva == 0xCCULL && cptr == 0xDDULL);
+    }
+
+    /* 8. Whole-batch EIO rejection remains intact */
+    {
+        offset_entry_t staged[MAX_OFFSETS];
+        int scnt = 7;
+        g_07_eio_calls = 0;
+        assert(read_offsets_stage_from_dir(cdir, cfile, my_uid, read_then_eio, staged, &scnt) == CACHE_LOAD_FAILED);
+        assert(scnt == 0);
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    printf("  [OK] 07 embedded-NUL cache corruption: 7 core cases x2 key shapes + CRLF/leading-NUL/1B-chunk/EIO\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -4095,6 +4230,7 @@ int main(int argc, char **argv) {
     test_socket_framing_and_outbuf();
     test_client_uid_policy();
     test_offset_cache(argv[1]);
+    test_07_nul_corrupted_cache_lines(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);

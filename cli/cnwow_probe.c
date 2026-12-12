@@ -3,12 +3,124 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <signal.h>
 #include <mach/mach_error.h>
 
-static volatile sig_atomic_t g_stop = 0;
-static void on_sigint(int sig) { (void)sig; g_stop = 1; }
+#define CNWOW_PROBE_DEFAULT_PIN_MS 3000u
+#define CNWOW_PROBE_MIN_PIN_MS     1u
+#define CNWOW_PROBE_MAX_PIN_MS     600000u /* 10 minutes upper bound for diagnostic pin */
+
+/* Polarity matches core/uncensor_pin.c running_flag: 1 = running, 0 = stop requested */
+static volatile sig_atomic_t g_running = 1;
+static void on_sigint(int sig) {
+    (void)sig;
+    __atomic_store_n(&g_running, 0, __ATOMIC_RELAXED);
+}
+
+static bool probe_is_running(void) {
+    return __atomic_load_n(&g_running, __ATOMIC_RELAXED) != 0;
+}
+
+static void probe_install_stop_handlers(void) {
+    __atomic_store_n(&g_running, 1, __ATOMIC_RELAXED);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART so blocking syscalls/sleeps exit promptly */
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+static bool parse_probe_hex_u64(const char *s, bool allow_zero, uint64_t *out) {
+    if (!s || !s[0] || !out) return false;
+    const char *p = s;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        p += 2;
+    }
+    if (!p[0]) return false;
+    for (const char *q = p; *q; q++) {
+        if (!isxdigit((unsigned char)*q)) return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 16);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    if (!allow_zero && v == 0) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool parse_probe_duration_ms(const char *s, uint32_t *out) {
+    if (!s || !s[0] || !out) return false;
+    for (const char *q = s; *q; q++) {
+        if (!isdigit((unsigned char)*q)) return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    if (v < (unsigned long long)CNWOW_PROBE_MIN_PIN_MS ||
+        v > (unsigned long long)CNWOW_PROBE_MAX_PIN_MS) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_probe_pin_args(
+    int argc,
+    char **argv,
+    uint64_t *out_rva,
+    uint64_t *out_cvar_ptr_rva,
+    uint32_t *out_duration_ms,
+    char *errbuf,
+    size_t errcap
+) {
+    if (!argv || !out_rva || !out_cvar_ptr_rva || !out_duration_ms) return false;
+    if (errbuf && errcap > 0) errbuf[0] = '\0';
+    if (argc < 3 || argc > 5) {
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap, "参数个数错误（需要 1~3 个参数: <rva_hex> [cvar_ptr_rva_hex] [duration_ms]）");
+        }
+        return false;
+    }
+
+    uint64_t rva = 0;
+    if (!parse_probe_hex_u64(argv[2], false, &rva)) {
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap, "无效的十六进制 RVA: %s", argv[2] ? argv[2] : "(null)");
+        }
+        return false;
+    }
+
+    uint64_t cvar_ptr = 0;
+    if (argc >= 4 && !parse_probe_hex_u64(argv[3], true, &cvar_ptr)) {
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap, "无效的十六进制 CVar* RVA: %s", argv[3] ? argv[3] : "(null)");
+        }
+        return false;
+    }
+
+    uint32_t dur = CNWOW_PROBE_DEFAULT_PIN_MS;
+    if (argc >= 5 && !parse_probe_duration_ms(argv[4], &dur)) {
+        if (errbuf && errcap > 0) {
+            snprintf(errbuf, errcap, "无效的时长(ms): %s（仅接受 %u~%u 的纯十进制整数）",
+                     argv[4] ? argv[4] : "(null)",
+                     CNWOW_PROBE_MIN_PIN_MS, CNWOW_PROBE_MAX_PIN_MS);
+        }
+        return false;
+    }
+
+    *out_rva = rva;
+    *out_cvar_ptr_rva = cvar_ptr;
+    *out_duration_ms = dur;
+    return true;
+}
 
 static void print_binary_info(const char *label, const char *path) {
     cnwow_binary_info_t info;
@@ -220,19 +332,17 @@ static bool pin_tracker_seed_initial(pin_tracker_t *tr, const cnwow_proc_t *init
     return true;
 }
 
-static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration_ms, bool once) {
+static int cmd_pin(uint64_t rva, uint64_t cvar_ptr_rva, uint32_t duration_ms, bool once) {
     if (geteuid() != 0) {
         printf("错误: 请使用 sudo 运行 pin\n");
         return 1;
     }
-    uint64_t rva = strtoull(rva_str, NULL, 16);
     if (rva == 0) {
-        printf("错误: 无效的十六进制 RVA: %s\n", rva_str);
+        printf("错误: 无效的目标 RVA: 0\n");
         return 1;
     }
 
-    signal(SIGINT, on_sigint);
-    signal(SIGTERM, on_sigint);
+    probe_install_stop_handlers();
 
     /* Record already-running PIDs (with start_time_us) so we wait for a fresh game launch */
     cnwow_proc_t initial[16];
@@ -252,7 +362,7 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
     printf("等待新游戏进程启动...\n");
     fflush(stdout);
 
-    while (!g_stop) {
+    while (probe_is_running()) {
         cnwow_proc_t cur[16];
         int n = cnwow_find_wow_procs(cur, 16);
         if (n < 0) {
@@ -260,7 +370,7 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
             continue;
         }
         pin_tracker_prune(&tracker, cur, n);
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n && probe_is_running(); i++) {
             if (!pin_tracker_contains(&tracker, cur[i].pid, cur[i].start_time_us)) {
                 pin_tracker_record(&tracker, cur[i].pid, cur[i].start_time_us);
                 printf("\n[捕获新进程] PID=%d [%s] %s\n",
@@ -274,10 +384,13 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
                     continue;
                 }
                 cnwow_pin_report_t rep;
-                if (cnwow_pin_uncensor(cur[i].pid, &bin, rva, cvar_ptr_rva, duration_ms, &rep)) {
-                    printf("  [成功] mode=%s base=0x%llX target=0x%llX\n",
+                if (cnwow_pin_uncensor_inst_ex(
+                        cur[i].pid, cur[i].start_time_us, &bin, rva, cvar_ptr_rva,
+                        duration_ms, 0, &g_running, NULL, NULL, &rep)) {
+                    printf("  [成功] mode=%s base=0x%llX target=0x%llX%s\n",
                            rep.used_remap ? "mach_vm_remap共享直写" : "mach_vm_write回退",
-                           (unsigned long long)rep.base, (unsigned long long)rep.target_addr);
+                           (unsigned long long)rep.base, (unsigned long long)rep.target_addr,
+                           probe_is_running() ? "" : " (已收到停止信号提前结束)");
                     printf("         拦截非零=%llu 次, CVar就绪=%llu ms, 总耗时=%llu ms, 写操作=%llu 次\n",
                            (unsigned long long)rep.saw_nonzero_cnt,
                            (unsigned long long)rep.cvar_init_ms,
@@ -287,14 +400,18 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
                            (unsigned)rep.first_seen_val,
                            (unsigned)rep.last_seen_val,
                            rep.cvar_val_after);
+                } else if (!probe_is_running()) {
+                    printf("  [中断] 收到停止信号，已中止等待 (%s)\n", rep.error);
                 } else {
                     printf("  [失败] %s\n", rep.error);
                 }
                 fflush(stdout);
-                if (once) return rep.ok ? 0 : 2;
+                if (once) return rep.ok ? 0 : (probe_is_running() ? 2 : 130);
             }
         }
-        usleep(5000); /* 5ms poll */
+        if (probe_is_running()) {
+            usleep(5000); /* 5ms poll */
+        }
     }
     printf("\n已退出监视。\n");
     return 0;
@@ -447,13 +564,16 @@ int main(int argc, char **argv) {
         return cmd_dump(argc, argv);
     }
     if (strcmp(argv[1], "pin") == 0 || strcmp(argv[1], "pin-once") == 0) {
-        if (argc < 3) {
-            printf("用法: sudo %s %s <rva_hex> [cvar_ptr_rva_hex] [duration_ms]\n", argv[0], argv[1]);
+        uint64_t rva = 0, cvar_ptr = 0;
+        uint32_t dur = CNWOW_PROBE_DEFAULT_PIN_MS;
+        char perr[256] = {0};
+        if (!parse_probe_pin_args(argc, argv, &rva, &cvar_ptr, &dur, perr, sizeof(perr))) {
+            printf("错误: %s\n", perr);
+            printf("用法: sudo %s %s <rva_hex> [cvar_ptr_rva_hex] [duration_ms: %u..%u]\n",
+                   argv[0], argv[1], CNWOW_PROBE_MIN_PIN_MS, CNWOW_PROBE_MAX_PIN_MS);
             return 1;
         }
-        uint64_t cvar_ptr = (argc >= 4) ? strtoull(argv[3], NULL, 16) : 0;
-        uint32_t dur = (argc >= 5) ? (uint32_t)strtoul(argv[4], NULL, 10) : 3000u;
-        return cmd_pin(argv[2], cvar_ptr, dur, strcmp(argv[1], "pin-once") == 0);
+        return cmd_pin(rva, cvar_ptr, dur, strcmp(argv[1], "pin-once") == 0);
     }
     printf("用法:\n");
     printf("  %s status                    检查 SIP、战网与本地游戏二进制信息\n", argv[0]);

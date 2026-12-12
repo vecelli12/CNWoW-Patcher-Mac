@@ -1,8 +1,8 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.4.5"
-let kExpectedHelperVer    = "2.4.5"
+let kAppVersion           = "v2.4.6"
+let kExpectedHelperVer    = "2.4.6"
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
@@ -77,6 +77,17 @@ struct DisplayStatus: Equatable {
     let tone: StatusTone
     let trayMode: TrayMode
     let menuTitle: String
+}
+
+enum HintTone: Equatable {
+    case orange
+    case gold
+    case muted
+}
+
+struct BottomHint: Equatable {
+    let text: String
+    let tone: HintTone
 }
 
 // MARK: - Pure UI Status Formatter (Fully Unit-Testable)
@@ -241,5 +252,42 @@ enum StatusFormatter {
             return "后台常驻 · 运行中"
         }
         return st.fastGear ? "后台常驻 · 待命" : "后台常驻 · 省电"
+    }
+
+    static func bottomHint(_ st: HelperState) -> BottomHint {
+        if st.hasPermDenied {
+            return BottomHint(
+                text: "请勾选 \(kLaunchDaemonLabel) 放行外置盘，再重启游戏",
+                tone: .orange
+            )
+        }
+        if !st.enabled {
+            return BottomHint(
+                text: "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效",
+                tone: .muted
+            )
+        }
+        if st.bnetRunning {
+            return BottomHint(
+                text: "从战网正常进入游戏即可自动生效 · 支持多开/重开独立处理",
+                tone: .gold
+            )
+        }
+        if st.gameRunning {
+            return BottomHint(
+                text: "游戏运行中（战网未运行，点上方按钮可重新打开战网）",
+                tone: .muted
+            )
+        }
+        if st.fastGear {
+            return BottomHint(
+                text: "后台已待命，正在等待战网启动",
+                tone: .gold
+            )
+        }
+        return BottomHint(
+            text: "战网未运行，后台已进入低功耗省电待机（点上方按钮可打开战网）",
+            tone: .muted
+        )
     }
 }
