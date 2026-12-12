@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.6"
+#define HELPER_VER        "2.4.7"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -1152,8 +1152,8 @@ static cache_load_status_t load_offsets_at_ex(
     /* Built-in verified entries (arm64) */
     (void)add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL, NULL); /* WoW Forever 1.60.1.71309 */
     (void)add_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, NULL); /* WoW Forever 1.60.1.71346 */
-    (void)add_offset_locked("511EEEFB-B0FE-3CCD-95F3-20F34610C75D", 0x63656B8ULL, 0x6365600ULL, NULL); /* WoW Retail  12.1.7.71319 */
     (void)add_offset_locked("6EB15B05-7B92-3E76-8213-395F6D31C1EC", 0x63716B8ULL, 0x6371600ULL, NULL); /* WoW Retail  12.1.7.71401 */
+    (void)add_offset_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, NULL); /* WoW Retail  12.1.7.71423 */
 
     if (st == CACHE_LOAD_OK) {
         for (int i = 0; i < nstaged; i++) {
