@@ -798,16 +798,18 @@ static void test_offset_cache(const char *tmpdir) {
             }
 
             /* Restore read -> recover and reload from disk */
-            int logs_before = g_log_ring_count;
+            pthread_mutex_lock(&g_lock);
+            g_log_ring_head = 0;
+            g_log_ring_count = 0;
+            pthread_mutex_unlock(&g_lock);
             bool rec_wrote = false, rec_conflict = false;
             assert(sync_and_persist_offsets_full(fdir, ffile, my_uid, NULL, NULL,
                                                  false, NULL, 0, 0, NULL, &rec_wrote, &rec_conflict));
             assert(rec_wrote && rec_conflict && !g_cache_load_degraded && !g_cache_dirty);
             bool saw_conflict_log = false, saw_evict_log = false;
-            for (int li = logs_before; li < g_log_ring_count; li++) {
-                int slot = (g_log_ring_head - (g_log_ring_count - li) + LOG_RING_CAP * 4) % LOG_RING_CAP;
-                if (strstr(g_log_ring[slot], "缓存恢复时发现同 UUID 会话记录冲突")) saw_conflict_log = true;
-                if (strstr(g_log_ring[slot], "按容量策略淘汰")) saw_evict_log = true;
+            for (int li = 0; li < g_log_ring_count; li++) {
+                if (strstr(g_log_ring[li], "缓存恢复时发现同 UUID 会话记录冲突")) saw_conflict_log = true;
+                if (strstr(g_log_ring[li], "按容量策略淘汰")) saw_evict_log = true;
             }
             assert(saw_conflict_log);
             if (scenario >= 2) assert(saw_evict_log);
@@ -1660,6 +1662,41 @@ static bool mock_id_pin_target(
 
 static char g_02a_late_fixture[512];
 static bool g_02a_late_unreadable = false;
+static bool g_02b_attach_instance_changed = false;
+
+static bool mock_02b_attach_fail_cal(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    (void)pid; (void)expected_start_us; (void)bin;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+    out->identity_fail = g_02b_attach_instance_changed ? CNWOW_ID_FAIL_MISMATCH : CNWOW_ID_FAIL_UNREADABLE;
+    snprintf(out->error, sizeof(out->error), "mock task_for_pid fail");
+    return false;
+}
+
+static bool mock_02b_attach_fail_pin(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    (void)pid; (void)expected_start_us; (void)bin; (void)rva; (void)cvar_ptr_rva;
+    memset(rep, 0, sizeof(*rep));
+    rep->cvar_val_after = -1;
+    rep->last_kr = KERN_FAILURE;
+    rep->identity_fail = g_02b_attach_instance_changed ? CNWOW_ID_FAIL_MISMATCH : CNWOW_ID_FAIL_UNREADABLE;
+    snprintf(rep->error, sizeof(rep->error), "mock task_for_pid fail");
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return false;
+}
 
 static bool mock_02a_late_cal_reverify(
     pid_t pid,
@@ -2009,48 +2046,107 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         g_02a_late_unreadable = false;
         g_02a_late_fixture[0] = '\0';
 
-        /* (i) Finding 02b: Real cnwow_pin_uncensor_inst_ex task_for_pid failure on live same-instance
-         *     process (PID 1 as non-root) vs changed instance -> MUST downgrade cached path to
-         *     BIN_ID_PENDING (same live instance) or BIN_ID_REJECTED (changed instance), matching the
-         *     uncached path with 0 Retail callbacks and non-scanning state! */
+        /* (i) Finding 02b: Deterministic 4-case offline attach-fail matrix (cached/uncached x same live
+         *     instance -> BIN_ID_PENDING vs changed instance -> BIN_ID_REJECTED, 0 Retail callbacks &
+         *     rpatch=0), PLUS real cnwow_pin_uncensor_inst_ex live PID 1 check with explicit ran/skipped status! */
         {
-            uint64_t pid1_start = 0;
-            if (geteuid() != 0 &&
-                cnwow_query_proc_info(1, &pid1_start, NULL, NULL, 0) &&
-                pid1_start != 0 && cnwow_verify_proc_start_us(1, pid1_start)) {
-                uncensor_target_ops_t real_pin_ops = mock_ops;
-                real_pin_ops.pin_target = real_pin_target_binary;
+            uncensor_target_ops_t att_ops = mock_ops;
+            att_ops.calibrate_running = mock_02b_attach_fail_cal;
+            att_ops.pin_target        = mock_02b_attach_fail_pin;
+            for (int is_cached = 0; is_cached <= 1; is_cached++) {
+                for (int inst_chg = 0; inst_chg <= 1; inst_chg++) {
+                    const char *target_fix = is_cached ? fix_b : fix_a;
+                    g_02b_attach_instance_changed = (inst_chg != 0);
+                    g_mock_retail_op_calls = 0;
+                    g_id_test.live_pid = 8890;
+                    g_id_test.live_start_us = 3000000ULL;
+                    g_id_test.running_readable = true;
+                    snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", target_fix);
 
-                /* Cached hit on fix_b, live PID 1 with matching start_time_us -> task_for_pid fails -> UNREADABLE -> BIN_ID_PENDING */
-                g_mock_retail_op_calls = 0;
-                g_id_test.live_pid = 1;
-                g_id_test.live_start_us = pid1_start;
-                g_id_test.running_readable = true;
-                snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
+                    pthread_mutex_lock(&g_lock);
+                    g_procs[0].pid = 8890;
+                    g_procs[0].start_time_us = 3000000ULL;
+                    g_procs[0].bin_id_state = BIN_ID_PENDING;
+                    g_procs[0].calibrating = false;
+                    g_procs[0].need_restart = false;
+                    g_procs[0].pin_done = false;
+                    g_procs[0].pin_ok = false;
+                    pthread_mutex_unlock(&g_lock);
 
-                pthread_mutex_lock(&g_lock);
-                g_procs[0].pid = 1;
-                g_procs[0].start_time_us = pid1_start;
-                g_procs[0].bin_id_state = BIN_ID_PENDING;
-                g_procs[0].calibrating = false;
-                g_procs[0].need_restart = false;
-                g_procs[0].pin_done = false;
-                g_procs[0].pin_ok = false;
-                pthread_mutex_unlock(&g_lock);
-
-                run_uncensor_target_with_ops(1, pid1_start, CNWOW_FLAVOR_RETAIL, fix_b, &real_pin_ops, cdir, cfile, my_uid);
-                char st_line[512] = {0};
-                pthread_mutex_lock(&g_lock);
-                assert(g_procs[0].bin_id_state == BIN_ID_PENDING);
-                assert(g_procs[0].pin_done && !g_procs[0].pin_ok);
-                assert(!retail_proc_eligible_locked(&g_procs[0]));
-                build_state_line_locked(st_line, sizeof(st_line));
-                pthread_mutex_unlock(&g_lock);
-                assert(strstr(st_line, "\trpatch=0\t") != NULL);
-                assert(!retail_execute_todo_item(1, pid1_start, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                assert(!retail_execute_todo_item(1, pid1_start, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
-                assert(g_mock_retail_op_calls == 0);
+                    run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, target_fix, &att_ops, cdir, cfile, my_uid);
+                    char st_line[512] = {0};
+                    pthread_mutex_lock(&g_lock);
+                    bin_id_state_t exp_st = inst_chg ? BIN_ID_REJECTED : BIN_ID_PENDING;
+                    assert(g_procs[0].bin_id_state == exp_st);
+                    assert(g_procs[0].pin_done && !g_procs[0].pin_ok);
+                    assert(!retail_proc_eligible_locked(&g_procs[0]));
+                    build_state_line_locked(st_line, sizeof(st_line));
+                    pthread_mutex_unlock(&g_lock);
+                    assert(strstr(st_line, "\trpatch=0\t") != NULL);
+                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                    assert(g_mock_retail_op_calls == 0);
+                }
             }
+            g_02b_attach_instance_changed = false;
+
+            const char *live_02b_status = "skipped";
+            if (geteuid() != 0) {
+                pid_t spid = fork();
+                if (spid == 0) {
+                    execl("/bin/sleep", "sleep", "5", (char *)NULL);
+                    _exit(127);
+                }
+                if (spid > 0) {
+                    uint64_t sstart = 0;
+                    char spath[512] = {0};
+                    for (int wi = 0; wi < 100; wi++) {
+                        if (cnwow_query_proc_info(spid, &sstart, NULL, spath, sizeof(spath)) &&
+                            strstr(spath, "/sleep") != NULL && sstart != 0) {
+                            break;
+                        }
+                        usleep(10000);
+                    }
+                    if (sstart != 0 && cnwow_verify_proc_start_us(spid, sstart)) {
+                        live_02b_status = "ran";
+                        uncensor_target_ops_t real_pin_ops = mock_ops;
+                        real_pin_ops.pin_target = real_pin_target_binary;
+
+                        /* Cached hit on fix_b, live /bin/sleep child -> task_for_pid fails -> UNREADABLE -> BIN_ID_PENDING */
+                        g_mock_retail_op_calls = 0;
+                        g_id_test.live_pid = spid;
+                        g_id_test.live_start_us = sstart;
+                        g_id_test.running_readable = true;
+                        snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
+
+                        pthread_mutex_lock(&g_lock);
+                        g_procs[0].pid = spid;
+                        g_procs[0].start_time_us = sstart;
+                        g_procs[0].bin_id_state = BIN_ID_PENDING;
+                        g_procs[0].calibrating = false;
+                        g_procs[0].need_restart = false;
+                        g_procs[0].pin_done = false;
+                        g_procs[0].pin_ok = false;
+                        pthread_mutex_unlock(&g_lock);
+
+                        run_uncensor_target_with_ops(spid, sstart, CNWOW_FLAVOR_RETAIL, fix_b, &real_pin_ops, cdir, cfile, my_uid);
+                        char st_line[512] = {0};
+                        pthread_mutex_lock(&g_lock);
+                        assert(g_procs[0].bin_id_state == BIN_ID_PENDING);
+                        assert(g_procs[0].pin_done && !g_procs[0].pin_ok);
+                        assert(!retail_proc_eligible_locked(&g_procs[0]));
+                        build_state_line_locked(st_line, sizeof(st_line));
+                        pthread_mutex_unlock(&g_lock);
+                        assert(strstr(st_line, "\trpatch=0\t") != NULL);
+                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                        assert(g_mock_retail_op_calls == 0);
+                    }
+                    kill(spid, SIGKILL);
+                    (void)waitpid(spid, NULL, 0);
+                }
+            }
+            printf("  [OK] 02b attach-fail parity (4 offline cases passed, 02b_live_attach=%s)\n", live_02b_status);
         }
     }
 
@@ -3723,6 +3819,254 @@ static void test_calibration_e2e_retry_and_cache(const char *tmpdir) {
     printf("  [OK] cross-layer calibration read completeness, terminal retry short-circuit (1 vs 5) & cache preservation\n");
 }
 
+/* Finding 04c: Full 5-case caller-level regression distinguishing:
+ *   1) current submission REJECTED (same-UUID conflict against pre-eviction disk snapshot) ->
+ *      rstate=failed, need_restart==false, 0 write callbacks, NO success/write-fail log, N preserved in memory;
+ *   2) current submission ACCEPTED & persisted -> rstate=need_restart, 1 write callback, "已自动缓存";
+ *   3) current submission ACCEPTED into memory, write callback fails -> rstate=need_restart, 1 write callback,
+ *      "缓存写盘失败" warning, and subsequent game restart hits in-memory K with 0 recalibrations & flushes cleanly! */
+typedef struct {
+    int read_fail_remaining;
+    int write_calls;
+    bool write_should_fail;
+    uint64_t cal_rva;
+    uint64_t cal_cptr;
+    int cal_calls;
+    int pin_calls;
+    uint64_t last_pin_rva;
+    char fix_path[512];
+} mock_04c_ctx_t;
+
+static mock_04c_ctx_t g_04c;
+
+static ssize_t mock_04c_cache_read(int fd, void *buf, size_t len) {
+    if (g_04c.read_fail_remaining > 0) {
+        g_04c.read_fail_remaining--;
+        errno = EIO;
+        return -1;
+    }
+    return read(fd, buf, len);
+}
+
+static bool mock_04c_cache_write(const char *dir, const char *path, const char *content, size_t len, uid_t uid) {
+    g_04c.write_calls++;
+    if (g_04c.write_should_fail) return false;
+    return atomic_write_file_in_dir(dir, path, content, len, uid);
+}
+
+static bool mock_04c_verify_inst(pid_t pid, uint64_t start_us) {
+    return (pid == 9400 && start_us == 940000ULL);
+}
+
+static bool mock_04c_inspect_running(
+    pid_t pid, uint64_t expected_start_us, const char *path, bool scan_strings,
+    cnwow_binary_info_t *out, char *err, size_t errcap
+) {
+    (void)pid; (void)expected_start_us; (void)path;
+    return cnwow_inspect_binary_ex(g_04c.fix_path, scan_strings, out, err, errcap);
+}
+
+static bool mock_04c_calibrate(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin, cnwow_calibration_t *out
+) {
+    (void)pid; (void)expected_start_us; (void)bin;
+    g_04c.cal_calls++;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+    out->found = true;
+    out->uncensor_rva = g_04c.cal_rva;
+    out->cvar_ptr_rva = g_04c.cal_cptr;
+    return true;
+}
+
+static bool mock_04c_pin(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+    uint64_t rva, uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1, void *cb_ctx, cnwow_pin_report_t *rep
+) {
+    (void)pid; (void)expected_start_us; (void)bin; (void)cvar_ptr_rva;
+    g_04c.pin_calls++;
+    g_04c.last_pin_rva = rva;
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = true;
+    rep->cvar_val_after = 0;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static void test_04c_submit_rejection_vs_write_error(const char *tmpdir) {
+    uid_t my_uid = geteuid();
+    char fix_k[512];
+    snprintf(fix_k, sizeof(fix_k), "%s/fix_04c_k.macho", tmpdir);
+    const uint8_t uuid_k[16] = { 0x4C,0x04,0xC0,0x01, 0xAA,0xBB,0x4C,0xCD, 0x8E,0xEF,0x10,0x20,0x30,0x40,0x50,0x60 };
+    write_arm64_macho_fixture(fix_k, uuid_k, 0x8000ULL, 0x10000ULL);
+    cnwow_binary_info_t info_k;
+    assert(cnwow_inspect_binary_ex(fix_k, false, &info_k, NULL, 0));
+
+    uncensor_target_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.verify_instance   = mock_04c_verify_inst;
+    ops.inspect_disk      = cnwow_inspect_binary_ex;
+    ops.inspect_running   = mock_04c_inspect_running;
+    ops.calibrate_running = mock_04c_calibrate;
+    ops.pin_target        = mock_04c_pin;
+    ops.cache_read        = mock_04c_cache_read;
+    ops.cache_write       = mock_04c_cache_write;
+
+    /* 5 scenarios matching Finding 04c table:
+     *   0: 63 entries, K oldest, conflict (0x8100 vs disk 0x8200) -> failed, 0 writes, K intact in mem
+     *   1: 64 entries, K 2nd-oldest, conflict                     -> failed, 0 writes, K intact in mem
+     *   2: 64 entries, K oldest, conflict (Finding 04c!)          -> failed, 0 writes, K evicted from mem, N preserved
+     *   3: 64 entries, K oldest, same value (0x8200)              -> need_restart, 1 write, persisted
+     *   4: 64 entries, K oldest, same value + write fail          -> need_restart, 1 write, restart hits mem (0 recal) & flushes */
+    for (int sc = 0; sc < 5; sc++) {
+        char cdir[512], cfile[512], cmd[600];
+        snprintf(cdir, sizeof(cdir), "%s/c04c_%d", tmpdir, sc);
+        snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", cdir);
+        assert(mkdir(cdir, 0700) == 0);
+
+        int ndyn = (sc == 0) ? (MAX_OFFSETS - BUILTIN_OFFSETS - 1) : (MAX_OFFSETS - BUILTIN_OFFSETS);
+        int k_idx = (sc == 1) ? 1 : 0;
+
+        pthread_mutex_lock(&g_lock);
+        g_offset_count = 0;
+        g_cache_dirty = false;
+        g_cache_load_degraded = false;
+        g_uncensor_enabled = true;
+        pthread_mutex_unlock(&g_lock);
+
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+        for (int d = 0; d < ndyn; d++) {
+            char u[40];
+            uint64_t r = 0x8200ULL;
+            uint64_t c = 0x8210ULL;
+            if (d == k_idx) {
+                snprintf(u, sizeof(u), "%s", info_k.uuid_str);
+            } else {
+                snprintf(u, sizeof(u), "C04C-DYN-%04d", d);
+                r = 0x9000ULL + (uint64_t)d * 0x20ULL;
+                c = r + 0x10ULL;
+            }
+            assert(sync_and_persist_offsets_ex(cdir, cfile, my_uid, NULL, NULL, true, u, r, c, NULL, NULL));
+        }
+
+        /* Simulate startup read failure -> degraded mode + valid new session record N while still unreadable */
+        memset(&g_04c, 0, sizeof(g_04c));
+        snprintf(g_04c.fix_path, sizeof(g_04c.fix_path), "%s", fix_k);
+        g_04c.read_fail_remaining = 1;
+        assert(load_offsets_at_ex(cdir, cfile, my_uid, mock_04c_cache_read, &save_ok) == CACHE_LOAD_FAILED);
+        assert(g_cache_load_degraded);
+        g_04c.read_fail_remaining = 1;
+        assert(!sync_and_persist_offsets_ex(cdir, cfile, my_uid, mock_04c_cache_read, NULL,
+                                            true, "C04C-NEW-N", 0x9A00ULL, 0x9A10ULL, NULL, NULL));
+
+        /* During run_uncensor_target_with_ops(K):
+         *  - Pre-calibration recovery read fails (read_fail_remaining=1 -> drops to 0)
+         *  - Commit-time recovery read succeeds! */
+        g_04c.read_fail_remaining = 1;
+        g_04c.write_calls = 0;
+        g_04c.write_should_fail = (sc == 4);
+        g_04c.cal_rva = (sc < 3) ? 0x8100ULL : 0x8200ULL;
+        g_04c.cal_cptr = 0x8210ULL;
+        g_04c.cal_calls = 0;
+        g_04c.pin_calls = 0;
+
+        pthread_mutex_lock(&g_lock);
+        memset(g_procs, 0, sizeof(g_procs));
+        g_proc_count = 1;
+        g_procs[0].pid = 9400;
+        g_procs[0].start_time_us = 940000ULL;
+        g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+        g_log_ring_head = 0;
+        g_log_ring_count = 0;
+        pthread_mutex_unlock(&g_lock);
+
+        run_uncensor_target_with_ops(9400, 940000ULL, CNWOW_FLAVOR_RETAIL, fix_k, &ops, cdir, cfile, my_uid);
+
+        char st_line[512] = {0};
+        uint64_t rva = 0, cptr = 0;
+        pthread_mutex_lock(&g_lock);
+        build_state_line_locked(st_line, sizeof(st_line));
+        bool need_restart = g_procs[0].need_restart;
+        bool has_k = lookup_offset_locked(info_k.uuid_str, &rva, &cptr);
+        uint64_t n_rva = 0, n_cptr = 0;
+        bool has_n = lookup_offset_locked("C04C-NEW-N", &n_rva, &n_cptr);
+        int log_cnt = g_log_ring_count;
+        pthread_mutex_unlock(&g_lock);
+
+        bool saw_conflict_warn = false, saw_fail_log = false, saw_ok_log = false, saw_wfail_log = false;
+        for (int li = 0; li < log_cnt; li++) {
+            if (strstr(g_log_ring[li], "拒绝写入冲突的同 UUID 偏移记录")) saw_conflict_warn = true;
+            if (strstr(g_log_ring[li], "新版本自动校准失败")) saw_fail_log = true;
+            if (strstr(g_log_ring[li], "新版本校准成功")) saw_ok_log = true;
+            if (strstr(g_log_ring[li], "缓存写盘失败")) saw_wfail_log = true;
+        }
+
+        assert(g_04c.cal_calls == 1);
+        assert(has_n && n_rva == 0x9A00ULL);
+        if (sc < 3) {
+            /* Conflict rejected: MUST report rstate=failed, need_restart==false, 0 writes, NO success/write-fail log */
+            assert(g_04c.write_calls == 0);
+            assert(!need_restart);
+            assert(strstr(st_line, "\trstate=failed\t") != NULL);
+            assert(saw_conflict_warn && saw_fail_log && !saw_ok_log && !saw_wfail_log);
+            if (sc < 2) {
+                assert(has_k && rva == 0x8200ULL);
+            } else {
+                /* Finding 04c: K was evicted by N, so K is absent in memory while disk still holds 0x8200 */
+                assert(!has_k);
+                assert(g_cache_dirty);
+            }
+        } else if (sc == 3) {
+            /* Same value, writable disk -> persisted, need_restart */
+            assert(g_04c.write_calls == 1);
+            assert(need_restart);
+            assert(strstr(st_line, "\trstate=need_restart\t") != NULL);
+            assert(saw_ok_log && !saw_wfail_log && !saw_fail_log);
+            assert(has_k && rva == 0x8200ULL);
+            assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+            assert(lookup_offset_locked(info_k.uuid_str, &rva, &cptr) && rva == 0x8200ULL);
+            assert(lookup_offset_locked("C04C-NEW-N", &n_rva, &n_cptr) && n_rva == 0x9A00ULL);
+        } else {
+            /* Same value, write callback fails -> accepted in memory, need_restart + write-fail warning;
+             * simulated game restart hits in-memory K (0 recalibrations, 1 pin) and flushes dirty cache! */
+            assert(g_04c.write_calls == 1);
+            assert(need_restart);
+            assert(strstr(st_line, "\trstate=need_restart\t") != NULL);
+            assert(saw_ok_log && saw_wfail_log && !saw_fail_log);
+            assert(has_k && rva == 0x8200ULL && g_cache_dirty);
+
+            /* Simulated game restart with writable disk restored (helper stays running) */
+            g_04c.write_should_fail = false;
+            g_04c.cal_calls = 0;
+            g_04c.pin_calls = 0;
+            pthread_mutex_lock(&g_lock);
+            memset(g_procs, 0, sizeof(g_procs));
+            g_proc_count = 1;
+            g_procs[0].pid = 9400;
+            g_procs[0].start_time_us = 940000ULL;
+            g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+
+            run_uncensor_target_with_ops(9400, 940000ULL, CNWOW_FLAVOR_RETAIL, fix_k, &ops, cdir, cfile, my_uid);
+            assert(g_04c.cal_calls == 0);
+            assert(g_04c.pin_calls == 1 && g_04c.last_pin_rva == 0x8200ULL);
+            assert(g_04c.write_calls == 2 && !g_cache_dirty);
+            assert(load_offsets_at_ex(cdir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+            assert(lookup_offset_locked(info_k.uuid_str, &rva, &cptr) && rva == 0x8200ULL);
+            assert(lookup_offset_locked("C04C-NEW-N", &n_rva, &n_cptr) && n_rva == 0x9A00ULL);
+        }
+
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+        assert(system(cmd) == 0);
+    }
+
+    g_proc_count = 0;
+    unlink(fix_k);
+    printf("  [OK] 04c caller submission matrix: conflict rejection vs in-memory write-error vs persisted (5/5)\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -3753,6 +4097,7 @@ int main(int argc, char **argv) {
     test_offset_cache(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
+    test_04c_submit_rejection_vs_write_error(argv[1]);
     test_concurrent_calibration_and_recovery_flush(argv[1]);
     test_watcher_boot_snapshot_retry();
     test_watcher_transient_pidpath_and_lifecycle();

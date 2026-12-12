@@ -21,7 +21,7 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define HELPER_VER        "2.4.4"
+#define HELPER_VER        "2.4.5"
 #define SOCK_PATH         "/var/run/cnwow-patcher.sock"
 #define PID_PATH          "/var/run/cnwow-patcher.pid"
 #define CACHE_DIR         "/Library/Application Support/CN-WoW Patcher"
@@ -850,7 +850,16 @@ typedef struct {
     uint64_t sess_cptr;
 } recovery_conflict_t;
 
-static bool sync_and_persist_offsets_full(
+typedef struct {
+    bool entry_accepted;    /* true iff !add_entry or add_entry was accepted into in-memory cache */
+    bool entry_conflict;    /* true iff add_entry was rejected due to same-UUID conflict */
+    bool evicted_old;       /* true iff add_entry evicted an oldest dynamic record */
+    bool wrote_disk;        /* true iff atomic disk write succeeded */
+    bool recovery_conflict; /* true iff degraded-cache recovery discarded >=1 conflicting session record */
+    bool persisted;         /* true iff on-disk cache reflects current accepted table */
+} cache_sync_result_t;
+
+static bool sync_and_persist_offsets_detailed(
     const char *dir,
     const char *path,
     uid_t required_uid,
@@ -860,13 +869,10 @@ static bool sync_and_persist_offsets_full(
     const char *uuid,
     uint64_t uncensor_rva,
     uint64_t cvar_ptr_rva,
-    bool *out_evicted,
-    bool *out_wrote_disk,
-    bool *out_recovery_conflict
+    cache_sync_result_t *out_res
 ) {
-    if (out_evicted) *out_evicted = false;
-    if (out_wrote_disk) *out_wrote_disk = false;
-    if (out_recovery_conflict) *out_recovery_conflict = false;
+    cache_sync_result_t local_res;
+    memset(&local_res, 0, sizeof(local_res));
 
     cache_write_fn_t wfn = write_fn ? write_fn : atomic_write_file_in_dir;
     bool persisted = false;
@@ -1006,7 +1012,7 @@ static bool sync_and_persist_offsets_full(
             add_ok = false;
             conflict_rejected = true;
         } else {
-            add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, out_evicted);
+            add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, &local_res.evicted_old);
             if (add_ok) {
                 g_offset_epoch++;
                 g_cache_dirty = true;
@@ -1015,6 +1021,8 @@ static bool sync_and_persist_offsets_full(
             }
         }
     }
+    local_res.entry_accepted = add_ok;
+    local_res.entry_conflict = conflict_rejected;
 
     if (add_ok && !g_cache_load_degraded) {
         if (g_cache_dirty || g_cache_flushed_epoch < g_offset_epoch) {
@@ -1030,7 +1038,7 @@ static bool sync_and_persist_offsets_full(
     pthread_mutex_unlock(&g_lock);
 
     if (recovery_conflict_cnt > 0) {
-        if (out_recovery_conflict) *out_recovery_conflict = true;
+        local_res.recovery_conflict = true;
         for (int i = 0; i < recovery_conflict_cnt; i++) {
             emit_log("警告: 缓存恢复时发现同 UUID 会话记录冲突 (UUID %.8s…, 保留磁盘 RVA=0x%llX/0x%llX, 舍弃会话 RVA=0x%llX/0x%llX)",
                      recovery_conflicts[i].uuid,
@@ -1058,14 +1066,41 @@ static bool sync_and_persist_offsets_full(
             }
             pthread_mutex_unlock(&g_lock);
             persisted = true;
-            if (out_wrote_disk) *out_wrote_disk = true;
+            local_res.wrote_disk = true;
         }
     } else if (already_clean) {
         persisted = true;
     }
+    local_res.persisted = persisted;
+    if (out_res) *out_res = local_res;
 
     cache_io_release();
     return persisted;
+}
+
+static bool sync_and_persist_offsets_full(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    bool add_entry,
+    const char *uuid,
+    uint64_t uncensor_rva,
+    uint64_t cvar_ptr_rva,
+    bool *out_evicted,
+    bool *out_wrote_disk,
+    bool *out_recovery_conflict
+) {
+    cache_sync_result_t res;
+    bool ok = sync_and_persist_offsets_detailed(
+        dir, path, required_uid, read_fn, write_fn,
+        add_entry, uuid, uncensor_rva, cvar_ptr_rva, &res
+    );
+    if (out_evicted) *out_evicted = res.evicted_old;
+    if (out_wrote_disk) *out_wrote_disk = res.wrote_disk;
+    if (out_recovery_conflict) *out_recovery_conflict = res.recovery_conflict;
+    return ok;
 }
 
 static bool sync_and_persist_offsets_ex(
@@ -1601,29 +1636,22 @@ static void run_uncensor_target_with_ops(
 
         bool cache_saved = false;
         bool evicted_old = false;
-        bool cache_conflict = false;
 
         if (cal_ok) {
-            cache_saved = sync_and_persist_offsets_ex(
+            cache_sync_result_t sres;
+            cache_saved = sync_and_persist_offsets_detailed(
                 cache_dir, cache_file, cache_uid,
                 ops->cache_read, ops->cache_write,
                 true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
-                &evicted_old, NULL
+                &sres
             );
-            if (!cache_saved) {
-                uint64_t cur_rva = 0, cur_cptr = 0;
-                pthread_mutex_lock(&g_lock);
-                if (lookup_offset_locked(bin.uuid_str, &cur_rva, &cur_cptr) &&
-                    (cur_rva != cal.uncensor_rva ||
-                     (cal.cvar_ptr_rva != 0 && cur_cptr != 0 && cur_cptr != cal.cvar_ptr_rva))) {
-                    cache_conflict = true;
-                }
-                pthread_mutex_unlock(&g_lock);
-                if (cache_conflict) {
-                    cal_ok = false;
-                    snprintf(cal.error, sizeof(cal.error),
-                             "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交");
-                }
+            evicted_old = sres.evicted_old;
+            if (!sres.entry_accepted) {
+                cal_ok = false;
+                snprintf(cal.error, sizeof(cal.error), "%s",
+                         sres.entry_conflict
+                             ? "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交"
+                             : "校准记录未能写入偏移缓存");
             }
         }
 

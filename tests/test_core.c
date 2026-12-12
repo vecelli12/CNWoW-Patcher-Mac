@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach-o/loader.h>
@@ -1416,25 +1418,46 @@ int main(int argc, char **argv) {
                             fails++;
                         }
 
-                        /* Finding 02b: task_for_pid failure on a LIVE same-instance process (PID 1 as non-root)
-                         * MUST classify as CNWOW_ID_FAIL_UNREADABLE (matching uncached path), whereas wrong
-                         * start_time_us classifies as CNWOW_ID_FAIL_MISMATCH. */
-                        struct proc_bsdinfo binfo1;
-                        uint64_t pid1_start = 0;
-                        if (geteuid() != 0 &&
-                            proc_pidinfo(1, PROC_PIDTBSDINFO, 0, &binfo1, (int)sizeof(binfo1)) == (int)sizeof(binfo1)) {
-                            pid1_start = (uint64_t)binfo1.pbi_start_tvsec * 1000000ULL + (uint64_t)binfo1.pbi_start_tvusec;
-                        }
-                        if (pid1_start != 0 && cnwow_verify_proc_start_us(1, pid1_start)) {
-                            cnwow_pin_report_t rep_p1;
-                            bool ok_p1 = cnwow_pin_uncensor_inst_ex(
-                                1, pid1_start, &self_bin, def_rva, slot_rva,
-                                400, 0, &running, NULL, NULL, &rep_p1
-                            );
-                            if (ok_p1 || rep_p1.identity_fail != CNWOW_ID_FAIL_UNREADABLE) {
-                                printf("  FAIL Test 5g 02b live task_for_pid fail must report UNREADABLE (ok=%d id_fail=%d)!\n",
-                                       ok_p1, (int)rep_p1.identity_fail);
-                                fails++;
+                        /* Finding 02b: task_for_pid failure on a LIVE same-instance non-attachable process
+                         * (forked Apple-signed /bin/sleep child as non-root) MUST classify as
+                         * CNWOW_ID_FAIL_UNREADABLE (matching uncached path), whereas wrong start_time_us
+                         * classifies as CNWOW_ID_FAIL_MISMATCH. Explicitly logs ran/skipped. */
+                        const char *live_02b_status = "skipped";
+                        if (geteuid() != 0) {
+                            pid_t spid = fork();
+                            if (spid == 0) {
+                                execl("/bin/sleep", "sleep", "5", (char *)NULL);
+                                _exit(127);
+                            }
+                            if (spid > 0) {
+                                uint64_t sstart = 0;
+                                char spath[PROC_PIDPATHINFO_MAXSIZE] = {0};
+                                for (int wi = 0; wi < 100; wi++) {
+                                    struct proc_bsdinfo binfo;
+                                    if (proc_pidpath(spid, spath, sizeof(spath)) > 0 &&
+                                        strstr(spath, "/sleep") != NULL &&
+                                        proc_pidinfo(spid, PROC_PIDTBSDINFO, 0, &binfo, (int)sizeof(binfo)) == (int)sizeof(binfo)) {
+                                        sstart = (uint64_t)binfo.pbi_start_tvsec * 1000000ULL + (uint64_t)binfo.pbi_start_tvusec;
+                                        break;
+                                    }
+                                    usleep(10000);
+                                }
+                                if (sstart != 0 && cnwow_verify_proc_start_us(spid, sstart)) {
+                                    cnwow_pin_report_t rep_s;
+                                    bool ok_s = cnwow_pin_uncensor_inst_ex(
+                                        spid, sstart, &self_bin, def_rva, slot_rva,
+                                        400, 0, &running, NULL, NULL, &rep_s
+                                    );
+                                    live_02b_status = "ran";
+                                    if (ok_s || rep_s.last_kr == KERN_SUCCESS ||
+                                        rep_s.identity_fail != CNWOW_ID_FAIL_UNREADABLE) {
+                                        printf("  FAIL Test 5g 02b live task_for_pid fail must report UNREADABLE (ok=%d kr=%d id_fail=%d)!\n",
+                                               ok_s, (int)rep_s.last_kr, (int)rep_s.identity_fail);
+                                        fails++;
+                                    }
+                                }
+                                kill(spid, SIGKILL);
+                                (void)waitpid(spid, NULL, 0);
                             }
                         }
 
@@ -1446,8 +1469,8 @@ int main(int argc, char **argv) {
                             printf("  FAIL Test 5g stale start_time_us retail patch must not scan/write!\n");
                             fails++;
                         }
-                        printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0)\n",
-                               (unsigned long long)rep.writes_ok, (unsigned long long)rstats_stale.patched);
+                        printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0) 02b_live_attach=%s\n",
+                               (unsigned long long)rep.writes_ok, (unsigned long long)rstats_stale.patched, live_02b_status);
                     }
 
                     /* 5h (R7 P2 #7): Pointer-slot width, alignment & overflow validation shared across atomic & VM readback */
